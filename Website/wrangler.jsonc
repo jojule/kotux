@@ -1,0 +1,9 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "kotux-site",
+  "compatibility_date": "2026-12-08",
+  "workers_dev": false,
+  "preview_urls": false,
+  "routes": [{ "pattern": "kotux.org", "custom_domain": true }],
+  "assets": { "directory": "./dist", "not_found_handling": "404-page" }
+}

@@ -1,0 +1,198 @@
+Kotux changes on 2026-12-12, 2026-12-16
+Adapt CPU topology, atomic operations and boot limits.
+
+--- a/arch/ish/include/asm/cmpxchg.h
++++ b/arch/ish/include/asm/cmpxchg.h
+@@ -21,17 +21,19 @@
+ #define __xchg_op8(op, ptr, ...) __##op##_asm(ptr, u64, q, q, ##__VA_ARGS__)
+ 
+ #elif defined(__aarch64__)
+-// TODO: Use ARMv8.1 atomics
++// Linux expects fully ordered RMW operations. In particular the queued
++// spinlock fast path must acquire the lock before accessing shared data.
+ 
+-// See this commit message for why ldxr is paired with stlxr:
++// See this commit message for why ldaxr is paired with stlxr:
+ // https://github.com/torvalds/linux/commit/8e86f0b409a44193f1587e87b69c5dcf8f65be67
+ #define __xchg_asm(ptr, t, s, gs, ret)                                 \
+ 	__typeof__(ret) value = ret;                                       \
+ 	__typeof__(ret) temp;                                              \
+ 	asm volatile("1:\n"                                                \
+-		"ldxr" #s " %" #gs "0, [%2]\n"                                 \
++		"ldaxr" #s " %" #gs "0, [%2]\n"                                 \
+ 		"stlxr" #s " %w1, %" #gs "3, [%2]\n"                           \
+ 		"cbnz %w1, 1b\n"                                               \
++		"dmb ish\n"                                                    \
+ 		: "=&r"(ret), "=&r"(temp)                                      \
+ 		: "r"(ptr), "r"(value)                                         \
+ 		: "memory", "cc")
+@@ -40,12 +42,13 @@
+ 	__typeof__(ret) temp;                                              \
+ 	asm volatile("1:\n"                                                \
+ 		"mov %w1, #0\n"                                                \
+-		"ldxr" #s " %" #gs "0, [%2]\n"                                 \
++		"ldaxr" #s " %" #gs "0, [%2]\n"                                 \
+ 		"cmp %" #gs "0, %" #gs "3\n"                                   \
+ 		"bne 2f\n"                                                     \
+-		"stxr" #s " %w1, %" #gs "4, [%2]\n"                            \
++		"stlxr" #s " %w1, %" #gs "4, [%2]\n"                            \
+ 		"2:"                                                           \
+ 		"cbnz %w1, 1b\n"                                               \
++		"dmb ish\n"                                                    \
+ 		: "=&r"(ret), "=&r"(temp)                                      \
+ 		: "r"(ptr), "r"(old), "r"(new)                                 \
+ 		: "memory", "cc")
+--- a/arch/ish/kernel/smp.c
++++ b/arch/ish/kernel/smp.c
+@@ -38,12 +38,10 @@
+ 		panic("failed to reqest IPI_CALL_FUNC irq");
+ }
+ 
+-void start_secondary(void *arg)
++static void start_secondary(void)
+ {
+ 	unsigned cpu;
+ 
+-	user_setup_thread();
+-	__set_current(arg);
+ 	cpu = smp_processor_id();
+ 	local_timer_init();
+ 
+@@ -60,11 +58,25 @@
+ 	BUG();
+ }
+ 
++/* The idle thread stack must live in guest RAM. A pthread stack is
++ * host-owned and cannot be resumed after a process restart. */
++static void secondary_entry(void *arg)
++{
++	struct task_struct *idle = arg;
++	unsigned long top = (unsigned long)task_stack_page(idle) + THREAD_SIZE;
++
++	user_setup_thread();
++	__set_current(idle);
++	idle->thread.kernel_regs->jb_sp = top & ~15UL;
++	idle->thread.kernel_regs->jb_ip = (unsigned long)start_secondary;
++	klongjmp(idle->thread.kernel_regs, 1);
++}
++
+ int __cpu_up(unsigned int cpu, struct task_struct *idle)
+ {
+ 	int err;
+ 	task_thread_info(idle)->cpu = cpu;
+-	err = start_cpu_thread(cpu, start_secondary, idle, task_stack_page(idle), THREAD_SIZE);
++	err = start_cpu_thread(cpu, secondary_entry, idle, NULL, 0);
+ 	if (err != 0) {
+ 		printk("failed to start thread for cpu %d: %pe", cpu, ERR_PTR(err));
+ 		return err;
+@@ -91,9 +103,22 @@
+ 	return IRQ_HANDLED;
+ }
+ 
++static atomic_t parked = ATOMIC_INIT(0);
++extern void kotux_park_halted(void) __noreturn;
++
++static void park_secondary(void *unused)
++{
++	local_irq_disable();
++	atomic_inc(&parked);
++	kotux_park_halted();
++}
++
+ void smp_send_stop(void)
+ {
+-	printk("TODO: actually stop the threads\n");
++	int others = num_online_cpus() - 1;
++	smp_call_function(park_secondary, NULL, false);
++	while (atomic_read(&parked) < others)
++		cpu_relax();
+ }
+ 
+ void smp_send_reschedule(int cpu)
+--- a/arch/ish/kernel/setup.c
++++ b/arch/ish/kernel/setup.c
+@@ -13,6 +13,7 @@
+ 
+ char *empty_zero_page;
+ extern void *kotux_ram;
++extern const unsigned long kotux_ram_size;
+ 
+ void __init setup_arch(char **cmdline_p)
+ {
+@@ -22,7 +23,7 @@
+ 	*cmdline_p = boot_command_line;
+ 	parse_early_param();
+ 
+-	ish_phys_size = 0x10000000;
++	ish_phys_size = kotux_ram_size;
+ 	ish_phys_base = (unsigned long)kotux_ram;
+ 	memblock_add(__pa(ish_phys_base), ish_phys_size);
+ 
+--- a/arch/ish/kernel/process.c
++++ b/arch/ish/kernel/process.c
+@@ -188,16 +188,37 @@
+ 	return ksys_mmap_pgoff(addr, len, prot, flags, fd, off >> PAGE_SHIFT);
+ }
+ 
+-/* Single virtual CPU. No other Linux task can mutate the map between
+- * this lookup and the next kernel transition (which invalidates the TLB). */
+-extern void *user_to_kernel(struct mm_struct *, unsigned long, int);
++/* Bound each translation cache to one EL0 slice. A pending mmap writer
++ * can be waiting on an IPI from this CPU, so service traps before retrying
++ * rather than blocking on the lock. */
++int kotux_slice_begin(void)
++{
++	if (!mmap_read_trylock(current->mm))
++		return -1;
++	return get_cpu();
++}
++
++void kotux_slice_end(void)
++{
++	put_cpu();
++	mmap_read_unlock(current->mm);
++}
++
++extern pte_t *virt_to_pte(struct mm_struct *, unsigned long);
+ void *kotux_translate(unsigned long addr, unsigned int access)
+ {
+ 	struct vm_area_struct *vma;
++	pte_t *entry, pte;
+ 	if (addr >= TASK_SIZE)
+ 		return NULL;
+ 	vma = find_vma(current->mm, addr);
+ 	if (!vma || addr < vma->vm_start || !(vma->vm_flags & access))
+ 		return NULL;
+-	return user_to_kernel(current->mm, addr, access == VM_WRITE);
+-}
++	entry = virt_to_pte(current->mm, addr);
++	if (!entry)
++		return NULL;
++	pte = READ_ONCE(*entry);
++	if (!pte_present(pte) || (access == VM_WRITE && !pte_write(pte)))
++		return NULL;
++	return pfn_to_virt(pte_pfn(pte));
++}
+--- a/arch/ish/kernel/reboot.c
++++ b/arch/ish/kernel/reboot.c
+@@ -1,4 +1,5 @@
+ #include <linux/reboot.h>
++#include <linux/smp.h>
+ 
+ void (*pm_power_off)(void);
+ EXPORT_SYMBOL(pm_power_off);
+@@ -7,6 +8,7 @@
+ 
+ void machine_halt(void)
+ {
++	smp_send_stop();
+ 	kotux_halt();
+ }
+ void machine_power_off(void)
+@@ -20,5 +22,6 @@
+ 
+ void machine_emergency_restart(void)
+ {
++	smp_send_stop();
+ 	kotux_halt();
+ }

@@ -1,0 +1,10 @@
+Kotux changes on 2026-12-13
+Build the executable mapping information provider.
+
+diff --git a/arch/ish/kernel/Makefile b/arch/ish/kernel/Makefile
+--- a/arch/ish/kernel/Makefile
++++ b/arch/ish/kernel/Makefile
+@@ -12,2 +12,3 @@
+ obj-y += terminal.o
++obj-y += code.o
+ obj-y += setjmp.o

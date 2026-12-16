@@ -1,0 +1,1351 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Local, same-build Darwin checkpoint store. Native execution state is never
+// loaded until its local authentication tag and all data hashes validate.
+#include "Operations.h"
+#include "checkpoint.h"
+#include <CommonCrypto/CommonDigest.h>
+#include <CommonCrypto/CommonHMAC.h>
+#include <TargetConditionals.h>
+#include <mach/mach.h>
+#include <mach-o/ldsyms.h>
+#include <mach-o/loader.h>
+#include <sys/clonefile.h>
+#include <sys/file.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/mount.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <time.h>
+#include <errno.h>
+
+#define PAGE 4096u
+#define BLOCK (1u << 20)
+#define MAX_PAGES (KOTUX_MAX_MIB * (BLOCK / PAGE))
+_Static_assert((uint64_t)MAX_PAGES * PAGE == (uint64_t)KOTUX_MAX_MIB * BLOCK, "RAM bitmap overflow");
+#define BLOCKS (DISK_MAX / BLOCK)
+#define RAM_HINT ((void *)0x1800000000ULL)
+#define MARKER_FORMAT 3  // Preserve halted disks and offline raw disk recovery.
+#define RECORD_FORMAT 7  // Larger fixed bitmaps for 4 GiB machines.
+#define MAX_FRAMES 60
+#define MAX_BATCH (16 * BLOCK / PAGE)
+#define MAX_ENTRIES (32 * BLOCK / PAGE)
+#define REGION_MAX 32
+#define CURRENT "current"
+#define RAW_NOW() clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+
+extern void kotux_kernel_pages(unsigned char *bits);
+extern void kotux_wake_timers(void);
+typedef unsigned char Digest[CC_SHA256_DIGEST_LENGTH];
+struct frame {
+    uint32_t count;
+    Digest hash;
+};
+struct entry {
+    uint32_t page;
+    Digest before;
+    unsigned char data[PAGE];
+};
+struct record {
+    uint64_t format, generation, base, extent, ram, bytes, created, disk_bytes;
+    unsigned char uuid[16];
+    Digest identity;
+    struct machine_profile profile;
+    unsigned char kernel[MAX_PAGES/8], relocated[MAX_PAGES/8], dirty[MAX_PAGES/8];
+    Digest disk[BLOCKS];
+    Digest ram_hash;
+    uint32_t frames, entries;
+    struct frame journal[MAX_FRAMES];
+    // Signed kernel globals follow. Restore regenerates the page hashes
+    // from the snapshot and verifies their signed root.
+    unsigned char globals[];
+};
+struct marker {
+    uint64_t format, current, fallback;
+};
+static struct {
+    char directory[PATH_MAX], disk[PATH_MAX];
+    int lock, ram, slot;
+    uint64_t disk_bytes;
+    atomic_int disk_error;
+    unsigned char key[32], uuid[16];
+    Digest identity;
+    uintptr_t base, extent;
+    struct { void *ptr; size_t length; } regions[REGION_MAX];
+    unsigned count;
+    size_t fixed_size;
+    struct record *last;
+    atomic_uchar blocks[BLOCKS];
+    unsigned char frozen[BLOCKS];
+    bool force_full;
+    uint64_t last_cut, deadline, activity;
+    unsigned idle;
+} store = { .lock = -1, .ram = -1 };
+static pthread_mutex_t irq = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t transaction = PTHREAD_MUTEX_INITIALIZER;
+// Higher priority requests take precedence over a concurrent periodic save.
+enum { SAVE = 1, SUSPEND, QUIESCE };
+static atomic_int request, lastError;
+static pthread_cond_t resumed = PTHREAD_COND_INITIALIZER;
+static pthread_mutex_t sleeping = PTHREAD_MUTEX_INITIALIZER;
+static atomic_uint_fast64_t committed, saved_at, changed, duration, pause_ms, clock_offset;
+static atomic_uint_fast64_t last_poll, last_wake;
+static atomic_bool pressure, ready, input_pending;
+#define SECOND 1000000000ULL
+
+#include "interactive.h"
+static atomic_uint_fast64_t desktop_input;
+void machine_desktop_input(void) {
+    atomic_store(&desktop_input, RAW_NOW());
+    machine_input();
+}
+
+void machine_input(void) { atomic_store(&input_pending, true); }
+
+// Use instructions as well as terminal / network input so builds keep
+// getting one-second saves. Ignore small amounts of housekeeping.
+static bool cpu_active(void) {
+    return machine_instructions() - store.activity >= 65536;
+}
+static void reset_schedule(void) {
+    atomic_store(&desktop_input, 0);
+    store.activity = machine_instructions();
+    store.last_cut = RAW_NOW();
+    store.deadline = store.last_cut + SECOND;
+    store.idle = 4;
+}
+static void schedule_after(uint64_t start, uint64_t finish, int error) {
+    // A slow save must never start a backlog of automatic checkpoints.
+    uint64_t quiet = finish - start >= SECOND ? 2 * SECOND : SECOND / 10;
+    store.deadline = finish + (error ? 15 * SECOND : quiet);
+}
+
+void kotux_irq_lock(void) { pthread_mutex_lock(&irq); }
+void kotux_irq_unlock(void) { pthread_mutex_unlock(&irq); }
+uint64_t kotux_monotonic(void) { return RAW_NOW() + atomic_load(&clock_offset); }
+void kotux_clock_resume(unsigned long then) { atomic_store(&clock_offset, then - RAW_NOW()); }
+
+static int fail(int error) { errno = error; return -1; }
+static void note(const char *message, uint64_t generation, int error) {
+    char line[280], checkpoint[48] = "checkpoint";
+    if (!isatty(kotux_output_fd))
+        snprintf(checkpoint, sizeof checkpoint, "generation %llu", (unsigned long long)generation);
+    int n = snprintf(line, sizeof line, "\r\n[kotux] %s %s%s%s\r\n",
+                     message, checkpoint, error ? " - " : "", error ? strerror(error) : "");
+    if (n > 0 && (size_t)n < sizeof line) (void)write(kotux_output_fd, line, n);
+}
+
+// Limit rebasing to the loaded executable. The section splitter explicitly
+// excludes native POSIX adapters and everything linked by the app.
+static int layout(void) {
+#if TARGET_OS_VISION
+    extern const struct mach_header_64 __dso_handle;
+    const struct mach_header_64 *h = &__dso_handle;
+#else
+    const struct mach_header_64 *h = &_mh_execute_header;
+#endif
+    const struct load_command *cmd = (const void *)(h + 1);
+    const char *save[] = {"__kotux_data", "__kotux_bss", "__kotux_common", "__once", "__init",
+        "__percpu", "__percpu_first", "__percpu_shr_aln", "__cache_aligned",
+        "__ro_after_init", "__meminit", "__ref"};
+    store.base = (uintptr_t)h;
+    store.count = 0;
+    store.fixed_size = sizeof(struct record);
+    uint64_t link = 0;
+    for (uint32_t i = 0; i < h->ncmds; i++) {
+        if (cmd->cmd == LC_UUID)
+            memcpy(store.uuid, ((const struct uuid_command *)cmd)->uuid, 16);
+        if (cmd->cmd == LC_SEGMENT_64) {
+            const struct segment_command_64 *seg = (const void *)cmd;
+            if (!strcmp(seg->segname, "__TEXT")) link = seg->vmaddr;
+            if (!strcmp(seg->segname, "__DATA")) {
+                store.extent = seg->vmaddr + seg->vmsize - link;
+                const struct section_64 *section = (const void *)(seg + 1);
+                for (uint32_t j = 0; j < seg->nsects; j++, section++) {
+                    for (unsigned k = 0; k < sizeof save / sizeof save[0]; k++) {
+                        if (!section->size || strncmp(section->sectname, save[k], 16)) continue;
+                        if (store.count == REGION_MAX) return fail(EOVERFLOW);
+                        store.regions[store.count].ptr = (void *)(store.base + section->addr - link);
+                        store.regions[store.count++].length = section->size;
+                        store.fixed_size += (section->size + 7) & ~7ULL;
+                    }
+                }
+            }
+        }
+        cmd = (const void *)((const char *)cmd + cmd->cmdsize);
+    }
+    return store.count >= 6 && store.extent < (128ULL << 20) ? 0 : fail(ENOEXEC);
+}
+
+static size_t record_size(unsigned mib) {
+    return store.fixed_size + (size_t)mib * (BLOCK / PAGE) * sizeof(Digest);
+}
+static size_t ram_bytes(const struct record *r) {
+    return (size_t)r->profile.ram_mib * BLOCK;
+}
+
+static bool within(uint64_t value, const struct record *r) {
+    return value - r->base < r->extent;
+}
+static void adjust(void *bytes, size_t n, const struct record *r) {
+    uint64_t *v = bytes;
+    for (size_t i = 0; i < n / 8; i++) {
+        if (within(v[i], r)) v[i] += store.base - r->base;
+    }
+}
+static void globals(struct record *r, bool restore) {
+    unsigned char *data = r->globals;
+    size_t offset = 0;
+    for (unsigned i = 0; i < store.count; i++) {
+        void *p = store.regions[i].ptr;
+        size_t length = store.regions[i].length;
+        if (restore) {
+            adjust(data + offset, length, r);
+            memcpy(p, data + offset, length);
+        } else memcpy(data + offset, p, length);
+        offset += (length + 7) & ~7ULL;
+    }
+}
+
+static int durable(int fd) {
+    if (fsync(fd)) return -1;
+    if (!fcntl(fd, F_FULLFSYNC) || errno == ENOTSUP || errno == EINVAL) return 0;
+    return -1;
+}
+static int full_io(int fd, void *bytes, size_t size, off_t offset, bool writing) {
+    while (size) {
+        ssize_t n = writing ? pwrite(fd, bytes, size, offset) : pread(fd, bytes, size, offset);
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) return -1;
+        if (!n) return fail(EIO);
+        size -= n;
+        bytes = (char *)bytes + n;
+        offset += n;
+    }
+    return 0;
+}
+static int exact(const char *path, size_t length) {
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return -1;
+    struct stat st;
+    if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size != (off_t)length) {
+        close(fd);
+        return fail(EBADMSG);
+    }
+    return fd;
+}
+static int write_file(const char *path, void *p, size_t n, bool sign) {
+    int fd = open(path, O_CREAT | O_WRONLY | O_EXCL | O_NOFOLLOW, 0600);
+    if (fd < 0) return -1;
+    int rc = full_io(fd, p, n, 0, true);
+    if (sign && !rc) {
+        Digest tag;
+        CCHmac(kCCHmacAlgSHA256, store.key, 32, p, n, tag);
+        rc = full_io(fd, tag, sizeof tag, n, true);
+    }
+    if (!rc) rc = durable(fd);
+    close(fd);
+    return rc;
+}
+static int read_file(const char *path, void *p, size_t n, bool sign) {
+    int fd = exact(path, n + (sign ? sizeof(Digest) : 0));
+    if (fd < 0) return -1;
+    int rc = full_io(fd, p, n, 0, false);
+    if (sign && !rc) {
+        Digest tag, actual;
+        rc = full_io(fd, tag, sizeof tag, n, false);
+        CCHmac(kCCHmacAlgSHA256, store.key, 32, p, n, actual);
+        if (!rc && memcmp(tag, actual, sizeof tag)) rc = fail(EBADMSG);
+    }
+    close(fd);
+    return rc;
+}
+static int sync_dir(const char *dir) {
+    int fd = open(dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+    if (fd < 0) return -1;
+    int rc = fsync(fd);
+    close(fd);
+    return rc;
+}
+static void path(char *out, int slot, const char *file) {
+    if (slot < 0) snprintf(out, PATH_MAX, "%s/%s", store.directory, file);
+    else snprintf(out, PATH_MAX, "%s/%d.%s", store.directory, slot, file);
+}
+
+// A 4 GiB guest has 32 MiB of page digests per generation. Even two
+// anonymous copies exceed the iOS extension's memory budget. Keep the
+// tables in unlinked, reclaimable files. Never load them across boots.
+// Use checked writes, not writable mappings that can fault on ENOSPC.
+struct digest_table {
+    int fd;
+    const Digest *pages;
+};
+static struct digest_table previous_hashes, pending_hashes, audit_hashes;
+#define TABLE_BYTES (MAX_PAGES * sizeof(Digest))
+
+static int open_table(struct digest_table *table) {
+    if (table->pages) return 0;
+    char file[PATH_MAX];
+    path(file, -1, "digests.XXXXXX");
+    int fd = mkstemp(file);
+    if (fd < 0) return -1;
+    if (unlink(file) || ftruncate(fd, TABLE_BYTES)) goto error;
+    void *pages = mmap(NULL, TABLE_BYTES, PROT_READ, MAP_SHARED, fd, 0);
+    if (pages == MAP_FAILED) goto error;
+    table->fd = fd;
+    table->pages = pages;
+    return 0;
+error: {
+    int error = errno;
+    close(fd);
+    return fail(error);
+}
+}
+
+static void close_table(struct digest_table *table) {
+    if (!table->pages) return;
+    munmap((void *)table->pages, TABLE_BYTES);
+    close(table->fd);
+    table->pages = NULL;
+}
+
+// A failed save can leave arbitrary contents in the pending table. Always
+// compare the complete output range, including pages absent from this cut.
+static int put_hashes(struct digest_table *table, unsigned start, const Digest *data, unsigned n) {
+    size_t bytes = n * sizeof(Digest);
+    if (!memcmp(table->pages + start, data, bytes)) return 0;
+    return full_io(table->fd, (void *)data, bytes, start * sizeof(Digest), true);
+}
+
+static void publish_hashes(void) {
+    struct digest_table spare = previous_hashes;
+    previous_hashes = pending_hashes;
+    pending_hashes = spare;
+}
+static int clone_fd(int src, const char *dest) {
+    if (unlink(dest) && errno != ENOENT) return -1;
+    return fclonefileat(src, AT_FDCWD, dest, 0);
+}
+
+// Only upgrade a cold 768 MiB Kotux image. Preserve the original before
+// Linux replays its journal and runs ext4 online resize. If interrupted,
+// retry without replacing any existing pre-upgrade copy.
+static int grow_disk(int fd) {
+    uint32_t sb[15];
+    if (full_io(fd, sb, sizeof sb, 1024, false)) return -1;
+    if ((sb[14] & 0xffff) != 0xef53 || sb[6] != 2 || sb[1] != TEMPLATE_SIZE / PAGE)
+        return fail(EINVAL);
+    if (durable(fd)) return -1;
+    char original[PATH_MAX];
+    path(original, -1, "before-growth.ext4");
+    for (unsigned retry = 1; fclonefileat(fd, AT_FDCWD, original, 0); retry++) {
+        if (errno != EEXIST) return -1;
+        char name[48];
+        snprintf(name, sizeof name, "before-growth-%u.ext4", retry);
+        path(original, -1, name);
+    }
+    if (sync_dir(store.directory) || ftruncate(fd, DISK_SIZE)) return -1;
+    return durable(fd);
+}
+
+static int marker(struct marker *m, bool publish) {
+    char name[PATH_MAX], temp[PATH_MAX];
+    path(name, -1, CURRENT);
+    if (!publish) {
+        if (read_file(name, m, sizeof *m, true)) return -1;
+        if (m->format != MARKER_FORMAT || m->current > 3 || m->fallback > 3) return fail(EBADMSG);
+        return 0;
+    }
+    path(temp, -1, "current.new");
+    unlink(temp);
+    m->format = MARKER_FORMAT;
+    if (write_file(temp, m, sizeof *m, true) || rename(temp, name)) return -1;
+    // Once rename succeeds a subsequent transaction must use the *new* slot
+    // even if flushing the directory fails. Never reuse the live generation.
+    if (sync_dir(store.directory)) return 1;
+    return 0;
+}
+
+// Called by synchronous IVD completion on any Linux CPU. Do not
+// publish a generation after a failed write, short transfer or barrier.
+void machine_disk_failed(void) { store.disk_error = EIO; }
+void machine_disk_write(uint64_t offset, size_t size) {
+    if (offset >= store.disk_bytes || !size || size > store.disk_bytes - offset) return;
+    for (size_t i = offset / BLOCK; i <= (offset + size - 1) / BLOCK; i++)
+        store.blocks[i] = 1;
+}
+static int disk_hash(int fd, struct record *r, bool checking) {
+    unsigned char *buf = malloc(BLOCK);
+    if (!buf) return -1;
+    int rc = 0;
+    Digest zero;
+    memset(buf, 0, BLOCK);
+    CC_SHA256(buf, BLOCK, zero);
+    off_t data = 0;
+    unsigned blocks = r->disk_bytes / BLOCK;
+    for (unsigned i = 0; i < blocks; i++) {
+        if (i % 8 == 0) machine_progress = 0.5 + 0.4 * i / blocks;
+        if (!checking && store.last && !store.frozen[i]) {
+            memcpy(r->disk[i], store.last->disk[i], sizeof(Digest));
+            continue;
+        }
+        // Holes have the digest of a zero block, even if an exported
+        // image subsequently materializes the zeros on another volume.
+        off_t offset = (off_t)i * BLOCK;
+        if (data <= offset) {
+            data = lseek(fd, offset, SEEK_DATA);
+            if (data < 0) {
+                if (errno == ENXIO) data = r->disk_bytes;
+                else { rc = -1; break; }
+            }
+        }
+        Digest sum;
+        if (data >= offset + BLOCK) memcpy(sum, zero, sizeof sum);
+        else {
+            if (full_io(fd, buf, BLOCK, offset, false)) { rc = -1; break; }
+            CC_SHA256(buf, BLOCK, sum);
+        }
+        if (!checking) memcpy(r->disk[i], sum, sizeof sum);
+        else if (memcmp(r->disk[i], sum, sizeof sum)) { rc = fail(EBADMSG); break; }
+    }
+    free(buf);
+    return rc;
+}
+
+#define TEST(bits,i) ((bits)[(i) >> 3] & (1 << ((i) & 7)))
+#define SET(bits,i) ((bits)[(i) >> 3] |= (1 << ((i) & 7)))
+
+static void relocation(struct record *r, unsigned i, const unsigned char *page) {
+    if (!TEST(r->kernel, i)) return;
+    for (unsigned k = 0; k < PAGE; k += 8) {
+        uint64_t word;
+        memcpy(&word, page + k, sizeof word);
+        if (within(word, r)) { SET(r->relocated, i); break; }
+    }
+}
+
+static int ram_root(struct record *r, const struct digest_table *table, bool checking) {
+    Digest sum;
+    CC_SHA256(table->pages, (CC_LONG)(ram_bytes(r) / PAGE * sizeof(Digest)), sum);
+    if (!checking) memcpy(r->ram_hash, sum, sizeof sum);
+    else if (memcmp(r->ram_hash, sum, sizeof sum)) return fail(EBADMSG);
+    return 0;
+}
+
+// Hash even kernel writes that bypass the CPU client. Each range owns
+// whole bitmap bytes. All seeks are absolute and reads use pread.
+#define RANGE_PAGES (8 * BLOCK / PAGE)
+_Static_assert(RANGE_PAGES % 8 == 0 && (256 * BLOCK / PAGE) % RANGE_PAGES == 0, "hash ranges");
+struct hash_work {
+    int fd;
+    struct record *record;
+    struct digest_table *table;
+    bool checking;
+    atomic_uint next, dirty;
+    atomic_int error;
+};
+static void *hash_ranges(void *arg) {
+    struct hash_work *work = arg;
+    struct record *r = work->record;
+    int fd = work->fd;
+    unsigned char *buf = calloc(1, BLOCK);
+    if (!buf) { work->error = ENOMEM; return NULL; }
+    Digest zero;
+    CC_SHA256(buf, PAGE, zero);
+    const size_t bytes_total = ram_bytes(r);
+    unsigned dirty = 0, i = 0, stop = 0;
+    while (!work->error) {
+        if (i == stop) {
+            i = atomic_fetch_add(&work->next, RANGE_PAGES);
+            if (i >= bytes_total / PAGE) break;
+            stop = i + RANGE_PAGES;
+        }
+        off_t offset = (off_t)i * PAGE;
+        off_t data = lseek(fd, offset, SEEK_DATA);
+        if (data < 0) {
+            if (errno == ENXIO) data = bytes_total;
+            else { work->error = errno; break; }
+        }
+        bool hole = data > offset;
+        off_t end = hole ? data : lseek(fd, offset, SEEK_HOLE);
+        if (end <= offset || (uint64_t)end > bytes_total || end % PAGE) { work->error = EIO; break; }
+        size_t bytes = end - offset;
+        if (bytes > BLOCK) bytes = BLOCK;
+        if (bytes > (stop - i) * PAGE) bytes = (stop - i) * PAGE;
+        if (!hole && full_io(fd, buf, bytes, offset, false)) { work->error = errno; break; }
+        Digest sums[BLOCK/PAGE];
+        unsigned start = i;
+        for (size_t j = 0; j < bytes; j += PAGE, i++) {
+            unsigned char *sum = sums[i-start];
+            // APFS can allocate a full extent of zeros after even a small
+            // shared write. A full byte comparison also covers explicit zero
+            // fills. The authenticated digest is identical to a sparse hole.
+            static const unsigned char empty[PAGE];
+            bool blank = hole || !memcmp(buf+j, empty, PAGE);
+            if (blank) memcpy(sum, zero, sizeof(Digest));
+            else CC_SHA256(buf+j, PAGE, sum);
+            if (work->checking) continue;
+            if (memcmp(store.last ? previous_hashes.pages[i] : zero, sum, sizeof(Digest))) {
+                SET(r->dirty, i);
+                dirty++;
+            }
+            if (!blank) relocation(r, i, buf+j);
+        }
+        if (put_hashes(work->table, start, sums, i-start)) { work->error = errno; break; }
+        if (i == stop)
+            atomic_fetch_add_explicit(&machine_progress, 0.4 * RANGE_PAGES * PAGE / bytes_total, memory_order_relaxed);
+    }
+    atomic_fetch_add(&work->dirty, dirty);
+    free(buf);
+    return NULL;
+}
+
+static int scan_hash(int fd, struct record *r, struct digest_table *table, bool checking) {
+    if (open_table(table)) return -1;
+    struct hash_work work = {.fd = fd, .record = r, .table = table, .checking = checking};
+    // Bound concurrency on the phone. The writer can process all ranges
+    // itself for a small image or if a helper cannot be started.
+    struct stat st;
+    pthread_t helper;
+    bool parallel = !fstat(fd, &st) && st.st_blocks >= 128 * BLOCK / 512 &&
+                    !pthread_create(&helper, NULL, hash_ranges, &work);
+    hash_ranges(&work);
+    if (parallel) pthread_join(helper, NULL);
+    if (work.error) return fail(work.error);
+    if (!checking) atomic_store(&changed, work.dirty);
+    return ram_root(r, table, checking);
+}
+
+#include "dirty.inc"
+
+static int file_hash(int slot, struct record *r, bool ram, bool check) {
+    char file[PATH_MAX];
+    if (ram && check) path(file, -1, "working.ram");
+    else path(file, slot, ram ? "ram" : "ext4");
+    int fd = exact(file, ram ? ram_bytes(r) : r->disk_bytes);
+    if (fd < 0) return -1;
+    int rc = ram ? snapshot_hash(fd, r, check) : disk_hash(fd, r, check);
+    if (!rc && !check) rc = durable(fd);
+    close(fd);
+    return rc;
+}
+
+// Split verification evenly between RAM and disk. Leave room for staging
+// and final publication or resume. Only the machine state signals success.
+static int verify_pair(int slot, struct record *r, bool check) {
+    machine_progress = 0.1;
+    if (file_hash(slot, r, true, check) || file_hash(slot, r, false, check)) return -1;
+    machine_progress = 0.9;
+    return 0;
+}
+
+static int inject(const char *stage) {
+    (void)stage;
+#ifdef KOTUX_TESTING
+    const char *where = getenv("KOTUX_FAULT");
+    if (where && !strcmp(stage, where)) {
+        if (!strcmp(stage, "full")) return fail(ENOSPC);
+        _exit(77);
+    }
+#endif
+    return 0;
+}
+
+// There is one checkpoint thread in Linux and at most one host writer.
+// A regular save keeps state 3 until publication, but lets all CPUs
+// continue as soon as the writer stops reading the live machine.
+static pthread_mutex_t staging = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t staged = PTHREAD_COND_INITIALIZER;
+static bool released;
+static uint64_t release_time;
+
+static void unfreeze(void) {
+    pthread_mutex_lock(&staging);
+    release_time = RAW_NOW();
+    released = true;
+    pthread_cond_signal(&staged);
+    pthread_mutex_unlock(&staging);
+}
+
+int machine_ram_fd(void) { return store.ram; }
+#include "journal.inc"
+
+static int commit(bool background) {
+    if (store.disk_error) return fail(store.disk_error);
+    struct statfs stats;
+    if (fstatfs(store.ram, &stats)) return -1;
+    if ((uint64_t)stats.f_bavail * stats.f_bsize < store.fixed_size + MAX_BATCH * sizeof(struct entry))
+        return fail(ENOSPC);
+    int slot = 1;
+    struct marker m = {0};
+    if (store.last) {
+        if (marker(&m, false)) return -1;
+        while (slot == (int)m.current || slot == (int)m.fallback) slot++;
+    }
+    struct record *r = calloc(1, store.fixed_size);
+    if (!r) return -1;
+    r->format = RECORD_FORMAT;
+    r->disk_bytes = store.disk_bytes;
+    r->profile = machine_profile;
+    r->generation = atomic_load(&committed) + 1;
+    r->base = store.base;
+    r->extent = store.extent;
+    r->ram = (uintptr_t)kotux_ram;
+    r->created = time(NULL);
+    r->bytes = store.fixed_size;
+    memcpy(r->uuid, store.uuid, 16);
+    memcpy(r->identity, store.identity, 32);
+    kotux_kernel_pages(r->kernel);
+    globals(r, false);
+    char file[PATH_MAX];
+    struct batch batch = {0};
+    if (capture_ram(slot, r, &batch) || inject("ram") || fsync(kotux_disk_fd)) goto done;
+    path(file, slot, "ext4");
+    if (clone_fd(kotux_disk_fd, file) || inject("disk")) goto done;
+    if (tracker_cut()) goto done;
+    // No guest writes are possible before unfreeze. From here on the
+    // writer uses only frozen pages, immutable files, globals and this map.
+    for (unsigned i = 0; i < BLOCKS; ++i)
+        store.frozen[i] = atomic_exchange_explicit(&store.blocks[i], 0, memory_order_relaxed);
+    if (background) unfreeze();
+#ifdef KOTUX_TESTING
+    if (background) {
+        path(file, -1, "test-hold");
+        if (!access(file, F_OK)) {
+            note("test staged", r->generation, 0);
+            while (!access(file, F_OK)) usleep(10000);
+            path(file, -1, "test-full");
+            if (!unlink(file)) { errno = ENOSPC; goto retry; }
+        }
+    }
+#endif
+    if (inject("full")) goto retry;
+    if (verify_pair(slot, r, false)) goto retry;
+    batch.count = atomic_load(&changed);
+    if (batch.incremental && batch.count <= MAX_BATCH &&
+        batch.count <= MAX_ENTRIES - store.last->entries) {
+        // Keep the immutable cut open while its slot name is replaced
+        // with a clone of the previous base for the new journal.
+        path(file, slot, "ram");
+        int source = exact(file, ram_bytes(r));
+        if (source < 0) goto retry;
+        int rc = append_frame(slot, r, source, batch.count);
+        close(source);
+        if (rc) goto retry;
+    } else {
+        path(file, slot, "journal");
+        if (unlink(file) && errno != ENOENT) goto retry;
+    }
+#ifdef KOTUX_TESTING
+    if (audit_ram(slot, r, &batch)) goto retry;
+#endif
+    path(file, slot, "state");
+    if (unlink(file) && errno != ENOENT) goto retry;
+    if (write_file(file, r, r->bytes, true) || sync_dir(store.directory) ||
+        inject("state")) goto retry;
+    m.current = slot;
+    m.fallback = store.slot;
+    int published = marker(&m, true);
+    if (published < 0) goto retry;
+    publish_hashes();
+    free(store.last);
+    store.last = r;
+    store.slot = slot;
+    store.force_full = false;
+    if (published > 0) return fail(EIO);
+    return 0;
+retry:
+    tracker_retry();
+    // Carry unpublished writes into the retry, including writes made by
+    // the guest after the cut. Never clear a live bit on failure.
+    for (unsigned i = 0; i < BLOCKS; ++i)
+        if (store.frozen[i]) store.blocks[i] = 1;
+done:
+    free(r);
+    return -1;
+}
+
+// Bound allocation independently of the unauthenticated header. read_file
+// rechecks the exact length and HMAC before we use any saved dimensions.
+static int read_record(const char *file, struct record **out) {
+    struct stat st;
+    if (lstat(file, &st)) return -1;
+    // Older builds used smaller bitmaps or stored the page table here.
+    // Authenticate the common header before reporting a build mismatch.
+    if (!S_ISREG(st.st_mode) || st.st_size < (off_t)(offsetof(struct record, kernel) + sizeof(Digest)) ||
+        st.st_size > (off_t)(record_size(KOTUX_MAX_MIB) + sizeof(Digest))) return fail(EBADMSG);
+    size_t size = st.st_size - sizeof(Digest);
+    struct record *r = malloc(size);
+    if (!r) return -1;
+    if (read_file(file, r, size, true)) goto bad;
+    if (r->format != RECORD_FORMAT || r->extent != store.extent ||
+        memcmp(r->uuid, store.uuid, 16)) { errno = ENOEXEC; goto bad; }
+    if (size != store.fixed_size || r->bytes != size || !machine_valid(r->profile) ||
+        r->disk_bytes < DISK_MIN || r->disk_bytes > DISK_MAX || r->disk_bytes % BLOCK ||
+        r->frames > MAX_FRAMES || r->entries > MAX_ENTRIES) {
+        errno = EBADMSG;
+        goto bad;
+    }
+    *out = r;
+    return 0;
+bad:
+    free(r);
+    return -1;
+}
+
+static int load(int slot, struct record **out, bool check_key) {
+    char file[PATH_MAX];
+    struct record *r;
+    path(file, slot, "state");
+    if (read_record(file, &r)) return -1;
+    if (check_key && memcmp(r->identity, store.identity, sizeof(Digest))) { errno = EACCES; goto bad; }
+    path(file, -1, "working.ram");
+    if (materialize(slot, r, file) || verify_pair(slot, r, true)) goto bad;
+    publish_hashes();
+    *out = r;
+    return 0;
+bad:
+    free(r);
+    return -1;
+}
+
+// When the UI was killed the previous kernel can still be tearing down
+// mappings. A new owner must acquire both exclusive locks before proceeding.
+static int exclusive(int fd) {
+    for (int attempt = 0; flock(fd, LOCK_EX | LOCK_NB); attempt++) {
+        if (errno != EWOULDBLOCK || attempt == 75) return -1;
+        usleep(10000);
+    }
+    return 0;
+}
+
+#if TARGET_OS_IOS || TARGET_OS_VISION || defined(KOTUX_TESTING)
+// iOS terminates a suspended extension holding App Group locks (0xdead10cc).
+// Drop them only after the writer finishes and all CPUs are parked, before
+// reporting the pause to the app. Keep the descriptors and mappings alive.
+static void unlock_machine(void) {
+    flock(kotux_disk_fd, LOCK_UN);
+    flock(store.lock, LOCK_UN);
+}
+
+static int same_file(int fd, const char *name) {
+    struct stat held, current;
+    if (fstat(fd, &held) || lstat(name, &current)) return -1;
+    return held.st_dev == current.st_dev && held.st_ino == current.st_ino ? 0 : fail(ESTALE);
+}
+
+// A different kernel may have started and exited while we slept. Every
+// boot or restore replaces working.ram, even if the disk name didn't change.
+// Never resume or export a stale machine. Don't block the UI on another owner.
+static int relock_machine(void) {
+    if (flock(store.lock, LOCK_EX | LOCK_NB)) return errno;
+    char file[PATH_MAX];
+    path(file, -1, "lock");
+    int error = 0;
+    if (same_file(store.lock, file) || flock(kotux_disk_fd, LOCK_EX | LOCK_NB) ||
+        same_file(kotux_disk_fd, store.disk)) error = errno;
+    path(file, -1, "working.ram");
+    if (!error && same_file(store.ram, file)) error = errno;
+    if (error) unlock_machine();
+    return error;
+}
+#else
+static void unlock_machine(void) {}
+static int relock_machine(void) { return 0; }
+#endif
+
+static int lock_machine(const char *disk, bool create) {
+    if (strlen(disk) > PATH_MAX - 64) return fail(ENAMETOOLONG);
+    strcpy(store.disk, disk);
+    snprintf(store.directory, PATH_MAX, "%s.machine", disk);
+    if (create && mkdir(store.directory, 0700) && errno != EEXIST) return -1;
+    struct stat s;
+    if (lstat(store.directory, &s) || !S_ISDIR(s.st_mode)) return fail(ENOTDIR);
+    char file[PATH_MAX];
+    path(file, -1, "lock");
+    store.lock = open(file, O_RDWR | O_NOFOLLOW | O_CREAT, 0600);
+    if (store.lock < 0 || exclusive(store.lock)) return -1;
+    path(file, -1, "auth");
+    if (read_file(file, store.key, sizeof store.key, false)) {
+        if (!create || errno != ENOENT) return -1;
+        char current[PATH_MAX];
+        path(current, -1, CURRENT);
+        if (access(current, F_OK) == 0 || errno != ENOENT) return fail(EBADMSG);
+        arc4random_buf(store.key, sizeof store.key);
+        if (write_file(file, store.key, sizeof store.key, false)) return -1;
+    }
+    return 0;
+}
+
+static int prepare_files(const char *disk, const char *key) {
+    if (lock_machine(disk, true)) return -1;
+    char file[PATH_MAX];
+    struct stat s;
+    CC_SHA256(key, (CC_LONG)strlen(key), store.identity);
+    struct marker m;
+    if (marker(&m, false)) {
+        if (errno != ENOENT) return -1;
+        m.current = 0;
+    }
+    if (m.current) {
+        int slot = m.current;
+        if (load(slot, &store.last, true)) {
+            if (errno != EBADMSG && errno != ENOENT) return -1;
+            if (!m.fallback || load(m.fallback, &store.last, true)) return -1;
+            slot = m.fallback;
+            note("integrity failure, using previous", store.last->generation, 0);
+        }
+        machine_profile = store.last->profile;
+        store.slot = slot;
+        atomic_store(&saved_at, store.last->created);
+        atomic_store(&committed, store.last->generation);
+    }
+    path(file, -1, "working.ram");
+    // Never truncate a file that a paused predecessor may still have mapped.
+    if (!store.last && unlink(file) && errno != ENOENT) return -1;
+    store.ram = open(file, O_RDWR | O_NOFOLLOW | (store.last ? 0 : O_CREAT | O_EXCL), 0600);
+    if (store.ram < 0 || (!store.last && ftruncate(store.ram, kotux_ram_bytes()))) return -1;
+    void *hint = store.last ? (void *)store.last->ram : RAM_HINT;
+    store.force_full = false;
+    kotux_ram = mmap(hint, kotux_ram_bytes(), PROT_READ | PROT_WRITE,
+                      MAP_SHARED, store.ram, 0);
+    if (kotux_ram == MAP_FAILED) return -1;
+    if (kotux_ram != hint && store.last) return fail(EADDRINUSE);
+    if (store.last) {
+        char src[PATH_MAX];
+        path(src, store.slot, "ext4");
+        path(file, -1, "previous.ext4");
+        if (unlink(file) && errno != ENOENT) return -1;
+        if (clonefile(src, file, 0)) return -1;
+    } else strcpy(file, disk);
+    kotux_disk_fd = open(file, O_RDWR | O_NOFOLLOW);
+    if (kotux_disk_fd < 0 || exclusive(kotux_disk_fd)) return -1;
+    if (fstat(kotux_disk_fd, &s) || !S_ISREG(s.st_mode)) return fail(EINVAL);
+    if (!store.last && s.st_size == TEMPLATE_SIZE) {
+        if (grow_disk(kotux_disk_fd)) return -1;
+        s.st_size = DISK_SIZE;
+    }
+    if (s.st_size < DISK_MIN || s.st_size > DISK_MAX || s.st_size % BLOCK ||
+        (store.last && store.last->disk_bytes != s.st_size)) return fail(EINVAL);
+    store.disk_bytes = s.st_size;
+    if (store.last) {
+        int previous = open(disk, O_RDWR | O_NOFOLLOW);
+        if (previous < 0 && errno != ENOENT) return -1;
+        int error = 0;
+        if (previous >= 0) {
+            // Preserve the pre-rollback disk for independent file recovery.
+            // The guest only sees the disk paired with the restored RAM.
+            if (exclusive(previous) || renamex_np(file, disk, RENAME_SWAP))
+                error = errno;
+            close(previous);
+        } else if (rename(file, disk)) error = errno;
+        if (error) return fail(error);
+    }
+    return 0;
+}
+#if TARGET_OS_VISION
+// A framework survives a disk switch. Preserve only the same explicit set
+// of Linux globals as a checkpoint, never dyld or host-library state.
+static struct record *cold_boot;
+static atomic_bool retiring;
+extern void finish_cpu(void);
+
+void machine_reset_checkpoint(void) {
+    globals(cold_boot, true);
+    memset(&store, 0, sizeof store);
+    store.lock = store.ram = -1;
+    request = lastError = 0;
+    clock_offset = changed = duration = pause_ms = 0;
+    ready = retiring = pressure = input_pending = false;
+    kotux_state = 0;
+}
+#endif
+
+int machine_prepare(const char *disk, const char *key, bool *resume, long *delta) {
+    if (layout() || prepare_files(disk, key)) return -1;
+#if TARGET_OS_VISION
+    if (!cold_boot) {
+        cold_boot = calloc(1, store.fixed_size);
+        if (!cold_boot) return fail(ENOMEM);
+        cold_boot->base = store.base;
+        globals(cold_boot, false);
+    }
+#endif
+    atomic_store(&lastError, 0);
+    struct record *r = store.last;
+    *resume = r != NULL;
+    if (r) {
+        *delta = store.base - r->base;
+        // Only kernel pages with image references need writes. All other
+        // pages remain file mappings, faulted in by the restored guest.
+        if (*delta) for (unsigned p = 0; p < ram_bytes(r) / PAGE; p++) {
+            if (TEST(r->relocated, p))
+                adjust((unsigned char *)kotux_ram + p * PAGE, PAGE, r);
+        }
+        globals(r, true);
+        note("restoring", r->generation, 0);
+    }
+    return tracker_start(r, r && *delta);
+}
+void machine_release(void) {
+    tracker_stop();
+    if (kotux_ram && kotux_ram != MAP_FAILED) munmap(kotux_ram, kotux_ram_bytes());
+    kotux_ram = NULL;
+    if (kotux_disk_fd >= 0) close(kotux_disk_fd);
+    if (store.ram >= 0) close(store.ram);
+    if (store.lock >= 0) close(store.lock);
+    store.ram = kotux_disk_fd = store.lock = -1;
+    free(store.last);
+    store.last = NULL;
+    close_table(&previous_hashes);
+    close_table(&pending_hashes);
+    close_table(&audit_hashes);
+    store.slot = 0;
+    machine_progress = -1;
+    atomic_store(&saved_at, 0);
+    atomic_store(&committed, 0);
+}
+
+static void reclaim(void) {
+    if (atomic_exchange(&pressure, false) && !store.last->frames && !store.force_full) {
+        madvise(kotux_ram, kotux_ram_bytes(), MADV_DONTNEED);
+    }
+}
+// This rendezvous is host state, never part of the authenticated guest.
+// Each secondary parks on its Linux stop thread. stop_machine prevents
+// a new round until every participant has returned from this one.
+static pthread_mutex_t barrier = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t rendezvous = PTHREAD_COND_INITIALIZER;
+static unsigned parked;
+void kotux_park_secondary(void) {
+    pthread_mutex_lock(&barrier);
+    parked++;
+    pthread_cond_broadcast(&rendezvous);
+    while (parked) pthread_cond_wait(&rendezvous, &barrier);
+    pthread_mutex_unlock(&barrier);
+#if TARGET_OS_VISION
+    if (retiring) finish_cpu();
+#endif
+}
+void kotux_wait_secondary(unsigned expected) {
+    pthread_mutex_lock(&barrier);
+    while (parked < expected) pthread_cond_wait(&rendezvous, &barrier);
+    pthread_mutex_unlock(&barrier);
+}
+void kotux_release_secondary(void) {
+    pthread_mutex_lock(&barrier);
+    parked = 0;
+    pthread_cond_broadcast(&rendezvous);
+    pthread_mutex_unlock(&barrier);
+}
+
+#if TARGET_OS_VISION
+void machine_finish_checkpoint(void) {
+    if (kotux_state != 4) return;
+    pthread_mutex_lock(&sleeping);
+    retiring = true;
+    kotux_state = 0;
+    pthread_cond_broadcast(&resumed);
+    pthread_mutex_unlock(&sleeping);
+    kotux_release_secondary();
+}
+#endif
+
+struct save_job {
+    uint64_t start;
+    int operation;
+    bool background;
+};
+static void *save_worker(void *arg) {
+    // Copy the arguments before releasing the guest stack.
+    const struct save_job job = *(struct save_job *)arg;
+    pthread_mutex_lock(&transaction);
+    int error = commit(job.background) ? errno : 0;
+    uint64_t finish = RAW_NOW();
+    if (!job.background && !error) reclaim();
+    uint64_t cut = job.background && released ? release_time : finish;
+    atomic_store(&pause_ms, (cut - job.start) / 1000000);
+    atomic_store(&duration, (finish - job.start) / 1000000);
+    atomic_store(&lastError, error);
+    if (store.last) {
+        // A marker rename can succeed even if the final directory sync failed.
+        if (!error) atomic_store(&saved_at, store.last->created);
+        atomic_store(&committed, store.last->generation);
+    }
+    machine_progress = -1;
+    if (job.background) {
+        if (!released) unfreeze(); // failure before capture finished
+        if (job.operation || error)
+            note(error ? "save failed, retaining" : "saved", committed, error);
+        schedule_after(job.start, finish, error);
+        atomic_store(&kotux_state, 1);
+    }
+    pthread_mutex_unlock(&transaction);
+    return NULL;
+}
+void machine_started(void) {
+    machine_progress = -1;
+    last_poll = RAW_NOW();
+    reset_schedule();
+    atomic_store(&ready, true);
+}
+int machine_halted(void) {
+    atomic_store(&ready, false);
+    // No writer may publish an older snapshot after we retire the marker.
+    pthread_mutex_lock(&transaction);
+    struct marker m = {0};
+    if (store.disk_error || durable(kotux_disk_fd) || marker(&m, true)) {
+        lastError = store.disk_error ? store.disk_error : errno;
+        note("could not retire", committed, lastError);
+    } else lastError = 0;
+    unlock_machine();
+    pthread_mutex_unlock(&transaction);
+    return lastError ? -1 : 0;
+}
+// Session shutdown must stop the guest even if storage is full. Keep the
+// ordinary CLI suspend operation retryable on failure.
+void kotux_quiesce(void) {
+    kotux_pause_network();
+    // A writer can move from saving to running between two loads.
+    int state = atomic_load(&kotux_state);
+    if (state == 1 || state == 3) atomic_store(&request, QUIESCE);
+}
+int kotux_cancel_quiesce(void) {
+    int pending = QUIESCE;
+    if (kotux_state != 1 || !atomic_compare_exchange_strong(&request, &pending, 0))
+        return EBUSY;
+    if (kotux_open_network()) {
+        int error = errno;
+        kotux_quiesce();
+        return error;
+    }
+    return 0;
+}
+
+// The guest normally polls every 100 ms. If an idle guest missed its
+// one-shot wakeup, recheck timers on all CPUs without waiting on a writer
+// or touching a frozen snapshot. Never advance the guest clock by hand.
+uint64_t kotux_check_guest(void) {
+    if (!ready || kotux_state != 1) return 0;
+    uint64_t poll = last_poll, now = RAW_NOW();
+    if (now < poll + 2000000000ULL) return 0;
+    if (now >= last_wake + 2000000000ULL && !pthread_mutex_trylock(&irq)) {
+        if (ready && kotux_state == 1 && last_poll == poll) {
+            last_wake = now;
+            kotux_wake_timers();
+        }
+        pthread_mutex_unlock(&irq);
+    }
+    return (now - poll) / 1000000;
+}
+int kotux_requested(void) {
+    if (!ready) return 0;
+    last_poll = RAW_NOW();
+    kotux_expire_session();
+    if (kotux_state == 3) return 0;
+    if (request) return 1;
+#ifdef KOTUX_TESTING
+    // Keep the exact crash-injection generation deterministic during full audits.
+    if (getenv("KOTUX_MANUAL_ONLY")) return 0;
+#endif
+    if (last_poll < store.deadline || last_poll < store.last_cut + SECOND) return 0;
+    // Explicit requests above bypass this gate, including manual and lifecycle saves.
+    if (!pressure && (machine_audio_duplex(last_poll) ||
+        desktop_save_deferred(last_poll, store.last_cut, atomic_load(&desktop_input)))) return 0;
+    return input_pending || cpu_active() || last_poll >= store.last_cut + store.idle * SECOND;
+}
+int kotux_capture(void) {
+    uint64_t start = RAW_NOW();
+    int operation = atomic_exchange(&request, 0);
+    atomic_store(&kotux_state, 3);
+    bool busy = atomic_exchange(&input_pending, false) || cpu_active();
+    store.activity = machine_instructions();
+    store.last_cut = start;
+    if (busy || operation) store.idle = 4;
+    else if (store.idle < 10) store.idle += 2;
+    pthread_mutex_lock(&irq);
+    pthread_t writer;
+    struct save_job job = {start, operation, operation < SUSPEND && !pressure};
+    released = false;
+    int error = pthread_create(&writer, NULL, save_worker, &job);
+    if (!error && job.background) {
+        pthread_detach(writer);
+        pthread_mutex_lock(&staging);
+        while (!released) pthread_cond_wait(&staged, &staging);
+        pthread_mutex_unlock(&staging);
+        pthread_mutex_unlock(&irq);
+        // A later suspend or session deadline requires a fresh cut: the
+        // CPUs may already have run past this one by publication time.
+        return 0;
+    }
+    if (!error) pthread_join(writer, NULL);
+    else lastError = error;
+    pthread_mutex_unlock(&irq);
+    // A shutdown requested during this save can use the same frozen state.
+    if (request == QUIESCE) operation = atomic_exchange(&request, 0);
+    if (operation || lastError)
+        note(lastError ? "save failed, retaining" : "saved", committed, lastError);
+    bool pause = operation == QUIESCE || (operation == SUSPEND && !lastError);
+    if (pause) {
+        pthread_mutex_lock(&sleeping);
+        if (!lastError && !store.last->frames && !store.force_full)
+            madvise(kotux_ram, kotux_ram_bytes(), MADV_DONTNEED);
+        kotux_pause_network();
+        uint64_t then = kotux_monotonic();
+        unlock_machine();
+        atomic_store(&kotux_state, lastError ? 5 : 4);
+        while (kotux_state == 4 || kotux_state == 5)
+            pthread_cond_wait(&resumed, &sleeping);
+#if TARGET_OS_VISION
+        if (retiring) {
+            pthread_mutex_unlock(&sleeping);
+            finish_cpu();
+        }
+#endif
+        kotux_clock_resume(then);
+        pthread_mutex_unlock(&sleeping);
+    }
+    last_poll = RAW_NOW();
+    if (pause) reset_schedule();
+    else schedule_after(start, last_poll, lastError);
+    atomic_store(&kotux_state, 1);
+    return pause;
+}
+void kotux_woke(void) {
+    note("resumed", committed, 0);
+    machine_started();
+}
+void kotux_request(int pause) {
+    int op = pause ? SUSPEND : SAVE;
+    int state = atomic_load(&kotux_state);
+    if (state == 1 || state == 3) {
+        int old = atomic_load(&request);
+        while (op > old && !atomic_compare_exchange_weak(&request, &old, op)) {}
+    }
+}
+int kotux_continue(void) {
+#ifdef KOTUX_TESTING
+    // The failed-save fixture restores available space before retrying.
+    if (kotux_state == 5) unsetenv("KOTUX_FAULT");
+#endif
+    pthread_mutex_lock(&sleeping);
+    int error = (kotux_state == 4 || kotux_state == 5) ? relock_machine() : EINVAL;
+    if (!error && kotux_open_network()) {
+        error = errno;
+        unlock_machine();
+    }
+    if (!error) {
+        atomic_store(&request, 0);
+        atomic_store(&kotux_state, 1);
+        pthread_cond_signal(&resumed);
+    }
+    pthread_mutex_unlock(&sleeping);
+    return error;
+}
+void kotux_pressure(void) { machine_pressure(); pressure = true; kotux_request(0); }
+double kotux_progress(void) {
+    // A queued suspension may still be waiting on an unrelated autosave.
+    return request == QUIESCE ? -1 : machine_progress;
+}
+uint64_t kotux_generation(void) { return committed; }
+uint64_t kotux_saved_at(void) { return saved_at; }
+uint64_t kotux_changed(void) { return changed; }
+uint64_t kotux_duration(void) { return duration; }
+uint64_t kotux_pause_ms(void) { return pause_ms; }
+int kotux_last_error(void) { return lastError; }
+uint64_t kotux_resident(void) {
+    if (!ready) return 0;
+    int size = getpagesize();
+    size_t bytes = kotux_ram_bytes();
+    char *pages = malloc(bytes / size);
+    if (!pages) return 0;
+    uint64_t total = 0;
+    if (!mincore(kotux_ram, bytes, pages))
+        for (unsigned i = 0; i < bytes / size; i++)
+            if (pages[i] & MINCORE_INCORE) total += size;
+    free(pages);
+    return total;
+}
+
+// A backup contains a normal ext4 disk and the authenticated continuation.
+// The local authentication key never leaves the original machine directory.
+static const char *backup_names[] = {"disk.ext4", "memory.ram", "execution.state"};
+static const char *suffixes[] = {"ext4", "ram", "state"};
+static int transfer(int slot, const char *dir, bool restore, const struct record *r) {
+    if (strlen(dir) > PATH_MAX - 64) return fail(ENAMETOOLONG);
+    char temp[PATH_MAX], local[PATH_MAX], backup[PATH_MAX];
+    if (!restore) {
+        snprintf(temp, sizeof temp, "%s.XXXXXX", dir);
+        if (!mkdtemp(temp)) return -1;
+    }
+    int error = 0;
+    for (int i = 0; i < 3; i++) {
+        path(local, slot, suffixes[i]);
+        snprintf(backup, sizeof backup, "%s/%s", restore ? dir : temp, backup_names[i]);
+        size_t n = i == 0 ? r->disk_bytes : i == 1 ? ram_bytes(r) : r->bytes + sizeof(Digest);
+        if (!restore && i == 1) {
+            if (materialize(slot, r, backup)) error = errno;
+            if (error) break;
+            continue;
+        }
+        if (!restore && i == 2) {
+            // Backups remain self-contained even in the middle of a journal.
+            struct record *flat = malloc(r->bytes);
+            if (!flat) { error = ENOMEM; break; }
+            memcpy(flat, r, r->bytes);
+            flat->entries = flat->frames = 0;
+            memset(flat->journal, 0, sizeof flat->journal);
+            if (write_file(backup, flat, flat->bytes, true)) error = errno;
+            free(flat);
+            break;
+        }
+        int fd = exact(restore ? backup : local, n);
+        if (fd < 0) { error = errno; break; }
+        const char *destination = restore ? local : backup;
+        if (clone_fd(fd, destination)) error = errno;
+        close(fd);
+        if (error) break;
+        fd = exact(destination, n);
+        if (fd < 0) { error = errno; break; }
+        if (durable(fd)) error = errno;
+        close(fd);
+        if (error) break;
+    }
+    if (restore) return error ? fail(error) : sync_dir(store.directory);
+    if (!error && (sync_dir(temp) || renamex_np(temp, dir, RENAME_EXCL))) error = errno;
+    if (error) {
+        for (int i = 0; i < 3; i++) {
+            snprintf(backup, sizeof backup, "%s/%s", temp, backup_names[i]);
+            unlink(backup);
+        }
+        rmdir(temp);
+        return fail(error);
+    }
+    return 0;
+}
+
+int kotux_export(const char *dir) {
+    pthread_mutex_lock(&transaction);
+    int error = kotux_state == 4 && store.last ? relock_machine() : EBUSY;
+    if (!error) {
+        if (transfer(store.slot, dir, false, store.last)) error = errno;
+        unlock_machine();
+    }
+    pthread_mutex_unlock(&transaction);
+    return error;
+}
+
+// Called only by the idle service, after load() verified the source, the
+// entire journal and the disk. The caller owns an unpublished staging folder.
+// Re-key the continuation locally. Never sign an imported execution record.
+static int fork_session(int slot, const char *disk, struct record *r) {
+    char folder[PATH_MAX], file[PATH_MAX], source[PATH_MAX];
+    if (strlen(disk) > PATH_MAX - 64) return fail(ENAMETOOLONG);
+    snprintf(folder, sizeof folder, "%s.machine", disk);
+    if (mkdir(folder, 0700)) return -1;
+    path(source, slot, "ext4");
+    if (clonefile(source, disk, CLONE_NOFOLLOW)) return -1;
+    snprintf(file, sizeof file, "%s/1.ext4", folder);
+    if (clonefile(source, file, CLONE_NOFOLLOW)) return -1;
+    path(source, -1, "working.ram"); // materialized and checked by load()
+    snprintf(file, sizeof file, "%s/1.ram", folder);
+    if (clonefile(source, file, CLONE_NOFOLLOW)) return -1;
+
+    strlcpy(store.directory, folder, sizeof store.directory);
+    arc4random_buf(store.key, sizeof store.key);
+    path(file, -1, "auth");
+    if (write_file(file, store.key, sizeof store.key, false)) return -1;
+    r->entries = r->frames = 0;
+    memset(r->journal, 0, sizeof r->journal);
+    path(file, 1, "state");
+    if (write_file(file, r, r->bytes, true)) return -1;
+    struct marker m = { .current = 1 };
+    return marker(&m, true);
+}
+
+// Growing the container is a single sparse extension. ext4 resizes at
+// mount. No checkpoint may retain the previous block device geometry.
+static int extend_disk(const char *disk, const char *gib) {
+    char *end;
+    unsigned long n = strtoul(gib, &end, 10);
+    if (*end || !n || n > DISK_MAX >> 30) return fail(EINVAL);
+    int fd = open(disk, O_RDWR | O_NOFOLLOW);
+    if (fd < 0) return -1;
+    struct stat st;
+    off_t bytes = (off_t)n << 30;
+    int rc = -1;
+    if (!exclusive(fd) && !fstat(fd, &st)) {
+        uint32_t sb[15];
+        if (!S_ISREG(st.st_mode) || bytes <= st.st_size || st.st_size < DISK_MIN || st.st_size % BLOCK)
+            errno = EINVAL;
+        else if (!full_io(fd, sb, sizeof sb, 1024, false)) {
+            if ((sb[14] & 0xffff) != 0xef53 || sb[6] != 2 || !sb[1] || sb[1] > st.st_size / PAGE)
+                errno = EINVAL;
+            else if (!ftruncate(fd, bytes)) rc = durable(fd);
+        }
+    }
+    close(fd);
+    return rc;
+}
+
+static int offline(const char *disk, const char *dir, int operation) {
+    struct marker m;
+    if (operation < KOTUX_BACKUP || operation > KOTUX_GROW) return fail(EINVAL);
+    struct stat st;
+    bool fresh = operation == KOTUX_CLONE || operation == KOTUX_GROW || operation == KOTUX_DISK;
+    if (fresh && (lstat(disk, &st) || !S_ISREG(st.st_mode))) return fail(ENOENT);
+    if (lock_machine(disk, fresh)) return -1;
+    if (marker(&m, false)) {
+        if (!fresh || errno != ENOENT) return -1;
+        m = (struct marker){0};
+    }
+    if (operation == KOTUX_GROW)
+        return m.current ? fail(EBUSY) : extend_disk(disk, dir);
+    if (operation == KOTUX_CLONE && !m.current) return clonefile(disk, dir, CLONE_NOFOLLOW);
+    if (operation == KOTUX_DISK) {
+        // File recovery must work even when the new binary cannot interpret
+        // an older native state. This is a raw, offline disk copy only.
+        char name[PATH_MAX];
+        if (m.current) path(name, m.current, "ext4");
+        else strcpy(name, disk);
+        return clonefile(name, dir, CLONE_NOFOLLOW);
+    }
+    if (layout()) return -1;
+    int slot = m.current;
+    bool restore = operation == KOTUX_RESTORE;
+    if (restore) {
+        slot = 1;
+        while (slot == (int)m.current || slot == (int)m.fallback) slot++;
+        char file[PATH_MAX];
+        if (snprintf(file, sizeof file, "%s/execution.state", dir) >= (int)sizeof file) return fail(ENAMETOOLONG);
+        struct record *incoming;
+        if (read_record(file, &incoming)) return -1;
+        int rc = incoming->frames || incoming->entries ? fail(EBADMSG) :
+                 transfer(slot, dir, true, incoming);
+        free(incoming);
+        if (rc) return -1;
+    } else if (!slot) return fail(ENOENT);
+    struct record *record;
+    if (load(slot, &record, false)) return -1;
+    int rc = restore ? 0 : operation == KOTUX_CLONE ? fork_session(slot, dir, record)
+                                                      : transfer(slot, dir, false, record);
+    free(record);
+    if (!restore) return rc;
+    m.fallback = m.current;
+    m.current = slot;
+    return marker(&m, true);
+}
+
+int kotux_archive(const char *disk, const char *dir, int operation) {
+    int stopped = 0;
+    if (!atomic_compare_exchange_strong(&kotux_state, &stopped, -1)) return EBUSY;
+    int error = offline(disk, dir, operation) ? errno : 0;
+    machine_release();
+    atomic_store(&kotux_state, 0);
+    return error;
+}

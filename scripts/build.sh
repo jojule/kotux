@@ -1,0 +1,48 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-only
+set -euo pipefail
+cd "$(dirname "$0")/.."
+root=$PWD
+cache=$root/.build
+source scripts/prepare.sh
+source scripts/compile.sh
+[[ $(uname -m) == arm64 ]] || { echo "Apple Silicon required" >&2; exit 1; }
+variant=${1:-native}
+platform=${variant%-profile}
+tracking=()
+if [[ $platform != "$variant" ]]; then tracking=(-DKOTUX_VERIFY_DIRTY); fi
+case "$platform" in
+    native) sdk=macosx; target=arm64-apple-macos$(sw_vers -productVersion | cut -d. -f1-2) ;;
+    ios) sdk=iphonesimulator; target=arm64-apple-ios26.0-simulator ;;
+    device) sdk=iphoneos; target=arm64-apple-ios26.0 ;;
+    xrsimulator) sdk=xrsimulator; target=arm64-apple-xros26.0-simulator ;;
+    xros) sdk=xros; target=arm64-apple-xros26.0 ;;
+    *) echo "Usage: $0 [native|ios|device|xrsimulator|xros]" >&2; exit 2 ;;
+esac
+prepare
+out=$kernel-objects/$platform
+dest=$cache/$variant
+mkdir -p "$dest"
+lts_compile "$out" "$sdk" "$target"
+python3 scripts/sections.py "$out/vmlinux" "$dest/kernel.a" "$out/kernel.objects"
+cc=(clang -target "$target" -isysroot "$(xcrun --sdk "$sdk" --show-sdk-path)" -O2)
+"${cc[@]}" -Iinclude -c client/Client.c -o "$dest/Client.o"
+/usr/bin/libtool -static -o "$dest/libKotuxClient.a" "$dest/Client.o"
+objs=()
+for src in service/{runtime,resources,checkpoint,network,terminal,files,server,adapter}.c; do
+    obj=$dest/$(basename "$src" .c).o
+    "${cc[@]}" ${tracking[@]+"${tracking[@]}"} -Iservice -Iinclude/kotux -I"$kernel/arch/ish/include" -c "$src" -o "$obj"
+    objs+=("$obj")
+done
+/usr/bin/libtool -static -o "$dest/libKotuxService.a" "${objs[@]}"
+if [[ $platform == native ]]; then
+    "${cc[@]}" -Iinclude examples/boot.c "$dest/libKotuxClient.a" -o "$dest/boot"
+    link=("-Wl,-force_load,$dest/kernel.a" "$dest/libKotuxService.a"
+          -Wl,-sectalign,__DATA,__percpu_first,1000 -Wl,-sectalign,__DATA,__tracepoints,20)
+    "${cc[@]}" service/main.c "${link[@]}" -o "$dest/kotux"
+    if [[ ${FAULT_TESTS:-0} == 1 && $variant == native ]]; then
+        "${cc[@]}" -DKOTUX_TESTING -Iservice -Iinclude/kotux -c service/checkpoint.c -o "$dest/fault.o"
+        "${cc[@]}" -Iservice -Iinclude/kotux service/main.c tests/test-timers.c "$dest/fault.o" "${link[@]}" -o "$dest/kotux-fault"
+        "${cc[@]}" -Iservice -Iinclude/kotux service/main.c tests/test-ping.c "${link[@]}" -o "$dest/kotux-ping"
+    fi
+fi

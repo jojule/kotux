@@ -1,0 +1,63 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#include <linux/fs.h>
+#include <linux/mm.h>
+#include <linux/sched.h>
+#include <linux/pagemap.h>
+#include <linux/magic.h>
+#include <asm/current.h>
+
+extern pte_t *virt_to_pte(struct mm_struct *, unsigned long);
+
+/*
+ * Called within kotux_slice_begin/end with the mmap lock held. Only accept
+ * unmodified private file pages. A COW page may have the same VMA, offset
+ * and first instruction as the original. Name is diagnostic only.
+ *
+ * 2 = main executable held under Linux's deny_write_access for this mm.
+ * 1 = local ext4 file, cache until the next regular file writer.
+ * 3 = other clean file page, must compare again at each entry.
+ */
+int kotux_code_page(unsigned long addr, const void *host, unsigned long *offset, char *name)
+{
+	struct mm_struct *mm = current->mm;
+	struct vm_area_struct *vma;
+	struct file *file;
+	struct inode *inode;
+	struct page *page;
+	pte_t *entry, pte;
+
+	if (addr >= TASK_SIZE)
+		return 0;
+	vma = find_vma(mm, addr);
+	if (!vma || addr < vma->vm_start ||
+	    (vma->vm_flags & (VM_EXEC | VM_WRITE | VM_SHARED | VM_SPECIAL)) != VM_EXEC)
+		return 0;
+	file = vma->vm_file;
+	if (!file)
+		return 0;
+	inode = file_inode(file);
+	if (!S_ISREG(inode->i_mode) || inode_is_open_for_write(inode))
+		return 0;
+	entry = virt_to_pte(mm, addr);
+	if (!entry)
+		return 0;
+	pte = READ_ONCE(*entry);
+	if (!pte_present(pte) || pte_write(pte) ||
+	    pfn_to_virt(pte_pfn(pte)) != host)
+		return 0;
+	page = pte_page(pte);
+	if (PageAnon(page) || page_mapping(page) != file->f_mapping)
+		return 0;
+	if (offset)
+		*offset = (vma->vm_pgoff << PAGE_SHIFT) + addr - vma->vm_start;
+	if (name) {
+		struct dentry *d = file->f_path.dentry;
+		spin_lock(&d->d_lock);
+		memcpy(name, d->d_name.name, min_t(unsigned int, 31, d->d_name.len));
+		spin_unlock(&d->d_lock);
+	}
+	if (file == rcu_access_pointer(mm->exe_file) &&
+	    atomic_read(&inode->i_writecount) < 0)
+		return 2;
+	return inode->i_sb->s_magic == EXT4_SUPER_MAGIC ? 1 : 3;
+}

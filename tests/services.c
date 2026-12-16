@@ -1,0 +1,60 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#include <assert.h>
+#include "Protocol.h"
+#include "checkpoint.h"
+#include "interactive.h"
+#include "services.inc"
+
+void *kotux_ram;
+unsigned long kotux_ram_bytes(void) { return 2 * MACHINE_PAGE; }
+static int delivered;
+void kotux_service_notify(void) { ++delivered; }
+
+static void period(unsigned op, unsigned stream) {
+    char buffer[KOTUX_AUDIO_MIN_BYTES] = {0};
+    struct kotux_service_token key;
+    unsigned n = sizeof buffer, bytes;
+    struct kotux_service message;
+    unsigned size = op == KOTUX_AUDIO_PLAY ? n : 0;
+    unsigned capacity = op == KOTUX_AUDIO_RECORD ? n : 0;
+    assert(kotux_service_submit(KOTUX_AUDIO, op, stream, buffer, size, capacity, &key) == 1);
+    assert(!service_take(&message, &bytes));
+    assert(bytes == 48 + size && message.resource == stream && message.op == op);
+    assert(service_reply(key, buffer, capacity + 1, 0) == EMSGSIZE);
+    assert(!service_reply(key, buffer, capacity, 0));
+    assert(service_reply(key, NULL, 0, 1) == ESTALE);
+    assert(kotux_service_collect(key, buffer, &n, 0) == 1 && n == capacity);
+}
+
+int main(void) {
+    struct kotux_service_token key;
+    struct kotux_service message;
+    unsigned bytes;
+    assert(service_take(&message, &bytes) == ENOTSUP);
+    assert(enable_services(16) == EINVAL);
+    assert(!enable_services(KOTUX_AUDIO | KOTUX_MEDIA));
+    assert(kotux_service_submit(KOTUX_MEDIA, 1, 0, NULL, 0, KOTUX_SERVICE_BYTES+1, &key) == -1);
+    period(KOTUX_AUDIO_RECORD, 1);
+    assert(!machine_audio_duplex(0));
+    period(KOTUX_AUDIO_PLAY, 2);
+    assert(machine_audio_duplex(clock_gettime_nsec_np(CLOCK_UPTIME_RAW)));
+    period(KOTUX_AUDIO_STOP, 3);
+    assert(machine_audio_duplex(clock_gettime_nsec_np(CLOCK_UPTIME_RAW)));
+    period(KOTUX_AUDIO_STOP, 1);
+    assert(!machine_audio_duplex(0));
+    assert(delivered == 4);
+    unsigned char input[3840] = {0};
+    for (int i = 0; i < 6; ++i)
+        assert(kotux_service_submit(KOTUX_MEDIA, 2, 1, input, sizeof input, 1312, &key) == 1);
+    assert(!kotux_service_submit(KOTUX_MEDIA, 2, 1, input, sizeof input, 1312, &key));
+    assert(!service_take(&message, &bytes) && message.size == sizeof input);
+    key = (struct kotux_service_token){message.epoch, message.id};
+    assert(!service_reset());
+    assert(service_reply(key, NULL, 0, 0) == ESTALE);
+    assert(service_take(&message, &bytes) == EAGAIN);
+    assert(service_gpu_read(key, 0, NULL, 0) == ESTALE);
+    assert(desktop_save_deferred(1500000000, 0, 1400000000));
+    assert(!desktop_save_deferred(2050000000, 0, 1400000000));
+    assert(!desktop_save_deferred(3000000000, 0, 2900000000));
+    assert(!enable_services(0));
+}

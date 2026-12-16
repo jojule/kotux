@@ -1,0 +1,32 @@
+Kotux contributors
+
+Kotux is maintained by Joonas Lehtinen (https://jole.fi/).
+Linux and iSH contributors retain the notices in their respective source
+trees. See kernel/release and kernel/ish-revision for the exact inputs.
+
+Kernel sources and changes
+
+Kotux contributors adapted Linux 6.18.68 and the iSH Linux port for
+Darwin and ARM64 guest userspace on 2026-12-12 through 2026-12-16.
+The patch headers record the change dates and purpose of each patch.
+
+Linux source
+https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.18.68.tar.xz
+
+iSH Linux source
+https://github.com/ish-app/linux/tree/8ec9bf17f89c6dba818f3ed2427de4223e78644a
+
+The build overlays iSH's arch/ish directory. On 2026-12-14 Kotux also
+ported code from the following paths in the same iSH revision. These
+changes are included in kernel/patches/lts.patch.
+
+- mm/novmalloc.c supplies the allocator adapted for the Linux 6.18
+  allocation interfaces.
+- arch/arm64/include/uapi/asm/unistd.h supplies the syscall header for
+  arch/ish/include/uapi/asm/unistd.h, including the ARM copyright notice.
+- include/linux, include/net, include/trace, net/ipv4 and scripts supply
+  Mach-O section and linker adaptations and IPv4 listener notifications,
+  including the additions to net/ipv4/ip_sockglue.c.
+
+The ext4 resizing changes adapt Linux's own fs/ext4/ioctl.c. The original
+upstream terms remain in force for all incorporated upstream material.

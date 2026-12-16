@@ -1,0 +1,228 @@
+Kotux changes on 2026-12-15, 2026-12-16
+Support worker shutdown and restart on visionOS.
+
+--- a/arch/ish/kernel/threads_user.c
++++ b/arch/ish/kernel/threads_user.c
+@@ -8,6 +8,40 @@
+ 
+ static int cpu_thread_started[NR_CPUS];
+ static pthread_t cpu_threads[NR_CPUS];
++#if TARGET_OS_VISION
++
++#include <user/setjmp.h>
++static _Thread_local kjmp_buf host_stack;
++static struct cpu_start {
++	void (*entry)(void *);
++	void *arg;
++} starts[NR_CPUS];
++
++// Linux switches stacks. Return to the original pthread stack before
++// finishing the thread, including when entry was a resumed CPU.
++static void *enter_cpu(void *arg)
++{
++	struct cpu_start *start = arg;
++	if (!ksetjmp(host_stack))
++		start->entry(start->arg);
++	return NULL;
++}
++
++void finish_cpu(void)
++{
++	klongjmp(host_stack, 1);
++}
++
++void join_cpus(void)
++{
++	for (int cpu = 0; cpu < NR_CPUS; ++cpu) {
++		if (!cpu_thread_started[cpu]) continue;
++		pthread_join(cpu_threads[cpu], NULL);
++		cpu_thread_started[cpu] = 0;
++	}
++	pthread_key_delete(__current_key);
++}
++#endif
+ 
+ int start_cpu_thread(int cpu, void (*entry)(void *), void *arg, void *stack, size_t stack_size)
+ {
+@@ -19,8 +53,14 @@
+ 
+ 	pthread_attr_init(&attr);
+ 	if (stack) pthread_attr_setstack(&attr, stack, stack_size);
++#if TARGET_OS_VISION
++	starts[cpu] = (struct cpu_start){entry, arg};
++	int err = pthread_create(&cpu_threads[cpu], &attr, enter_cpu, &starts[cpu]);
++	cpu_thread_started[cpu] = !err;
++#else
+ 	int err = pthread_create(&cpu_threads[cpu], &attr, (void*(*)(void*)) entry, arg);
+ 	cpu_thread_started[cpu] = 1;
++#endif
+ 	pthread_attr_destroy(&attr);
+ 	if (err)
+ 		return err_map(err);
+--- a/arch/ish/kernel/irq_user.c
++++ b/arch/ish/kernel/irq_user.c
+@@ -19,6 +19,10 @@
+ extern void kotux_irq_lock(void);
+ extern void kotux_irq_unlock(void);
+ static struct real_poll poller;
++#if TARGET_OS_VISION
++static pthread_t poll_worker;
++static atomic_bool stopping;
++#endif
+ 
+ int fd_listen(int fd, int types, struct fd_listener *listener)
+ {
+@@ -34,6 +38,9 @@
+ 	struct real_poll_event event;
+ 	for (;;) {
+ 		int err = real_poll_wait(&poller, &event, 1, NULL);
++#if TARGET_OS_VISION
++		if (stopping) return NULL;
++#endif
+ 		if (err < 0 && errno == EINTR)
+ 			continue;
+ 		if (err != 1) {
+@@ -56,6 +63,22 @@
+ } wakeup[NR_CPUS];
+ 
+ static int running_under_rr;
++#if TARGET_OS_VISION
++
++void stop_irq(void)
++{
++	struct kevent wake;
++	stopping = 1;
++	EV_SET(&wake, 1, EVFILT_USER, EV_ADD | EV_CLEAR, NOTE_TRIGGER, 0, NULL);
++	kevent(poller.fd, &wake, 1, NULL, 0, NULL);
++	pthread_join(poll_worker, NULL);
++	real_poll_close(&poller);
++	for (int i = 0; i < NR_CPUS; ++i) {
++		pthread_mutex_destroy(&wakeup[i].lock);
++		pthread_cond_destroy(&wakeup[i].cond);
++	}
++}
++#endif
+ 
+ void trigger_irq_check(int cpu)
+ {
+@@ -78,9 +101,14 @@
+ void user_init_IRQ(void)
+ {
+ 	real_poll_init(&poller);
++#if TARGET_OS_VISION
++	stopping = 0;
++	pthread_create(&poll_worker, NULL, poll_thread, NULL);
++#else
+ 	pthread_t t;
+ 	pthread_create(&t, NULL, poll_thread, NULL);
+ 	pthread_detach(t);
++#endif
+ 
+ 	for (int i = 0; i < NR_CPUS; i++) {
+ 		pthread_mutex_init(&wakeup[i].lock, NULL);
+--- a/arch/ish/kernel/time_user.c
++++ b/arch/ish/kernel/time_user.c
+@@ -13,6 +13,9 @@
+ extern void kotux_irq_lock(void);
+ extern void kotux_irq_unlock(void);
+ static int timer_pipe[2];
++#if TARGET_OS_VISION
++static pthread_t timer_worker;
++#endif
+ 
+ /* TODO error handling */
+ 
+@@ -65,6 +68,12 @@
+ 		if (res > 0) {
+ 			struct timer_msg msg;
+ 			read(timer_pipe[0], &msg, sizeof(msg));
++#if TARGET_OS_VISION
++			if (msg.cpu < 0) {
++				real_poll_close(&poll);
++				return NULL;
++			}
++#endif
+ 			timers[msg.cpu].active = msg.active;
+ 			timers[msg.cpu].expires = msg.expires;
+ 		} else if (res == 0) {
+@@ -84,11 +93,26 @@
+ 	write(timer_pipe[1], &msg, sizeof(msg));
+ }
+ 
++#if TARGET_OS_VISION
++void stop_timer(void)
++{
++	struct timer_msg end = { .cpu = -1 };
++	write(timer_pipe[1], &end, sizeof(end));
++	pthread_join(timer_worker, NULL);
++	close(timer_pipe[0]);
++	close(timer_pipe[1]);
++}
++#endif
++
+ void timer_start_thread()
+ {
+ 	/* TODO: handle error */
+ 	pipe(timer_pipe);
++#if TARGET_OS_VISION
++	pthread_create(&timer_worker, NULL, timer_thread, NULL);
++#else
+ 	pthread_t t;
+ 	pthread_create(&t, NULL, timer_thread, NULL);
+ 	pthread_detach(t);
++#endif
+ }
+--- a/arch/ish/kernel/setup_user.c
++++ b/arch/ish/kernel/setup_user.c
+@@ -17,5 +17,8 @@
+ 	pthread_mutex_lock(&status_lock);
+ 	while (!started)
+ 		pthread_cond_wait(&status_cond, &status_lock);
++#if TARGET_OS_VISION
++	started = false;
++#endif
+ 	pthread_mutex_unlock(&status_lock);
+ }
+--- a/arch/ish/kernel/syscalls_user.c
++++ b/arch/ish/kernel/syscalls_user.c
+@@ -30,6 +30,9 @@
+ 
+ /* Darwin copyout may return EFAULT without taking a userspace fault. */
+ extern void machine_ram_output(void *, size_t);
++#if TARGET_OS_VISION
++extern void machine_track_fd(int, int);
++#endif
+ 
+ int err_map(int err)
+ {
+@@ -73,6 +76,10 @@
+ 	if (err < 0)
+ 		return errno_map();
+ 	*r = p[0];
++#if TARGET_OS_VISION
++	machine_track_fd(p[0], 1);
++	machine_track_fd(p[1], 1);
++#endif
+ 	*w = p[1];
+ 	return 0;
+ }
+@@ -204,6 +211,9 @@
+ 
+ int host_close(int fd)
+ {
++#if TARGET_OS_VISION
++	machine_track_fd(fd, 0);
++#endif
+ 	int err = close(fd);
+ 	if (err < 0)
+ 		return errno_map();
+@@ -271,6 +281,9 @@
+ 	int sock = socket(domain, type, protocol);
+ 	if (sock < 0)
+ 		return errno_map();
++#if TARGET_OS_VISION
++	machine_track_fd(sock, 1);
++#endif
+ 	return sock;
+ }
+ 

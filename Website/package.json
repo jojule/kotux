@@ -1,0 +1,23 @@
+{
+  "name": "org.kotux",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "author": "Joonas Lehtinen (https://jole.fi/)",
+  "homepage": "https://kotux.org/",
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "dev": "node scripts/dev.mjs",
+    "preview": "vite preview --host 127.0.0.1",
+    "test": "npm run build && node scripts/check.mjs"
+  },
+  "devDependencies": {
+    "@fontsource-variable/inter-tight": "5.3.1",
+    "@fontsource/ibm-plex-mono": "5.3.2",
+    "@primer/octicons": "19.43.0",
+    "marked": "18.4.2",
+    "vite": "8.4.2",
+    "wrangler": "4.173.1"
+  }
+}

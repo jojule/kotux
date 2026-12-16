@@ -1,0 +1,107 @@
+Kotux changes on 2026-12-13
+Handle ICMP socket allocation and deferred setup.
+
+--- a/arch/ish/net/golp_ping.c
++++ b/arch/ish/net/golp_ping.c
+@@ -7,14 +7,36 @@
+ {
+ 	struct golp_priv *priv = netdev_priv(dev);
+ 	priv->ping_sock = golp_socket_alloc(dev, IPPROTO_ICMP);
+-	priv->ping_sock->fd = host_socket(AF_INET, SOCK_DGRAM, IPPROTO_ICMP);
+-	return fd_listen(priv->ping_sock->fd, POLLIN, &priv->ping_sock->listener);
++	if (!priv->ping_sock)
++		return -ENOMEM;
++	priv->ping_sock->fd = -1;
++	return 0;
++}
++
++/* Open only for a guest echo request. The host can revoke the socket
++ * during suspension. Keep the listener object alive for queued events. */
++static int ping_open(struct golp_socket *sock)
++{
++	int err, fd = host_socket(AF_INET, SOCK_DGRAM, IPPROTO_ICMP);
++
++	if (fd < 0)
++		return fd;
++	err = fd_set_nonblock(fd);
++	if (!err)
++		err = fd_listen(fd, POLLIN, &sock->listener);
++	if (err) {
++		host_close(fd);
++		return err;
++	}
++	sock->fd = fd;
++	return 0;
+ }
+ 
+ int golp_ping_down(struct net_device *dev)
+ {
+ 	struct golp_priv *priv = netdev_priv(dev);
+-	golp_socket_put(priv->ping_sock);
++	if (priv->ping_sock)
++		golp_socket_put(priv->ping_sock);
+ 	priv->ping_sock = NULL;
+ 	return 0;
+ }
+@@ -22,6 +44,8 @@
+ void golp_ping4_tx(struct sk_buff *skb, struct net_device *dev)
+ {
+ 	struct golp_priv *priv = netdev_priv(dev);
++	struct golp_socket *sock = priv->ping_sock;
++	unsigned long flags;
+ 	struct iphdr *ip = ip_hdr(skb);
+ 	struct icmphdr *icmp = icmp_hdr(skb);
+ 	int err;
+@@ -35,11 +59,21 @@
+ 		.len = ip_transport_len(skb),
+ 	};
+ 
++	if (!sock)
++		return golp_drop_tx(dev, skb, "ping socket unavailable");
+ 	if (ip_transport_len(skb) < sizeof(*icmp))
+ 		return golp_drop_tx(dev, skb, "icmp packet too short");
+ 	if (icmp->type != ICMP_ECHO)
+ 		return golp_drop_tx(dev, skb, "wrong icmp type");
+-	err = host_sendmsg(priv->ping_sock->fd, &data, 1, &addr, sizeof(addr), 0);
++	spin_lock_irqsave(&sock->lock, flags);
++	err = sock->fd < 0 ? ping_open(sock) : 0;
++	if (!err)
++		err = host_sendmsg(sock->fd, &data, 1, &addr, sizeof(addr), 0);
++	if (err == -ENOTCONN && sock->fd >= 0) {
++		host_close(sock->fd);
++		sock->fd = -1;
++	}
++	spin_unlock_irqrestore(&sock->lock, flags);
+ 	if (err < 0)
+ 		return golp_drop_tx(dev, skb, "icmp sendmsg failed: %pe", ERR_PTR(err));
+ 	skb->dev->stats.tx_packets++;
+@@ -61,12 +95,24 @@
+ 		ssize_t rcv_len;
+ 		struct iphdr *ip;
+ 
+-		rcv_len = host_recvmsg(sock->fd, &iov, 1, &addr, &addr_len, &rcv_flags, MSG_DONTWAIT);
+-		if (rcv_len == -EAGAIN)
+-			break;
++		spin_lock(&sock->lock);
++		if (sock->fd < 0) {
++			spin_unlock(&sock->lock);
++			return;
++		}
++		rcv_len = host_recvmsg(sock->fd, &iov, 1, &addr, &addr_len,
++				       &rcv_flags, MSG_DONTWAIT);
++		if (rcv_len < 0 && rcv_len != -EAGAIN && rcv_len != -EINTR) {
++			/* Retrying a persistent error here starves console and
++			 * timer IRQs. Closing also removes level-triggered events. */
++			host_close(sock->fd);
++			sock->fd = -1;
++		}
++		spin_unlock(&sock->lock);
+ 		if (rcv_len < 0) {
+-			golp_drop_rx(dev, "ping read failed: %pe", ERR_PTR(rcv_len));
+-			continue;
++			if (rcv_len != -EAGAIN && rcv_len != -EINTR)
++				golp_drop_rx(dev, "ping read failed: %pe", ERR_PTR(rcv_len));
++			return;
+ 		}
+ 
+ 		skb = netdev_alloc_skb(dev, rcv_len);

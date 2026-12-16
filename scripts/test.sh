@@ -1,0 +1,23 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-only
+set -euo pipefail
+if [[ $# -gt 1 ]]; then echo "Usage: $0 [ext4-image]" >&2; exit 2; fi
+if [[ $# == 1 ]]; then disk=$(realpath "$1"); fi
+cd "$(dirname "$0")/.."
+mkdir -p .build
+work=$(mktemp -d "$PWD/.build/check.XXXXXXXX")
+trap 'rm -rf "$work"' EXIT
+cc=(clang -std=gnu11 -Wall -Wextra -Werror -Iinclude -Iinclude/kotux -Iservice)
+"${cc[@]}" -fsyntax-only tests/abi.c
+"${cc[@]}" tests/test-profiles.c service/resources.c -o "$work/profiles"
+"${cc[@]}" tests/services.c -o "$work/services"
+"${cc[@]}" tests/cpu.c client/Client.c -o "$work/cpu"
+"$work/profiles"
+"$work/services"
+echo "PASS hardware profiles, desktop save timing, service limits, duplex and reset"
+"$work/cpu"
+if [[ $# == 1 ]]; then
+    [[ -x .build/native/boot && -x .build/native/kotux ]] || { echo "Run scripts/build.sh native first" >&2; exit 1; }
+    cp -c "$disk" "$work/test.ext4"
+    .build/native/boot .build/native/kotux "$work/test.ext4"
+fi

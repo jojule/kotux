@@ -1,0 +1,14 @@
+Kotux changes on 2026-12-14, 2026-12-16
+Build guest listener tracking.
+
+--- a/arch/ish/kernel/Makefile
++++ b/arch/ish/kernel/Makefile
+@@ -10,7 +10,7 @@
+ 
+ obj-y += syscalls_user.o irq_user.o time_user.o poll_user.o threads_user.o setup_user.o random_user.o
+ obj-y += terminal.o
+-obj-y += code.o resources.o
++obj-y += code.o resources.o ports.o
+ obj-y += setjmp.o
+ 
+ obj-$(CONFIG_EARLY_PRINTK) += early_printk.o

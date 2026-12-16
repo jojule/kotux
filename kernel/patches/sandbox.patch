@@ -1,0 +1,97 @@
+Kotux changes on 2026-12-14, 2026-12-16
+Add guest syscall filtering support.
+
+--- a/arch/ish/Kconfig
++++ b/arch/ish/Kconfig
+@@ -4,6 +4,7 @@
+ 	select GENERIC_IRQ_SHOW
+ 	select THREAD_INFO_IN_TASK
+ 	select HAVE_FUTEX_CMPXCHG
++	select HAVE_ARCH_SECCOMP_FILTER
+ 	select VMALLOC_BROKEN
+ 	select HAVE_COPY_THREAD_TLS
+ 	select SYSCTL_EXCEPTION_TRACE
+--- a/arch/ish/include/asm/thread_info.h
++++ b/arch/ish/include/asm/thread_info.h
+@@ -28,6 +28,7 @@
+ #define TIF_NEED_RESCHED	2	/* rescheduling necessary */
+ #define TIF_NOTIFY_SIGNAL	3	/* signal notifications exist */
+ #define TIF_NOTIFY_RESUME	4	/* callback before returning to user */
++#define TIF_SECCOMP		6	/* filter guest syscalls */
+ #define TIF_MEMDIE		5	/* is terminating due to OOM killer */
+ 
+ #endif
+--- /dev/null
++++ b/arch/ish/include/asm/seccomp.h
+@@ -0,0 +1,11 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef __ASM_ISH_SECCOMP_H
++#define __ASM_ISH_SECCOMP_H
++
++#include <asm-generic/seccomp.h>
++
++#define SECCOMP_ARCH_NATIVE AUDIT_ARCH_AARCH64
++#define SECCOMP_ARCH_NATIVE_NR NR_syscalls
++#define SECCOMP_ARCH_NATIVE_NAME "aarch64"
++
++#endif
+--- a/arch/ish/include/asm/syscall.h
++++ b/arch/ish/include/asm/syscall.h
+@@ -16,6 +16,27 @@
+ 	return IS_ERR_VALUE(regs->x[0]) ? regs->x[0] : 0;
+ }
+ 
++static inline void syscall_get_arguments(struct task_struct *task,
++		struct pt_regs *regs, unsigned long *args)
++{
++	int i;
++	args[0] = regs->orig_x0;
++	for (i = 1; i < 6; i++)
++		args[i] = regs->x[i];
++}
++
++static inline void syscall_rollback(struct task_struct *task,
++		struct pt_regs *regs)
++{
++	regs->x[0] = regs->orig_x0;
++}
++
++static inline void syscall_set_return_value(struct task_struct *task,
++		struct pt_regs *regs, int error, long value)
++{
++	regs->x[0] = error ? error : value;
++}
++
+ static inline int syscall_get_arch(struct task_struct *task) {
+ 	return AUDIT_ARCH_AARCH64;
+ }
+--- a/arch/ish/kernel/process.c
++++ b/arch/ish/kernel/process.c
+@@ -4,6 +4,7 @@
+ #include <linux/moduleparam.h>
+ #include <linux/ptrace.h>
+ #include <linux/sched.h>
++#include <linux/seccomp.h>
+ #include <linux/sched/debug.h>
+ #include <linux/sched/task_stack.h>
+ 
+@@ -92,13 +93,15 @@
+ 
+ 		regs->syscall_nr = (int)regs->x[8];
+ 		regs->orig_x0 = regs->x[0];
+-		if (regs->x[8] >= NR_syscalls) {
++		/* Filter before lookup, including unknown calls. All clients
++		 * enter the same ARM64 syscall path. */
++		if (trace_syscall_enter(regs) || secure_computing())
++			goto signal;
++		if ((unsigned long)regs->syscall_nr >= NR_syscalls) {
+ 			regs->x[0] = -ENOSYS;
+ 			goto signal;
+ 		}
+-		syscall = sys_call_table[regs->x[8]];
+-		if (trace_syscall_enter(regs))
+-			goto signal;
++		syscall = sys_call_table[regs->syscall_nr];
+ 		regs->x[0] = syscall(regs->x[0], regs->x[1], regs->x[2],
+ 				     regs->x[3], regs->x[4], regs->x[5]);
+ 		if (log_syscalls)

@@ -1,0 +1,1573 @@
+Kotux changes on 2026-12-12, 2026-12-16
+Port the iSH guest ABI and syscall handling to ARM64.
+
+diff --git a/arch/ish/Kconfig b/arch/ish/Kconfig
+index a6f7d1766..555f08acc 100644
+--- a/arch/ish/Kconfig
++++ b/arch/ish/Kconfig
+@@ -55,15 +55,8 @@ config TRACE_IRQFLAGS_SUPPORT
+ config 64BIT
+ 	bool
+ 	default y
+-config COMPAT
++config CLONE_BACKWARDS
+ 	def_bool y
+-config COMPAT_FOR_U64_ALIGNMENT
+-	def_bool y
+-config IA32_EMULATION
+-	def_bool y
+-config SYSVIPC_COMPAT
+-	def_bool y
+-	depends on SYSVIPC
+ 
+ config MMU
+ 	bool
+@@ -80,7 +73,7 @@ config NR_CPUS
+ 
+ config HZ
+ 	int "HZ"
+-	default 100
++	default 250
+ 
+ config PGTABLE_LEVELS
+ 	int
+diff --git a/arch/ish/Makefile b/arch/ish/Makefile
+index 13dc9dc51..29cdab429 100644
+--- a/arch/ish/Makefile
++++ b/arch/ish/Makefile
+@@ -6,7 +6,6 @@ ifdef CONFIG_HOST_DARWIN
+ 	KBUILD_CFLAGS += -U__weak -Wno-incompatible-library-redeclaration
+ 	KBUILD_HOSTCPPFLAGS += -I$(srctree)arch/ish/include-darwin -I$(objtree)arch/ish/include/generated/uapi -I$(srctree)include/uapi
+ 	KBUILD_HOSTCPPFLAGS += -D__EXPORTED_HEADERS__
+-	KBUILD_LDFLAGS += -platform_version macos 10.15 10.15 -arch x86_64 # TODO
+ endif
+ 
+ USER_CFLAGS = -I$(srctree)/arch/ish/include
+@@ -34,6 +33,3 @@ endif
+ ifdef CONFIG_LINK_EXECUTABLE
+ 	LIBS_vmlinux += -pthread -lm -ldl
+ endif
+-
+-# TODO: $(SUBARCH) doesn't work because it's x86_64
+-UTS_MACHINE := i686
+diff --git a/arch/ish/Makefile.abi b/arch/ish/Makefile.abi
+index 6d384f86c..6ac73f1ea 100644
+--- a/arch/ish/Makefile.abi
++++ b/arch/ish/Makefile.abi
+@@ -1,15 +1,3 @@
+-ABI_ARCH = x86
++UTS_MACHINE := aarch64
++ABI_ARCH = arm64
+ export ABI_ARCH
+-
+-core-y += arch/ish/$(ABI_ARCH)/
+-
+-archheaders: asm-abi
+-	$(Q)$(MAKE) $(build)=arch/ish/$(ABI_ARCH)/syscalls all
+-
+-abi-include := -f $(srctree)/arch/ish/Makefile.abi-include dir
+-asm-abi: asm-generic
+-	$(Q)$(MAKE) $(abi-include)=asm
+-	$(Q)$(MAKE) $(abi-include)=uapi/asm
+-PHONY += abi-asm
+-
+-include $(srctree)/arch/ish/$(ABI_ARCH)/Makefile.abi
+diff --git a/arch/ish/drivers/Makefile b/arch/ish/drivers/Makefile
+index 01c237b51..92b17fe3b 100644
+--- a/arch/ish/drivers/Makefile
++++ b/arch/ish/drivers/Makefile
+@@ -1,2 +1,2 @@
+-obj-y += ivd.o
++obj-y += ivd.o kotux_ssh.o
+ obj-$(CONFIG_STDIO_CONSOLE) += stdio_console.o
+diff --git a/arch/ish/drivers/ivd.c b/arch/ish/drivers/ivd.c
+index a86975715..cc2a9525f 100644
+--- a/arch/ish/drivers/ivd.c
++++ b/arch/ish/drivers/ivd.c
+@@ -11,6 +11,7 @@ struct ivd {
+ 	struct request_queue *queue;
+ 	struct gendisk *disk;
+ };
++extern int kotux_disk_fd;
+ static struct ivd ivd0;
+ 
+ static char ivd_file[1024];
+@@ -22,6 +23,10 @@ static void ivd_submit_bio(struct bio *bio)
+ 	struct bio_vec bvec;
+ 	struct bvec_iter iter;
+ 	size_t offset = bio->bi_iter.bi_sector << SECTOR_SHIFT;
++	if (bio_op(bio) == REQ_OP_FLUSH || bio->bi_opf & REQ_PREFLUSH) {
++		if (host_fsync(ivd->fd, 0) < 0)
++			bio->bi_status = BLK_STS_IOERR;
++	}
+ 	bio_for_each_segment(bvec, bio, iter) {
+ 		void *data = page_to_virt(bvec.bv_page) + bvec.bv_offset;
+ 		unsigned size = bvec.bv_len;
+@@ -37,10 +42,12 @@ static void ivd_submit_bio(struct bio *bio)
+ 			bio->bi_status = BLK_STS_NOTSUPP;
+ 			break;
+ 		}
+-		if (err < 0)
+-			bio->bi_status = errno_to_blk_status(err);
++		if (err != size)
++			bio->bi_status = BLK_STS_IOERR;
+ 		offset += size;
+ 	}
++	if (bio->bi_opf & REQ_FUA && host_fsync(ivd->fd, 0) < 0)
++		bio->bi_status = BLK_STS_IOERR;
+ 	bio_endio(bio);
+ }
+ 
+@@ -63,10 +70,11 @@ static int __init ivd_init(void)
+ 
+ 		printk("ivd: %s\n", ivd_file);
+ 		ivd = &ivd0;
+-		ivd->fd = host_open(ivd_file, O_RDWR);
++		ivd->fd = kotux_disk_fd;
+ 		ivd->disk = blk_alloc_disk(NUMA_NO_NODE);
+ 		if (!ivd->disk)
+ 			return -ENOMEM;
++		blk_queue_write_cache(ivd->disk->queue, true, true);
+ 		ivd->disk->major = ivd_major;
+ 		ivd->disk->first_minor = 0; // there is only one, for now, I guess?
+ 		ivd->disk->minors = 1;
+diff --git a/arch/ish/drivers/stdio_console.c b/arch/ish/drivers/stdio_console.c
+index c3cce5e4f..35806823c 100644
+--- a/arch/ish/drivers/stdio_console.c
++++ b/arch/ish/drivers/stdio_console.c
+@@ -11,6 +11,7 @@
+ #include <user/fs.h>
+ #include <user/user.h>
+ 
++extern int kotux_input_fd, kotux_output_fd;
+ static struct tty_driver *stdio_driver;
+ struct tty_port stdio_port;
+ static struct tty_driver *stupid_driver;
+@@ -47,7 +48,7 @@ static ssize_t write_full(int fd, const char *data, size_t len)
+ 
+ static int stdio_tty_write(struct tty_struct *tty, const unsigned char *data, int len)
+ {
+-	ssize_t res = write_full(STDOUT_FD, data, len);
++	ssize_t res = write_full(kotux_output_fd, data, len);
+ 	BUG_ON(res > 0 && res != len);
+ 	return res;
+ }
+@@ -68,21 +69,9 @@ static const struct tty_operations stdio_ops = {
+ static irqreturn_t stdin_irq(int irq, void *dev_id)
+ {
+ 	struct tty_port *port = dev_id;
+-	char c, rq;
+-	while (host_read(STDIN_FD, &c, 1) > 0) {
+-		rq = 0;
+-		// meta => sysrq
+-		if (c == '\x1b') {
+-			if (host_read(STDIN_FD, &rq, 1) > 0) {
+-				if ((rq >= 'a' && rq <= 'z') || (rq >= '0' && rq <= '9')) {
+-					__handle_sysrq(rq, false);
+-					continue;
+-				}
+-			}
+-		}
++	char c;
++	while (host_read(kotux_input_fd, &c, 1) > 0) {
+ 		tty_insert_flip_char(port, c, TTY_NORMAL);
+-		if (rq)
+-			tty_insert_flip_char(port, rq, TTY_NORMAL);
+ 	}
+ 	tty_flip_buffer_push(port);
+ 	return IRQ_HANDLED;
+@@ -103,16 +92,16 @@ static int stdio_activate(struct tty_port *port, struct tty_struct *tty)
+ 	if (port->client_data == NULL) {
+ 		static struct fd_listener listener = {.irq = STDIN_IRQ};
+ 
+-		err = fd_set_nonblock(STDIN_FD);
++		err = fd_set_nonblock(kotux_input_fd);
+ 		if (err < 0)
+ 			return err;
+-		err = fd_listen(STDIN_FD, POLLIN, &listener);
++		err = fd_listen(kotux_input_fd, POLLIN, &listener);
+ 		if (err < 0)
+ 			return err;
+ 		port->client_data = &listener;
+ 
+-		termio_make_raw(STDIN_FD);
+-		sync_window_size(tty, STDIN_FD);
++		termio_make_raw(kotux_input_fd);
++		sync_window_size(tty, kotux_input_fd);
+ 	}
+ 	return 0;
+ }
+@@ -127,12 +116,12 @@ static void stdio_console_write(struct console *console, const char *data, unsig
+ 	while (len) {
+ 		const char *newline = memchr(data, '\n', len);
+ 		if (newline != NULL) {
+-			write_full(STDERR_FD, data, newline - data);
+-			write_full(STDERR_FD, "\r\n", 2);
++			write_full(kotux_output_fd, data, newline - data);
++			write_full(kotux_output_fd, "\r\n", 2);
+ 			len -= newline - data + 1;
+ 			data = newline + 1;
+ 		} else {
+-			write_full(STDERR_FD, data, len);
++			write_full(kotux_output_fd, data, len);
+ 			len = 0;
+ 		}
+ 	}
+@@ -219,7 +208,7 @@ static __init int stdio_init(void)
+ 
+ 	for (i = 0; envp_init[i]; i++) {
+ 		if (strncmp(TERM_ENV, envp_init[i], strlen(TERM_ENV)) == 0) {
+-			strcat(TERM_ENV, host_getenv("TERM"));
++			strcat(TERM_ENV, "linux");
+ 			envp_init[i] = TERM_ENV;
+ 			break;
+ 		}
+diff --git a/arch/ish/include/asm/Kbuild b/arch/ish/include/asm/Kbuild
+index 03a791c37..71f20fa6c 100644
+--- a/arch/ish/include/asm/Kbuild
++++ b/arch/ish/include/asm/Kbuild
+@@ -6,6 +6,3 @@ generic-y += qrwlock.h
+ generic-y += qspinlock.h
+ generic-y += user.h
+ generic-y += kvm_para.h
+-
+-include $(srctree)/arch/ish/$(ABI_ARCH)/include/asm/Kbuild
+-generated-y += $(redir-abi-y) $(redir-arch-y)
+diff --git a/arch/ish/include/asm/compat.h b/arch/ish/include/asm/compat.h
+index caa39d09b..46a29594b 100644
+--- a/arch/ish/include/asm/compat.h
++++ b/arch/ish/include/asm/compat.h
+@@ -1,17 +1 @@
+-#ifndef __ASM_ISH_COMPAT_H
+-#define __ASM_ISH_COMPAT_H
+-
+-static inline bool in_ia32_syscall(void)
+-{
+-	return true;
+-}
+-static inline void __user *arch_compat_alloc_user_space(long len)
+-{
+-	unsigned long sp = task_pt_regs(current)->sp;
+-	return (void __user *) round_down(sp - len, 16);
+-}
+-
+-
+-#include "../../../x86/include/asm/compat.h"
+-
+-#endif
++#include <asm-generic/compat.h>
+diff --git a/arch/ish/include/asm/elf.h b/arch/ish/include/asm/elf.h
+index b34d6f713..f74be8dbb 100644
+--- a/arch/ish/include/asm/elf.h
++++ b/arch/ish/include/asm/elf.h
+@@ -1,86 +1,14 @@
+-#ifndef __ASM_ISH_ELF_H
+-#define __ASM_ISH_ELF_H
+-
+-/* TODO: don't hard code ABIs like this? it sucks? seriously this entire file sucks @abi */
+-
+-#define ELF_PLATFORM "i686"
+-
+-typedef u32 elf_greg_t;
+-/* #define ELF_NGREG (sizeof(struct user_regs_struct) / sizeof(elf_greg_t)) */
+-#define ELF_NGREG 16
++#pragma once
++#define ELF_PLATFORM "aarch64"
++typedef unsigned long elf_greg_t;
++#define ELF_NGREG 34
+ typedef elf_greg_t elf_gregset_t[ELF_NGREG];
+-#define COMPAT_ELF_NGREG 16
+-typedef elf_greg_t compat_elf_gregset_t[ELF_NGREG];
+-/* typedef struct user_i387_struct elf_fpregset_t; */
+-#define ELF_NFPREG 27
+-typedef elf_greg_t elf_fpregset_t[ELF_NFPREG];
+-
+-/*
+- * This is used to ensure we don't load something for the wrong architecture.
+- */
+-#define elf_check_arch(x) \
+-	compat_elf_check_arch(x)
+-#define compat_elf_check_arch(x) \
+-	(((x)->e_machine == EM_386) || ((x)->e_machine == EM_486))
+-
+-/* SVR4/i386 ABI (pages 3-31, 3-32) says that when the program starts %edx
+-   contains a pointer to a function which might be registered using `atexit'.
+-   This provides a mean for the dynamic linker to call DT_FINI functions for
+-   shared libraries that have been loaded before the code runs.
+-
+-   A value of 0 tells we have no such handler.
+-
+-   We might as well make sure everything else is cleared too (except for %esp),
+-   just to make things more deterministic.
+- */
+-#define ELF_PLAT_INIT(_r, load_addr)		\
+-	do {					\
+-	_r->bx = 0; _r->cx = 0; _r->dx = 0;	\
+-	_r->si = 0; _r->di = 0; _r->bp = 0;	\
+-	_r->ax = 0;				\
+-} while (0)
+-
+-/*
+- * regs is struct pt_regs, pr_reg is elf_gregset_t (which is
+- * now struct_user_regs, they are different)
+- */
+-
+-#define ELF_CORE_COPY_REGS(pr_reg, regs)	\
+-do {						\
+-	pr_reg[0] = regs->bx;			\
+-	pr_reg[1] = regs->cx;			\
+-	pr_reg[2] = regs->dx;			\
+-	pr_reg[3] = regs->si;			\
+-	pr_reg[4] = regs->di;			\
+-	pr_reg[5] = regs->bp;			\
+-	pr_reg[6] = regs->ax;			\
+-	pr_reg[7] = 0; /* ds */ 		\
+-	pr_reg[8] = 0; /* es */ 		\
+-	pr_reg[9] = 0; /* fs */ 		\
+-	pr_reg[11] = regs->orig_ax;		\
+-	pr_reg[12] = regs->ip;			\
+-	pr_reg[13] = 0; /* ss */		\
+-	pr_reg[14] = regs->flags;		\
+-	pr_reg[15] = regs->sp;			\
+-	pr_reg[16] = 0; /* cs */		\
+-} while (0);
+-
+-#define ELF_CORE_COPY_FPREGS(t, fpu) 0 /* TODO */
+-
+-/*
+- * These are used to set parameters in the core dumps.
+- */
+-#define ELF_CLASS	ELFCLASS32
+-#define ELF_DATA	ELFDATA2LSB
+-#define ELF_ARCH	EM_386
+-
++typedef unsigned long elf_fpregset_t[66];
++#define elf_check_arch(x) ((x)->e_machine == EM_AARCH64)
++#define ELF_PLAT_INIT(r, addr) memset((r), 0, sizeof(*(r)))
++#define ELF_CLASS ELFCLASS64
++#define ELF_DATA ELFDATA2LSB
++#define ELF_ARCH EM_AARCH64
+ #define ELF_EXEC_PAGESIZE 4096
+-
+-#define ELF_ET_DYN_BASE		(TASK_SIZE / 3 * 2)
+-#define ELF_HWCAP		(0) // TODO
+-
+-#define ARCH_HAS_SETUP_ADDITIONAL_PAGES
+-struct linux_binprm;
+-int arch_setup_additional_pages(struct linux_binprm *, int);
+-
+-#endif
++#define ELF_ET_DYN_BASE (TASK_SIZE / 3 * 2)
++#define ELF_HWCAP 3
+diff --git a/arch/ish/include/asm/pgtable.h b/arch/ish/include/asm/pgtable.h
+index e142bbb2e..cd35169a4 100644
+--- a/arch/ish/include/asm/pgtable.h
++++ b/arch/ish/include/asm/pgtable.h
+@@ -5,8 +5,8 @@
+ 
+ // everything else should be defined based on these
+ // TODO flex this a bit depending on whether the host is 64 bit?
+-#define _POINTER_BITS 32
+-#define _PGD_BITS 2
++#define _POINTER_BITS 39
++#define _PGD_BITS 9
+ #define _PMD_BITS 9
+ #define _PTE_BITS 9
+ 
+diff --git a/arch/ish/include/asm/processor.h b/arch/ish/include/asm/processor.h
+index 05ef1df02..f169eaa11 100644
+--- a/arch/ish/include/asm/processor.h
++++ b/arch/ish/include/asm/processor.h
+@@ -34,7 +34,7 @@ struct thread_struct {
+ { \
+ }
+ 
+-#define TASK_SIZE 0xffffe000
++#define TASK_SIZE (1UL << 39)
+ 
+ /*
+  * This decides where the kernel will search for a free chunk of vm
+diff --git a/arch/ish/include/asm/ptrace.h b/arch/ish/include/asm/ptrace.h
+index a7f396c19..563dfbf45 100644
+--- a/arch/ish/include/asm/ptrace.h
++++ b/arch/ish/include/asm/ptrace.h
+@@ -4,20 +4,9 @@
+ #ifndef __ASSEMBLY__
+ 
+ struct pt_regs {
+-	unsigned long ax;
+-	unsigned long bx;
+-	unsigned long cx;
+-	unsigned long dx;
+-	unsigned long si;
+-	unsigned long di;
+-	unsigned long bp;
+-	unsigned long sp;
+-	unsigned long ip;
+-	unsigned long flags;
+-
+-	unsigned long tls;
+-	unsigned long orig_ax;
+-
++	unsigned long x[31], sp, ip, flags, tls, syscall_nr, orig_x0;
++	unsigned long v[64];
++	unsigned int fpcr, fpsr;
+ 	unsigned long cr2;
+ 	unsigned long trap_nr;
+ 	unsigned long error_code;
+diff --git a/arch/ish/include/asm/syscall.h b/arch/ish/include/asm/syscall.h
+index d772af714..45731a256 100644
+--- a/arch/ish/include/asm/syscall.h
++++ b/arch/ish/include/asm/syscall.h
+@@ -5,19 +5,18 @@
+ 
+ extern void *sys_call_table[];
+ 
+-/* TODO @abi specific */
+ static inline int syscall_get_nr(struct task_struct *task, struct pt_regs *regs)
+ {
+-	return regs->orig_ax;
++	return regs->syscall_nr;
+ }
+ 
+ static inline long syscall_get_error(struct task_struct *task,
+ 		struct pt_regs *regs)
+ {
+-	return IS_ERR_VALUE(regs->ax) ? regs->ax : 0;
++	return IS_ERR_VALUE(regs->x[0]) ? regs->x[0] : 0;
+ }
+ 
+ static inline int syscall_get_arch(struct task_struct *task) {
+-	return AUDIT_ARCH_I386;
++	return AUDIT_ARCH_AARCH64;
+ }
+ #endif
+diff --git a/arch/ish/include/asm/uaccess.h b/arch/ish/include/asm/uaccess.h
+index f78b49411..eaf0b30c8 100644
+--- a/arch/ish/include/asm/uaccess.h
++++ b/arch/ish/include/asm/uaccess.h
+@@ -3,7 +3,9 @@
+ 
+ /* TODO: maybe don't use asm-generic/uaccess.h? practically nothing uses it aside from um */
+ 
+-#define __access_ok(addr, size) ((void) (addr), (void) (size), 1) // TODO
++#define __access_ok(addr, size) \
++	((unsigned long)(size) <= user_addr_max() && \
++	 (unsigned long)(addr) <= user_addr_max() - (unsigned long)(size))
+ 
+ extern unsigned long raw_copy_from_user(void *to, const void __user *from, unsigned long n);
+ extern unsigned long raw_copy_to_user(void __user *to, const void *from, unsigned long n);
+diff --git a/arch/ish/include/asm/unistd.h b/arch/ish/include/asm/unistd.h
+index b53cc034f..7d33a1e94 100644
+--- a/arch/ish/include/asm/unistd.h
++++ b/arch/ish/include/asm/unistd.h
+@@ -1,53 +1,8 @@
+-// TODO: Putting this arch kernel include directory on the user code include
+-// path is a layering violation which causes fuckups when system headers
+-// include asm/unistd.h and this takes precedence over the system version.
+-// Here's a quick hack for now, but we should really get this out of the
+-// include path. Putting it off since it requires a serious header organization
+-// (adding a special directory for headers shared between user and kernel code,
+-// and migrating a lot of code over there.)
+-#if !defined(__KERNEL__)
++#ifndef __KERNEL__
+ #include_next <asm/unistd.h>
+ #else
+-
+-#ifndef __ASM_ISH_UNISTD_H
+-#define __ASM_ISH_UNISTD_H
+-
+-/* for x86 */
+-#include <asm/unistd_32.h>
+-
++#define __ARCH_WANT_SYS_CLONE
++#define __ARCH_WANT_SYS_FADVISE64
++#include <uapi/asm/unistd.h>
+ #define NR_syscalls __NR_syscalls
+-
+-/* ugh */
+-# define __ARCH_WANT_NEW_STAT
+-# define __ARCH_WANT_OLD_READDIR
+-# define __ARCH_WANT_OLD_STAT
+-# define __ARCH_WANT_SYS_ALARM
+-# define __ARCH_WANT_SYS_FADVISE64
+-# define __ARCH_WANT_SYS_GETHOSTNAME
+-# define __ARCH_WANT_SYS_GETPGRP
+-# define __ARCH_WANT_SYS_NICE
+-# define __ARCH_WANT_SYS_OLDUMOUNT
+-# define __ARCH_WANT_SYS_OLD_GETRLIMIT
+-# define __ARCH_WANT_SYS_OLD_UNAME
+-# define __ARCH_WANT_SYS_PAUSE
+-# define __ARCH_WANT_SYS_SIGNAL
+-# define __ARCH_WANT_SYS_SIGPENDING
+-# define __ARCH_WANT_SYS_SIGPROCMASK
+-# define __ARCH_WANT_SYS_SOCKETCALL
+-# define __ARCH_WANT_SYS_TIME32
+-# define __ARCH_WANT_SYS_UTIME32
+-# define __ARCH_WANT_SYS_WAITPID
+-# define __ARCH_WANT_SYS_FORK
+-# define __ARCH_WANT_SYS_VFORK
+-# define __ARCH_WANT_SYS_CLONE
+-# define __ARCH_WANT_SYS_CLONE3
+-
+-#  define __ARCH_WANT_SYS_TIME
+-#  define __ARCH_WANT_SYS_UTIME
+-#  define __ARCH_WANT_COMPAT_SYS_PREADV64
+-#  define __ARCH_WANT_COMPAT_SYS_PWRITEV64
+-#  define __ARCH_WANT_COMPAT_SYS_PREADV64V2
+-#  define __ARCH_WANT_COMPAT_SYS_PWRITEV64V2
+-
+-#endif
+ #endif
+diff --git a/arch/ish/include/uapi/asm/Kbuild b/arch/ish/include/uapi/asm/Kbuild
+index 4dc22c641..e69de29bb 100644
+--- a/arch/ish/include/uapi/asm/Kbuild
++++ b/arch/ish/include/uapi/asm/Kbuild
+@@ -1,2 +0,0 @@
+-include $(srctree)/arch/ish/$(ABI_ARCH)/include/uapi/asm/Kbuild
+-generated-y += $(redir-abi-y) $(redir-arch-y)
+diff --git a/arch/ish/kernel/Makefile b/arch/ish/kernel/Makefile
+index 202cfcd43..b8a76ca29 100644
+--- a/arch/ish/kernel/Makefile
++++ b/arch/ish/kernel/Makefile
+@@ -6,7 +6,7 @@ ifdef CONFIG_HOST_LINUX
+ endif
+ 
+ obj-y := cpu.o irq.o mem.o reboot.o setup.o signal.o time.o trap.o process.o \
+-	ptrace.o uaccess.o syscalls.o tls.o stacktrace.o user_util.o
++	ptrace.o uaccess.o syscalls.o stacktrace.o user_util.o
+ 
+ obj-y += syscalls_user.o irq_user.o time_user.o poll_user.o threads_user.o setup_user.o random_user.o
+ obj-y += setjmp.o
+diff --git a/arch/ish/kernel/cpu.c b/arch/ish/kernel/cpu.c
+index dee897f02..1345b8036 100644
+--- a/arch/ish/kernel/cpu.c
++++ b/arch/ish/kernel/cpu.c
+@@ -5,7 +5,7 @@ static int show_cpuinfo(struct seq_file *m, void *v)
+ {
+ 	unsigned long cpu = (unsigned long) v - 1;
+ 	seq_printf(m, "processor\t: %lu\n", cpu);
+-	seq_printf(m, "vendor_id\t: iSH\n");
++	seq_printf(m, "Features\t: fp asimd\n");
+ 	seq_printf(m, "bogomips\t: %lu.%02lu\n",
+ 		   loops_per_jiffy / (500000/HZ),
+ 		   loops_per_jiffy / (5000/HZ));
+diff --git a/arch/ish/kernel/process.c b/arch/ish/kernel/process.c
+index 778d848cd..aa698ae93 100644
+--- a/arch/ish/kernel/process.c
++++ b/arch/ish/kernel/process.c
+@@ -1,10 +1,12 @@
+ #include <linux/kallsyms.h>
++#include <linux/syscalls.h>
++#include <linux/mm.h>
+ #include <linux/moduleparam.h>
+ #include <linux/ptrace.h>
+ #include <linux/sched.h>
+ #include <linux/sched/debug.h>
+ #include <linux/sched/task_stack.h>
+-#include <asm/ldt.h>
++
+ #include <asm/mmu_context.h>
+ #include <asm/ptrace.h>
+ #include <asm/syscall.h>
+@@ -20,10 +22,10 @@ void show_regs(struct pt_regs *regs)
+ 	printk("<regs would go here>\n");
+ }
+ 
+-void start_thread(struct pt_regs *regs, unsigned long eip, unsigned long esp)
++void start_thread(struct pt_regs *regs, unsigned long pc, unsigned long sp)
+ {
+-	regs->ip = eip;
+-	regs->sp = esp;
++	regs->ip = pc;
++	regs->sp = sp;
+ }
+ EXPORT_SYMBOL(start_thread);
+ void flush_thread(void)
+@@ -56,12 +58,12 @@ void handle_cpu_trap(struct emu *emu)
+ 	unsigned long run_time_us;
+ 
+ 	run_time_us = ktime_to_us(ktime_sub(ktime_get(), current->thread.last_trap_time));
+-	if (run_time_us > 50000)
++	if (current->thread.last_trap_time && run_time_us > 50000)
+ 		pr_warn("emulator ran for %luus!", run_time_us);
+ 
+ 	check_irqs();
+ 
+-	regs->orig_ax = regs->ax;
++	regs->syscall_nr = -1;
+ 	if (regs->trap_nr == 6) {
+ 		/* undefined instruction */
+ 		char buf[16];
+@@ -69,16 +71,18 @@ void handle_cpu_trap(struct emu *emu)
+ 		if (copy_from_user_nofault(buf, (void * __user) regs->ip, sizeof(buf)) == 0)
+ 			printk("%s[%d] invalid code: %16ph\n", current->comm, task_pid_nr(current), buf);
+ 		force_sig_fault(SIGILL, SI_KERNEL, (void __user *) regs->ip);
+-	} else if (regs->trap_nr == 13 || regs->trap_nr == 14) {
+-		/* GPF or page fault */
++	} else if (regs->trap_nr == 14) {
++		/* Instruction or data fault */
+ 		int code;
+-		int err = handle_page_fault(regs->cr2, regs->error_code & 2, &code);
++		int err = handle_page_fault(regs->cr2, regs->error_code, &code);
+ 		if (err != 0) {
+ 			show_signal(current, "page fault", regs->cr2);
+-			force_sig_fault(SIGSEGV, code, (void __user *) regs->cr2);
++			force_sig_fault(err == -EACCES ? SIGBUS : SIGSEGV, code, (void __user *) regs->cr2);
+ 		}
++	} else if (regs->trap_nr == 17) {
++		force_sig_fault(SIGBUS, BUS_ADRALN, (void __user *)regs->cr2);
+ 	} else if (regs->trap_nr == 3) {
+-		/* int3 */
++		/* AArch64 BRK */
+ 		force_sig_fault(SIGTRAP, TRAP_BRKPT, (void __user *) regs->ip);
+ 	} else if (regs->trap_nr == 0x80) {
+ 		/* syscall */
+@@ -86,23 +90,19 @@ void handle_cpu_trap(struct emu *emu)
+ 					 unsigned long, unsigned long,
+ 					 unsigned long, unsigned long);
+ 
+-		if (regs->orig_ax > NR_syscalls) {
+-			show_signal(current, "syscall out of range", regs->orig_ax);
+-			force_sig_fault(SIGSYS, SI_KERNEL, 0);
++		regs->syscall_nr = (int)regs->x[8];
++		regs->orig_x0 = regs->x[0];
++		if (regs->x[8] >= NR_syscalls) {
++			regs->x[0] = -ENOSYS;
+ 			goto signal;
+ 		}
+-		syscall = sys_call_table[regs->orig_ax];
+-
++		syscall = sys_call_table[regs->x[8]];
+ 		if (trace_syscall_enter(regs))
+ 			goto signal;
+-		regs->ax = syscall(regs->bx, regs->cx, regs->dx,
+-				   regs->si, regs->di, regs->bp);
+-		if (log_syscalls) {
+-			printk("%s[%d] syscall %d(%#x, %#x, %#x) -> %d\n",
+-			       current->comm, current->pid,
+-			       regs->orig_ax, regs->bx, regs->cx,
+-			       regs->dx, regs->ax);
+-		}
++		regs->x[0] = syscall(regs->x[0], regs->x[1], regs->x[2],
++				     regs->x[3], regs->x[4], regs->x[5]);
++		if (log_syscalls)
++			printk("%s[%d] syscall %ld -> %ld\n", current->comm, current->pid, regs->syscall_nr, regs->x[0]);
+ 		trace_syscall_exit(regs);
+ 	} else if (regs->trap_nr == 0x20) {
+ 		/* timer */
+@@ -132,19 +132,13 @@ static void __kernel_thread(struct task_struct *last)
+ 	__user_thread();
+ }
+ 
+-/* TODO put this in a header */
+-int do_set_thread_area(struct task_struct *task, struct user_desc __user *u_info);
+-
+ int copy_thread(unsigned long clone_flags, unsigned long usp,
+ 		unsigned long arg, struct task_struct *p, unsigned long tls)
+ {
+ 	*task_pt_regs(p) = *current_pt_regs();
+-	task_pt_regs(p)->ax = 0;
+-	if (clone_flags & CLONE_SETTLS) {
+-		int err = do_set_thread_area(p, (struct user_desc __user *) tls);
+-		if (err < 0)
+-			return err;
+-	}
++	task_pt_regs(p)->x[0] = 0;
++	if (clone_flags & CLONE_SETTLS)
++		task_pt_regs(p)->tls = tls;
+ 	if (usp) {
+ 		task_pt_regs(p)->sp = usp;
+ 	}
+@@ -184,3 +178,26 @@ void release_thread(struct task_struct *task) {
+ }
+ 
+ unsigned long init_stack[THREAD_SIZE / sizeof(unsigned long)];
++
++SYSCALL_DEFINE6(mmap, unsigned long, addr, unsigned long, len,
++		unsigned long, prot, unsigned long, flags,
++		unsigned long, fd, unsigned long, off)
++{
++	if (off & ~PAGE_MASK)
++		return -EINVAL;
++	return ksys_mmap_pgoff(addr, len, prot, flags, fd, off >> PAGE_SHIFT);
++}
++
++/* Single virtual CPU. No other Linux task can mutate the map between
++ * this lookup and the next kernel transition (which invalidates the TLB). */
++extern void *user_to_kernel(struct mm_struct *, unsigned long, int);
++void *kotux_translate(unsigned long addr, unsigned int access)
++{
++	struct vm_area_struct *vma;
++	if (addr >= TASK_SIZE)
++		return NULL;
++	vma = find_vma(current->mm, addr);
++	if (!vma || addr < vma->vm_start || !(vma->vm_flags & access))
++		return NULL;
++	return user_to_kernel(current->mm, addr, access == VM_WRITE);
++}
+diff --git a/arch/ish/kernel/ptrace.c b/arch/ish/kernel/ptrace.c
+index 14bb919ad..1efb44203 100644
+--- a/arch/ish/kernel/ptrace.c
++++ b/arch/ish/kernel/ptrace.c
+@@ -1,271 +1,17 @@
+-#include <linux/audit.h>
+-#include <linux/compat.h>
+ #include <linux/ptrace.h>
+-#include <linux/regset.h>
+ #include <linux/sched.h>
+-#include <linux/thread_info.h>
+ #include <linux/tracehook.h>
+-#include <uapi/asm/ptrace.h>
+-#include <asm/user32.h>
+-#include <asm/syscall.h>
+-
+-/* TODO: the vast majority of this file is x86 specific @abi */
+-/* In fact significant portions were stolen from arch/x86/kernel/ptrace.c */
+-
+-enum x86_regset {
+-	REGSET_GENERAL,
+-	REGSET_FP,
+-	REGSET_XFP,
+-	REGSET_IOPERM64 = REGSET_XFP,
+-	REGSET_XSTATE,
+-	REGSET_TLS,
+-	REGSET_IOPERM32,
+-};
+-
+-void ptrace_disable(struct task_struct *child)
++void ptrace_disable(struct task_struct *child) {}
++long arch_ptrace(struct task_struct *child, long req, unsigned long addr, unsigned long data)
+ {
++	return ptrace_request(child, req, addr, data);
+ }
+-
+-/* This will need to be implemented for x86_64, but until then will never be called */
+-long arch_ptrace(struct task_struct *child, long request,
+-		 unsigned long addr, unsigned long data)
++int trace_syscall_enter(struct pt_regs *r)
+ {
+-	int ret;
+-
+-	switch (request) {
+-	default:
+-		ret = ptrace_request(child, request, addr, data);
+-		break;
+-	}
+-
+-	return ret;
++	return test_thread_flag(TIF_SYSCALL_TRACE) && tracehook_report_syscall_entry(r);
+ }
+-
+-/*
+- * Determines which flags the user has access to [1 = access, 0 = no access].
+- */
+-#define FLAG_MASK		((unsigned long)			\
+-				 (X86_EFLAGS_CF | X86_EFLAGS_PF |	\
+-				  X86_EFLAGS_AF | X86_EFLAGS_ZF |	\
+-				  X86_EFLAGS_SF | X86_EFLAGS_TF |	\
+-				  X86_EFLAGS_DF | X86_EFLAGS_OF |	\
+-				  X86_EFLAGS_RF | X86_EFLAGS_AC))
+-
+-/* TODO: see if TIF_FORCED_TF is relevant */
+-
+-static int set_flags(struct task_struct *task, unsigned long value)
++void trace_syscall_exit(struct pt_regs *r)
+ {
+-	struct pt_regs *regs = task_pt_regs(task);
+-
+-	regs->flags = (regs->flags & ~FLAG_MASK) | (value & FLAG_MASK);
+-
+-	return 0;
+-}
+-
+-static unsigned long get_flags(struct task_struct *task)
+-{
+-	unsigned long retval = task_pt_regs(task)->flags;
+-
+-	return retval;
+-}
+-
+-#define R32(l,q)							\
+-	case offsetof(struct user32, regs.l):				\
+-		regs->q = value; break
+-
+-static int putreg32(struct task_struct *child, unsigned regno, u32 value)
+-{
+-	struct pt_regs *regs = task_pt_regs(child);
+-
+-	switch (regno) {
+-
+-	R32(ebx, bx);
+-	R32(ecx, cx);
+-	R32(edx, dx);
+-	R32(edi, di);
+-	R32(esi, si);
+-	R32(ebp, bp);
+-	R32(eax, ax);
+-	R32(eip, ip);
+-	R32(esp, sp);
+-
+-	case offsetof(struct user32, regs.orig_eax):
+-		/*
+-		 * Warning: bizarre corner case fixup here.  A 32-bit
+-		 * debugger setting orig_eax to -1 wants to disable
+-		 * syscall restart.  Make sure that the syscall
+-		 * restart code sign-extends orig_ax.  Also make sure
+-		 * we interpret the -ERESTART* codes correctly if
+-		 * loaded into regs->ax in case the task is not
+-		 * actually still sitting at the exit from a 32-bit
+-		 * syscall with TS_COMPAT still set.
+-		 */
+-		regs->orig_ax = value;
+-		if (syscall_get_nr(child, regs) >= 0)
+-			WARN(1, "unimplemented bizarre corner case or some shit");
+-			/* child->thread_info.status |= TS_I386_REGS_POKED; */
+-		break;
+-
+-	case offsetof(struct user32, regs.eflags):
+-		return set_flags(child, value);
+-
+-	default:
+-		if (regno > sizeof(struct user32) || (regno & 3))
+-			return -EIO;
+-
+-		/*
+-		 * Other dummy fields in the virtual user structure
+-		 * are ignored
+-		 */
+-		break;
+-	}
+-	return 0;
+-}
+-
+-#undef R32
+-
+-#define R32(l,q)							\
+-	case offsetof(struct user32, regs.l):				\
+-		*val = regs->q; break
+-
+-static int getreg32(struct task_struct *child, unsigned regno, u32 *val)
+-{
+-	struct pt_regs *regs = task_pt_regs(child);
+-
+-	switch (regno) {
+-
+-	R32(ebx, bx);
+-	R32(ecx, cx);
+-	R32(edx, dx);
+-	R32(edi, di);
+-	R32(esi, si);
+-	R32(ebp, bp);
+-	R32(eax, ax);
+-	R32(orig_eax, orig_ax);
+-	R32(eip, ip);
+-	R32(esp, sp);
+-
+-	case offsetof(struct user32, regs.eflags):
+-		*val = get_flags(child);
+-		break;
+-
+-	default:
+-		if (regno > sizeof(struct user32) || (regno & 3))
+-			return -EIO;
+-
+-		/*
+-		 * Other dummy fields in the virtual user structure
+-		 * are ignored
+-		 */
+-		*val = 0;
+-		break;
+-	}
+-	return 0;
+-}
+-
+-#undef R32
+-#undef SEG32
+-static const struct user_regset_view user_x86_32_view; /* Initialized below. */
+-
+-static int genregs32_get(struct task_struct *target,
+-			 const struct user_regset *regset,
+-			 struct membuf to)
+-{
+-	int reg;
+-
+-	for (reg = 0; to.left; reg++) {
+-		u32 val;
+-		getreg32(target, reg * sizeof(val), &val);
+-		membuf_store(&to, val);
+-	}
+-	return 0;
+-}
+-
+-static int genregs32_set(struct task_struct *target,
+-			 const struct user_regset *regset,
+-			 unsigned int pos, unsigned int count,
+-			 const void *kbuf, const void __user *ubuf)
+-{
+-	int ret = 0;
+-	if (kbuf) {
+-		const compat_ulong_t *k = kbuf;
+-		while (count >= sizeof(*k) && !ret) {
+-			ret = putreg32(target, pos, *k++);
+-			count -= sizeof(*k);
+-			pos += sizeof(*k);
+-		}
+-	} else {
+-		const compat_ulong_t __user *u = ubuf;
+-		while (count >= sizeof(*u) && !ret) {
+-			compat_ulong_t word;
+-			ret = __get_user(word, u++);
+-			if (ret)
+-				break;
+-			ret = putreg32(target, pos, word);
+-			count -= sizeof(*u);
+-			pos += sizeof(*u);
+-		}
+-	}
+-	return ret;
+-}
+-
+-long compat_arch_ptrace(struct task_struct *child, compat_long_t request,
+-			compat_ulong_t caddr, compat_ulong_t cdata)
+-{
+-	unsigned long addr = caddr;
+-	unsigned long data = cdata;
+-	void __user *datap = compat_ptr(data);
+-	int ret;
+-
+-	switch (request) {
+-	case PTRACE_GETREGS:	/* Get all gp regs from the child. */
+-		return copy_regset_to_user(child,
+-					   &user_x86_32_view,
+-					   REGSET_GENERAL,
+-					   0, sizeof(struct user_regs_struct32),
+-					   datap);
+-
+-	case PTRACE_SETREGS:	/* Set all gp regs in the child. */
+-		return copy_regset_from_user(child,
+-					     &user_x86_32_view,
+-					     REGSET_GENERAL,
+-					     0, sizeof(struct user_regs_struct32),
+-					     datap);
+-
+-	default:
+-		ret = ptrace_request(child, request, addr, data);
+-		break;
+-	}
+-
+-	return ret;
+-}
+-
+-static struct user_regset x86_32_regsets[] __ro_after_init = {
+-	[REGSET_GENERAL] = {
+-		.core_note_type = NT_PRSTATUS,
+-		.n = sizeof(struct user_regs_struct32) / sizeof(u32),
+-		.size = sizeof(u32), .align = sizeof(u32),
+-		.regset_get = genregs32_get, .set = genregs32_set
+-	},
+-};
+-
+-static const struct user_regset_view user_x86_32_view = {
+-	.name = "i386", .e_machine = EM_386,
+-	.regsets = x86_32_regsets, .n = ARRAY_SIZE(x86_32_regsets)
+-};
+-
+-int trace_syscall_enter(struct pt_regs *regs)
+-{
+-	if (test_thread_flag(TIF_SYSCALL_TRACE))
+-		if (tracehook_report_syscall_entry(regs))
+-			return -1;
+-	audit_syscall_entry(regs->orig_ax, regs->bx, regs->cx, regs->dx, regs->si);
+-	return 0;
+-}
+-
+-void trace_syscall_exit(struct pt_regs *regs)
+-{
+-	audit_syscall_exit(regs);
+ 	if (test_thread_flag(TIF_SYSCALL_TRACE))
+-		tracehook_report_syscall_exit(regs, 0);
++		tracehook_report_syscall_exit(r, 0);
+ }
+diff --git a/arch/ish/kernel/reboot.c b/arch/ish/kernel/reboot.c
+index 92770b716..8c65b2d20 100644
+--- a/arch/ish/kernel/reboot.c
++++ b/arch/ish/kernel/reboot.c
+@@ -3,11 +3,11 @@
+ void (*pm_power_off)(void);
+ EXPORT_SYMBOL(pm_power_off);
+ 
+-extern void exit(int) __noreturn;
++extern void kotux_halt(void) __noreturn;
+ 
+ void machine_halt(void)
+ {
+-	exit(0);
++	kotux_halt();
+ }
+ void machine_power_off(void)
+ {
+@@ -20,9 +20,5 @@ void machine_restart(char *cmd)
+ 
+ void machine_emergency_restart(void)
+ {
+-#if defined(__clang__)
+-	__builtin_debugtrap();
+-#else
+-	__builtin_trap();
+-#endif
++	kotux_halt();
+ }
+diff --git a/arch/ish/kernel/setjmp-arm64.S b/arch/ish/kernel/setjmp-arm64.S
+index 3a39d3e87..8469762bf 100644
+--- a/arch/ish/kernel/setjmp-arm64.S
++++ b/arch/ish/kernel/setjmp-arm64.S
+@@ -16,9 +16,8 @@ SYM(ksetjmp):
+ 	mov x1, sp
+ 	str x1, [x0, #0x60]
+ 	stp d8, d9, [x0, #0x68]
+-	stp d9, d11, [x0, #0x78]
+-	stp d10, d11, [x0, #0x88]
+-	stp d12, d13, [x0, #0x98]
++	stp d10, d11, [x0, #0x78]
++	stp d12, d13, [x0, #0x88]
+ 	stp d14, d15, [x0, #0x98]
+ 	mov x0, #0
+ 	ret
+@@ -35,9 +34,8 @@ SYM(klongjmp):
+ 	ldr x2, [x0, #0x60]
+ 	mov sp, x2
+ 	ldp d8, d9, [x0, #0x68]
+-	ldp d9, d11, [x0, #0x78]
+-	ldp d10, d11, [x0, #0x88]
+-	ldp d12, d13, [x0, #0x98]
++	ldp d10, d11, [x0, #0x78]
++	ldp d12, d13, [x0, #0x88]
+ 	ldp d14, d15, [x0, #0x98]
+ 	mov x0, x1
+ 	br lr
+diff --git a/arch/ish/kernel/setup.c b/arch/ish/kernel/setup.c
+index 4b0a7ba8e..367063a6d 100644
+--- a/arch/ish/kernel/setup.c
++++ b/arch/ish/kernel/setup.c
+@@ -12,6 +12,7 @@
+ #include "threads_user.h"
+ 
+ char *empty_zero_page;
++extern void *kotux_ram;
+ 
+ void __init setup_arch(char **cmdline_p)
+ {
+@@ -22,7 +23,7 @@ void __init setup_arch(char **cmdline_p)
+ 	parse_early_param();
+ 
+ 	ish_phys_size = 0x10000000;
+-	ish_phys_base = (unsigned long) host_mmap((void *) 0x200000000, ish_phys_size);
++	ish_phys_base = (unsigned long)kotux_ram;
+ 	memblock_add(__pa(ish_phys_base), ish_phys_size);
+ 
+ 	zone_pfns[ZONE_NORMAL] = ish_phys_size >> PAGE_SHIFT;
+@@ -46,11 +47,17 @@ static void start_main(void *arg) {
+ extern void wait_for_startup(void);
+ extern int notify_startup(void);
+ 
+-void run_kernel(void)
++int run_kernel(void)
+ {
++	int err;
++
+ 	setup_current();
+-	start_cpu_thread(0, (void *) start_main, &init_task, task_stack_page(&init_task), THREAD_SIZE);
++	err = start_cpu_thread(0, (void *) start_main, &init_task,
++			       task_stack_page(&init_task), THREAD_SIZE);
++	if (err)
++		return err;
+ 	wait_for_startup();
++	return 0;
+ }
+ 
+ late_initcall(notify_startup);
+diff --git a/arch/ish/kernel/signal.c b/arch/ish/kernel/signal.c
+index 1c6fb6c90..7e40ebee6 100644
+--- a/arch/ish/kernel/signal.c
++++ b/arch/ish/kernel/signal.c
+@@ -1,108 +1,104 @@
+-#include <linux/compat.h>
++// SPDX-License-Identifier: GPL-2.0
+ #include <linux/mm.h>
+ #include <linux/sched/signal.h>
+ #include <linux/signal.h>
+-#include <linux/signal_types.h>
+-#include <asm/errno.h>
+-#include <asm/ptrace.h>
+-#include <asm/sighandling.h>
+-#include <asm/signal.h>
++#include <linux/syscalls.h>
++#include <linux/uaccess.h>
+ #include <asm/syscall.h>
+ #include <asm/unistd.h>
+ 
+-extern int ia32_setup_rt_frame(int sig, struct ksignal *ksig,
+-			compat_sigset_t *set, struct pt_regs *regs);
+-extern int ia32_setup_frame(int sig, struct ksignal *ksig,
+-		     compat_sigset_t *set, struct pt_regs *regs);
+-
+-static void handle_signal(struct ksignal *ksig, struct pt_regs *regs)
++/* ARM64 rt_sigframe. Reserve the standard 4 KiB extension area.
++ * The CPU client recognizes the return trampoline above TASK_SIZE. */
++struct fp_record {
++	u32 magic, size, fpsr, fpcr;
++	u64 v[64];
++};
++struct frame {
++	siginfo_t info;
++	unsigned long flags, link;
++	stack_t stack;
++	sigset_t mask;
++	u8 pad[128 - sizeof(sigset_t)];
++	u64 fault __aligned(16);
++	u64 x[31], sp, pc, pstate;
++	u8 records[4096] __aligned(16);
++};
++
++SYSCALL_DEFINE0(rt_sigreturn)
+ {
+-	int err;
+-	sigset_t *set;
+-	compat_sigset_t *cset;
+-
+-	/* Did we come from a system call? */
+-	if (syscall_get_nr(current, regs) >= 0) {
+-		/* If so, check system call restarting.. */
+-		switch (syscall_get_error(current, regs)) {
+-		case -ERESTART_RESTARTBLOCK:
+-		case -ERESTARTNOHAND:
+-			regs->ax = -EINTR;
+-			break;
+-
+-		case -ERESTARTSYS:
+-			if (!(ksig->ka.sa.sa_flags & SA_RESTART)) {
+-				regs->ax = -EINTR;
+-				break;
+-			}
+-		/* fallthrough */
+-		case -ERESTARTNOINTR:
+-			regs->ax = regs->orig_ax;
+-			regs->ip -= 2;
+-			break;
+-		}
++	struct pt_regs *r = current_pt_regs();
++	struct frame __user *f = (void __user *)r->sp;
++	struct fp_record __user *fp = (void __user *)f->records;
++	sigset_t mask;
++	u32 magic, size;
++	current->restart_block.fn = do_no_restart_syscall;
++	r->syscall_nr = -1;
++	if ((r->sp & 15) || copy_from_user(&mask, &f->mask, sizeof(mask)) ||
++	    copy_from_user(r->x, f->x, sizeof(r->x)) ||
++	    get_user(r->sp, &f->sp) || get_user(r->ip, &f->pc) ||
++	    get_user(r->flags, &f->pstate) || get_user(magic, &fp->magic) ||
++	    get_user(size, &fp->size) || magic != 0x46508001 || size != sizeof(*fp) ||
++	    copy_from_user(r->v, fp->v, sizeof(r->v)) ||
++	    get_user(r->fpcr, &fp->fpcr) || get_user(r->fpsr, &fp->fpsr) ||
++	    restore_altstack(&f->stack)) {
++		force_sig(SIGSEGV);
++		return 0;
+ 	}
+-
+-	rseq_signal_deliver(ksig, regs);
+-
+-	set = sigmask_to_save();
+-	cset = (compat_sigset_t *) set;
+-
+-	if (ksig->ka.sa.sa_flags & SA_SIGINFO)
+-		err = ia32_setup_rt_frame(ksig->sig, ksig, cset, regs);
+-	else
+-		err = ia32_setup_frame(ksig->sig, ksig, cset, regs);
+-	signal_setup_done(err, ksig, 0 /* TODO @ptrace single_step */);
++	r->flags &= 0xf0000000;
++	set_current_blocked(&mask);
++	return r->x[0];
+ }
+ 
+-void do_signal(struct pt_regs *regs)
++static int deliver(struct ksignal *k, struct pt_regs *r)
+ {
+-	struct ksignal ksig;
+-
+-	if (get_signal(&ksig)) {
+-		handle_signal(&ksig, regs);
+-		return;
+-	}
++	unsigned long sp = sigsp(r->sp, k);
++	struct frame __user *f = (void __user *)round_down(sp - sizeof(*f), 16);
++	struct fp_record __user *fp = (void __user *)f->records;
++	if (clear_user(f, sizeof(*f)) ||
++	    copy_siginfo_to_user(&f->info, &k->info) ||
++	    __save_altstack(&f->stack, r->sp) ||
++	    copy_to_user(&f->mask, sigmask_to_save(), sizeof(sigset_t)) ||
++	    put_user(r->cr2, &f->fault) || copy_to_user(f->x, r->x, sizeof(r->x)) ||
++	    put_user(r->sp, &f->sp) || put_user(r->ip, &f->pc) ||
++	    put_user(r->flags, &f->pstate) || put_user(0x46508001, &fp->magic) ||
++	    put_user(sizeof(*fp), &fp->size) || put_user(r->fpsr, &fp->fpsr) ||
++	    put_user(r->fpcr, &fp->fpcr) || copy_to_user(fp->v, r->v, sizeof(r->v)))
++		return -EFAULT;
++	r->sp = (unsigned long)f;
++	r->ip = (unsigned long)k->ka.sa.sa_handler;
++	r->x[0] = k->sig;
++	r->x[1] = (unsigned long)&f->info;
++	r->x[2] = (unsigned long)&f->flags;
++	r->x[30] = (k->ka.sa.sa_flags & SA_RESTORER) ?
++		(unsigned long)k->ka.sa.sa_restorer : TASK_SIZE;
++	return 0;
++}
+ 
+-	/* Did we come from a system call? */
+-	if (syscall_get_nr(current, regs) >= 0) {
+-		/* Restart the system call - no handlers present */
+-		switch (syscall_get_error(current, regs)) {
++void do_signal(struct pt_regs *r)
++{
++	struct ksignal k;
++	bool caught = get_signal(&k);
++	if ((long)r->syscall_nr >= 0) {
++		switch ((long)r->x[0]) {
++		case -ERESTART_RESTARTBLOCK:
+ 		case -ERESTARTNOHAND:
+ 		case -ERESTARTSYS:
+ 		case -ERESTARTNOINTR:
+-			regs->ax = regs->orig_ax;
+-			regs->ip -= 2;
+-			break;
+-
+-		case -ERESTART_RESTARTBLOCK:
+-			regs->ax = __NR_restart_syscall;
+-			regs->ip -= 2;
+-			break;
++			if (caught && (long)r->x[0] != -ERESTARTNOINTR &&
++			    ((long)r->x[0] != -ERESTARTSYS || !(k.ka.sa.sa_flags & SA_RESTART))) {
++				r->x[0] = -EINTR;
++			} else {
++				if ((long)r->x[0] == -ERESTART_RESTARTBLOCK)
++					r->x[8] = __NR_restart_syscall;
++				r->x[0] = r->orig_x0;
++				r->ip -= 4;
++			}
+ 		}
+ 	}
+-
+-	/*
+-	 * If there's no signal to deliver, we just put the saved sigmask
+-	 * back.
+-	 */
+-	restore_saved_sigmask();
+-}
+-
+-void signal_fault(struct pt_regs *regs, void __user *frame, char *where)
+-{
+-	struct task_struct *me = current;
+-
+-	if (show_unhandled_signals && printk_ratelimit()) {
+-		printk("%s"
+-		       "%s[%d] bad frame in %s frame:%p ip:%lx sp:%lx orax:%lx",
+-		       task_pid_nr(current) > 1 ? KERN_INFO : KERN_EMERG,
+-		       me->comm, me->pid, where, frame,
+-		       regs->ip, regs->sp, regs->orig_ax);
+-		print_vma_addr(KERN_CONT " in ", regs->ip);
+-		pr_cont("\n");
++	if (caught) {
++		rseq_signal_deliver(&k, r);
++		signal_setup_done(deliver(&k, r), &k, 0);
++	} else {
++		restore_saved_sigmask();
+ 	}
+-
+-	force_sig(SIGSEGV);
+ }
+-
+diff --git a/arch/ish/kernel/syscalls.c b/arch/ish/kernel/syscalls.c
+index 36a056f88..a4f0463b1 100644
+--- a/arch/ish/kernel/syscalls.c
++++ b/arch/ish/kernel/syscalls.c
+@@ -1,14 +1,11 @@
+ #include <asm/unistd.h>
+-
+-#define __SYSCALL_WITH_COMPAT(nr, native, compat)	__SYSCALL(nr, compat)
+-
+-/* TODO: very i386 specific */
+-#define __SYSCALL(nr, call)	extern long call(unsigned long, unsigned long, unsigned long, unsigned long, unsigned long, unsigned long);
+-#include <asm/syscalls_32.h>
+-
++extern long sys_ni_syscall(void);
+ #undef __SYSCALL
+-#define __SYSCALL(nr, call)	[nr] = (call),
++#define __SYSCALL(nr, call) extern long call(void);
++#include <asm/unistd.h>
++#undef __SYSCALL
++#define __SYSCALL(nr, call) [nr] = (call),
+ void *sys_call_table[__NR_syscalls] = {
+ 	[0 ... __NR_syscalls - 1] = sys_ni_syscall,
+-#include <asm/syscalls_32.h>
++#include <asm/unistd.h>
+ };
+diff --git a/arch/ish/kernel/syscalls_user.c b/arch/ish/kernel/syscalls_user.c
+index 98472878c..2a151a244 100644
+--- a/arch/ish/kernel/syscalls_user.c
++++ b/arch/ish/kernel/syscalls_user.c
+@@ -465,7 +465,8 @@ int fd_poll(int fd)
+ void termio_make_raw(int fd)
+ {
+ 	struct termios tio;
+-	tcgetattr(fd, &tio);
++	if (tcgetattr(fd, &tio))
++		return;
+ 	cfmakeraw(&tio);
+ 	tcsetattr(fd, TCSANOW, &tio);
+ }
+diff --git a/arch/ish/kernel/threads_user.c b/arch/ish/kernel/threads_user.c
+index 5e51cb99b..2bcc69743 100644
+--- a/arch/ish/kernel/threads_user.c
++++ b/arch/ish/kernel/threads_user.c
+@@ -13,7 +13,7 @@ int start_cpu_thread(int cpu, void (*entry)(void *), void *arg, void *stack, siz
+ {
+ 	pthread_attr_t attr;
+ 
+-	assert(cpu <= NR_CPUS);
++	assert(cpu >= 0 && cpu < NR_CPUS);
+ 	if (cpu_thread_started[cpu])
+ 		return err_map(EINVAL);
+ 
+@@ -21,14 +21,15 @@ int start_cpu_thread(int cpu, void (*entry)(void *), void *arg, void *stack, siz
+ 	pthread_attr_setstack(&attr, stack, stack_size);
+ 	int err = pthread_create(&cpu_threads[cpu], &attr, (void*(*)(void*)) entry, arg);
+ 	cpu_thread_started[cpu] = 1;
+-	if (err < 0)
++	pthread_attr_destroy(&attr);
++	if (err)
+ 		return err_map(err);
+ 	return 0;
+ }
+ 
+ pthread_t cpu_thread(int cpu)
+ {
+-	assert(cpu <= NR_CPUS);
++	assert(cpu >= 0 && cpu < NR_CPUS);
+ 	return cpu_threads[cpu];
+ }
+ 
+diff --git a/arch/ish/kernel/uaccess.c b/arch/ish/kernel/uaccess.c
+index d16da9efb..a743e3dc9 100644
+--- a/arch/ish/kernel/uaccess.c
++++ b/arch/ish/kernel/uaccess.c
+@@ -15,7 +15,7 @@ pte_t *virt_to_pte(struct mm_struct *mm, unsigned long addr)
+ 	pud_t *pud;
+ 	pmd_t *pmd;
+ 
+-	if (mm == NULL)
++	if (mm == NULL || addr >= TASK_SIZE)
+ 		return NULL;
+ 
+ 	pgd = pgd_offset(mm, addr);
+@@ -68,6 +68,15 @@ static pte_t *maybe_map(unsigned long virt, int is_write)
+ {
+ 	pte_t *pte = virt_to_pte(current->mm, virt);
+ 	int err, code_dummy;
++	struct vm_area_struct *vma;
++
++	if (virt >= TASK_SIZE)
++		return NULL;
++	if (!is_write && pte && pte_present(*pte)) {
++		vma = find_vma(current->mm, virt);
++		if (!vma || vma->vm_start > virt || !(vma->vm_flags & VM_READ))
++			return NULL;
++	}
+ 
+ 	if ((pte == NULL) || !pte_present(*pte) ||
+ 	    (is_write && !pte_write(*pte))) {
+@@ -76,7 +85,7 @@ static pte_t *maybe_map(unsigned long virt, int is_write)
+ 			return NULL;
+ 		pte = virt_to_pte(current->mm, virt);
+ 	}
+-	if (!pte_present(*pte))
++	if (!pte || !pte_present(*pte))
+ 		pte = NULL;
+ 
+ 	return pte;
+@@ -99,12 +108,14 @@ static int do_op_one_page(unsigned long addr, int len, int is_write,
+ 	return n;
+ }
+ 
+-static long buffer_op(unsigned long addr, int len, int is_write,
++static long buffer_op(unsigned long addr, unsigned long len, int is_write,
+ 		      int (*op)(unsigned long, int, void *), void *arg)
+ {
+ 	long size, remain, n;
+ 
+-	size = min(PAGE_ALIGN(addr) - addr, (unsigned long) len);
++	if (!access_ok((void __user *)addr, len))
++		return len;
++	size = min(PAGE_ALIGN(addr) - addr, len);
+ 	remain = len;
+ 
+ 	n = do_op_one_page(addr, size, is_write, op, arg);
+@@ -187,7 +198,7 @@ unsigned long raw_copy_in_user(void __user *to, const void __user *from, unsigne
+ 	void *buf = kmalloc(n, GFP_ATOMIC);
+ 	int res = 1;
+ 
+-	if (raw_copy_from_user(buf, from, n))
++	if (!buf || raw_copy_from_user(buf, from, n))
+ 		goto out;
+ 	if (raw_copy_to_user(to, buf, n))
+ 		goto out;
+diff --git a/arch/ish/mm/fault.c b/arch/ish/mm/fault.c
+index 54cae87c7..a628542e7 100644
+--- a/arch/ish/mm/fault.c
++++ b/arch/ish/mm/fault.c
+@@ -13,6 +13,8 @@ int handle_page_fault(unsigned long address, int is_write, int *code_out)
+ 
+ 	*code_out = SEGV_MAPERR;
+ 
++	if (address >= TASK_SIZE)
++		return -EFAULT;
+ retry:
+ 	mmap_read_lock(mm);
+ 	vma = find_vma(mm, address);
+@@ -27,13 +29,16 @@ int handle_page_fault(unsigned long address, int is_write, int *code_out)
+ 
+ good_area:
+ 	*code_out = SEGV_ACCERR;
+-	if (is_write) {
++	if (is_write == VM_EXEC) {
++		if (!(vma->vm_flags & VM_EXEC))
++			goto bad_area;
++		flags |= FAULT_FLAG_INSTRUCTION;
++	} else if (is_write) {
+ 		if (!(vma->vm_flags & VM_WRITE))
+ 			goto bad_area;
+ 		flags |= FAULT_FLAG_WRITE;
+ 	} else {
+-		/* Don't require VM_READ|VM_EXEC for write faults! */
+-		if (!(vma->vm_flags & (VM_READ | VM_EXEC)))
++		if (!(vma->vm_flags & VM_READ))
+ 			goto bad_area;
+ 	}
+ 
+diff --git a/arch/ish/drivers/kotux_ssh.c b/arch/ish/drivers/kotux_ssh.c
+new file mode 100644
+index 000000000..6dbaabf59
+--- /dev/null
++++ b/arch/ish/drivers/kotux_ssh.c
+@@ -0,0 +1,98 @@
++// SPDX-License-Identifier: GPL-2.0
++/* Forward accepted host sockets to Linux loopback. Never parse SSH here. */
++#include <linux/init.h>
++#include <linux/in.h>
++#include <linux/net.h>
++#include <linux/kthread.h>
++#include <linux/slab.h>
++#include <net/net_namespace.h>
++#include <user/fs.h>
++
++extern int kotux_accept(void);
++extern int kotux_receive(int, void *, size_t);
++extern int kotux_send(int, const void *, size_t);
++extern int kotux_listening(void);
++
++struct buffer {
++	int length, offset;
++	char data[8192];
++};
++
++static int pump(struct socket *sock, int fd, struct buffer *b, bool into_linux)
++{
++	struct msghdr msg = { .msg_flags = MSG_DONTWAIT | MSG_NOSIGNAL };
++	struct kvec io = { .iov_base = b->data, .iov_len = sizeof(b->data) };
++	int n;
++	if (!b->length) {
++		n = into_linux ? kotux_receive(fd, b->data, io.iov_len) :
++			kernel_recvmsg(sock, &msg, &io, 1, io.iov_len, MSG_DONTWAIT);
++		if (n == -EAGAIN) return 0;
++		if (n <= 0) return -1;
++		b->length = n;
++		b->offset = 0;
++	}
++	io.iov_base = b->data + b->offset;
++	io.iov_len = b->length;
++	n = into_linux ? kernel_sendmsg(sock, &msg, &io, 1, io.iov_len) :
++		kotux_send(fd, io.iov_base, io.iov_len);
++	if (n == -EAGAIN) return 0;
++	if (n <= 0) return -1;
++	b->length -= n;
++	b->offset += n;
++	return 1;
++}
++
++static atomic_t active = ATOMIC_INIT(0);
++static int forward(void *arg)
++{
++	struct sockaddr_in addr = {
++		.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK),
++		.sin_port = htons(2222),
++	};
++	int fd = (long)arg;
++	struct socket *sock = NULL;
++	struct buffer *buf = kcalloc(2, sizeof(*buf), GFP_KERNEL);
++	if (!buf || sock_create_kern(&init_net, AF_INET, SOCK_STREAM, IPPROTO_TCP, &sock))
++		goto done;
++	if (kernel_connect(sock, (struct sockaddr *)&addr, sizeof(addr), 0))
++		goto done;
++	for (;;) {
++		int sent = pump(sock, fd, &buf[0], true);
++		int received = pump(sock, fd, &buf[1], false);
++		if (sent < 0 || received < 0) break;
++		if (!sent && !received)
++			schedule_timeout_interruptible(1);
++		else
++			cond_resched();
++	}
++done:
++	if (sock) sock_release(sock);
++	kfree(buf);
++	host_close(fd);
++	atomic_dec(&active);
++	return 0;
++}
++
++static int listener(void *arg)
++{
++	while (kotux_listening()) {
++		int fd = kotux_accept();
++		if (fd < 0) {
++			schedule_timeout_interruptible(2);
++			continue;
++		}
++		if (atomic_inc_return(&active) > 8 ||
++		    IS_ERR(kthread_run(forward, (void *)(long)fd, "ssh-relay"))) {
++			atomic_dec(&active);
++			host_close(fd);
++		}
++	}
++	return 0;
++}
++
++static int __init start_relay(void)
++{
++	if (!kotux_listening()) return 0;
++	return PTR_ERR_OR_ZERO(kthread_run(listener, NULL, "ssh-listen"));
++}
++late_initcall(start_relay);
+diff --git a/arch/ish/include/uapi/asm/fcntl.h b/arch/ish/include/uapi/asm/fcntl.h
+new file mode 100644
+index 000000000..ba3398b9f
+--- /dev/null
++++ b/arch/ish/include/uapi/asm/fcntl.h
+@@ -0,0 +1,2 @@
++/* SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note */
++#include "../../../../arm64/include/uapi/asm/fcntl.h"
+diff --git a/arch/ish/include/uapi/asm/unistd.h b/arch/ish/include/uapi/asm/unistd.h
+new file mode 100644
+index 000000000..973d284d9
+--- /dev/null
++++ b/arch/ish/include/uapi/asm/unistd.h
+@@ -0,0 +1 @@
++#include "../../../../arm64/include/uapi/asm/unistd.h"

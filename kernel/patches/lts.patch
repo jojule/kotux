@@ -1,0 +1,2315 @@
+Kotux changes on 2026-12-14, 2026-12-15, 2026-12-16
+Adapt the iSH port and Darwin build to Linux 6.18.68.
+
+The iSH imports below use the revision in kernel/ish-revision.
+See AUTHORS for the Mach-O, linker and IPv4 listener adaptations.
+
+--- a/Makefile
++++ b/Makefile
+@@ -1249,6 +1249,8 @@
+ vmlinux.a: $(KBUILD_VMLINUX_OBJS) scripts/head-object-list.txt FORCE
+ 	$(call if_changed,ar_vmlinux.a)
+ 
++PHONY += ish-kernel
++ish-kernel: vmlinux.a $(KBUILD_VMLINUX_LIBS)
+ PHONY += vmlinux_o
+ vmlinux_o: vmlinux.a $(KBUILD_VMLINUX_LIBS)
+ 	$(Q)$(MAKE) -f $(srctree)/scripts/Makefile.vmlinux_o
+@@ -1307,7 +1309,9 @@
+ 	include/generated/rustc_cfg remove-stale-files
+ 
+ prepare0: archprepare
++ifneq ($(ARCH),ish)
+ 	$(Q)$(MAKE) $(build)=scripts/mod
++endif
+ 	$(Q)$(MAKE) $(build)=. prepare
+ 
+ # All the preparing..
+--- /dev/null
++++ b/arch/ish/Kbuild
+@@ -0,0 +1 @@
++obj-y += kernel/ mm/ drivers/ net/
+--- a/arch/ish/Kconfig
++++ b/arch/ish/Kconfig
+@@ -1,12 +1,13 @@
++config HOST_DARWIN
++	def_bool y
++
+ config ISH
+ 	def_bool y
+ 	select GENERIC_ATOMIC64
+ 	select GENERIC_IRQ_SHOW
+ 	select THREAD_INFO_IN_TASK
+-	select HAVE_FUTEX_CMPXCHG
+ 	select HAVE_ARCH_SECCOMP_FILTER
+-	select VMALLOC_BROKEN
+-	select HAVE_COPY_THREAD_TLS
++	select HAVE_PAGE_SIZE_4KB
+ 	select SYSCTL_EXCEPTION_TRACE
+ 	select GENERIC_SCHED_CLOCK
+ 	select GENERIC_CPU_DEVICES
+@@ -14,7 +15,7 @@
+ 	select GENERIC_SMP_IDLE_THREAD
+ 	select ARCH_USE_QUEUED_RWLOCKS
+ 	select ARCH_USE_QUEUED_SPINLOCKS
+-	select SET_FS
++	select NEED_PER_CPU_KM
+ 
+ choice
+ 	prompt "Link type"
+@@ -80,10 +81,18 @@
+ 	int
+ 	default 3
+ 
++# Emulated I/O regions only. Never map host MMIO.
++config ISH_VIRTUAL_DEVICES
++	bool "Virtual DMA and I/O memory devices"
++	select INDIRECT_IOMEM
++	select SND_PCM if SND
++
+ config NO_DMA
++	def_bool !ISH_VIRTUAL_DEVICES
++config NO_IOPORT_MAP
+ 	def_bool y
+ config NO_IOMEM
+-	def_bool y
++	def_bool !ISH_VIRTUAL_DEVICES
+ config NO_VMALLOC
+ 	def_bool y
+ config GENERIC_HWEIGHT
+--- a/arch/ish/Makefile
++++ b/arch/ish/Makefile
+@@ -4,7 +4,7 @@
+ 
+ ifdef CONFIG_HOST_DARWIN
+ 	KBUILD_CFLAGS += -U__weak -Wno-incompatible-library-redeclaration
+-	KBUILD_HOSTCPPFLAGS += -I$(srctree)arch/ish/include-darwin -I$(objtree)arch/ish/include/generated/uapi -I$(srctree)include/uapi
++	KBUILD_HOSTCPPFLAGS += -I$(srctree)/arch/ish/include-darwin -I$(objtree)/arch/ish/include/generated/uapi -I$(srctree)/include/uapi
+ 	KBUILD_HOSTCPPFLAGS += -D__EXPORTED_HEADERS__
+ endif
+ 
+@@ -12,7 +12,7 @@
+ USER_CFLAGS += -DNR_CPUS=$(or $(CONFIG_NR_CPUS),1)
+ export USER_CFLAGS
+ 
+-core-y += arch/ish/kernel/ arch/ish/mm/ arch/ish/drivers/ arch/ish/net/
++
+ ifdef CONFIG_HOST_DARWIN
+ 	head-y += arch/ish/kernel/sections.o
+ endif
+--- a/arch/ish/drivers/ivd.c
++++ b/arch/ish/drivers/ivd.c
+@@ -75,10 +75,10 @@
+ 		printk("ivd: %s\n", ivd_file);
+ 		ivd = &ivd0;
+ 		ivd->fd = kotux_disk_fd;
+-		ivd->disk = blk_alloc_disk(NUMA_NO_NODE);
+-		if (!ivd->disk)
+-			return -ENOMEM;
+-		blk_queue_write_cache(ivd->disk->queue, true, true);
++		struct queue_limits limits = { .features = BLK_FEAT_WRITE_CACHE | BLK_FEAT_FUA };
++		ivd->disk = blk_alloc_disk(&limits, NUMA_NO_NODE);
++		if (IS_ERR(ivd->disk))
++			return PTR_ERR(ivd->disk);
+ 		ivd->disk->major = ivd_major;
+ 		ivd->disk->first_minor = 0; // there is only one, for now, I guess?
+ 		ivd->disk->minors = 1;
+@@ -93,7 +93,7 @@
+ 		set_capacity(ivd->disk, ivd_size / SECTOR_SIZE);
+ 		err = add_disk(ivd->disk);
+ 		if (err) {
+-			blk_cleanup_disk(ivd->disk);
++			put_disk(ivd->disk);
+ 			return err;
+ 		}
+ 	}
+--- a/arch/ish/drivers/stdio_console.c
++++ b/arch/ish/drivers/stdio_console.c
+@@ -46,7 +46,7 @@
+ 	return total;
+ }
+ 
+-static int stdio_tty_write(struct tty_struct *tty, const unsigned char *data, int len)
++static ssize_t stdio_tty_write(struct tty_struct *tty, const unsigned char *data, size_t len)
+ {
+ 	ssize_t res = write_full(kotux_output_fd, data, len);
+ 	BUG_ON(res > 0 && res != len);
+--- a/arch/ish/include/asm/archrandom.h
++++ b/arch/ish/include/asm/archrandom.h
+@@ -23,4 +23,12 @@
+ 	return false;
+ }
+ 
++static inline size_t arch_get_random_longs(unsigned long *v, size_t n)
++{
++	return n && arch_get_random_long(v);
++}
++static inline size_t arch_get_random_seed_longs(unsigned long *v, size_t n)
++{
++	return 0;
++}
+ #endif
+--- a/arch/ish/include/asm/cmpxchg.h
++++ b/arch/ish/include/asm/cmpxchg.h
+@@ -84,6 +84,7 @@
+ 		__size_dispatch((ptr), __xchg_op, xchg, (ptr), __ret);         \
+ 		__ret;                                                         \
+ 	})
++#define arch_cmpxchg_local arch_cmpxchg
+ #define arch_cmpxchg(ptr, old, new)                                         \
+ 	({                                                                 \
+ 		__typeof__(*(ptr)) __ret;                                      \
+--- /dev/null
++++ b/arch/ish/include/asm/futex.h
+@@ -0,0 +1,9 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _ISH_FUTEX_H
++#define _ISH_FUTEX_H
++#include <linux/futex.h>
++#include <linux/uaccess.h>
++
++int futex_atomic_cmpxchg_inatomic(u32 *val, u32 __user *addr, u32 old, u32 new);
++int arch_futex_atomic_op_inuser(int op, u32 arg, int *val, u32 __user *addr);
++#endif
+--- /dev/null
++++ b/arch/ish/include/asm/io.h
+@@ -0,0 +1,8 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _ISH_IO_H
++#define _ISH_IO_H
++
++/* UML routes accesses through the kernel's logic_iomem regions. */
++#include "../../../um/include/asm/io.h"
++
++#endif
+--- a/arch/ish/include/asm/page.h
++++ b/arch/ish/include/asm/page.h
+@@ -42,7 +42,6 @@
+ 
+ #define pfn_valid(pfn)		((pfn) < max_mapnr)
+ #define phys_to_pfn(p)		((p) >> PAGE_SHIFT)
+-#define page_to_phys(page)	(page_to_pfn(page) << PAGE_SHIFT)
+ #define virt_to_page(virt)	pfn_to_page(phys_to_pfn(__pa(virt)))
+ #define pfn_to_virt(pfn)	(__va(pfn_to_phys(pfn)))
+ #define pfn_to_phys(pfn)	__pfn_to_phys(pfn)
+--- a/arch/ish/include/asm/pgalloc.h
++++ b/arch/ish/include/asm/pgalloc.h
+@@ -15,16 +15,8 @@
+ 	*pmd = __pmd((unsigned long) __va(page_to_phys(pte)));
+ }
+ #define pud_populate(mm, pud, pmd) do { *pud = __pud((unsigned long) pmd); } while (0)
+-#define __pte_free_tlb(tlb, pte, address)		\
+-do {							\
+-	pgtable_pte_page_dtor(pte);			\
+-	tlb_remove_page((tlb), (pte));			\
+-} while (0)
+-#define __pmd_free_tlb(tlb, pmd, address)		\
+-do {							\
+-	pgtable_pmd_page_dtor(virt_to_page(pmd));	\
+-	tlb_remove_page((tlb), virt_to_page(pmd));	\
+-} while (0)	
++#define __pte_free_tlb(tlb, pte, address) tlb_remove_ptdesc((tlb), page_ptdesc(pte))
++#define __pmd_free_tlb(tlb, pmd, address) tlb_remove_ptdesc((tlb), virt_to_ptdesc(pmd))
+ #define pmd_pgtable(pmd) pmd_page(pmd)
+ 
+ extern pgd_t *pgd_alloc(struct mm_struct *);
+--- a/arch/ish/include/asm/pgtable.h
++++ b/arch/ish/include/asm/pgtable.h
+@@ -30,7 +30,8 @@
+ #define _PAGE_ACCESSED	(1 << 1)
+ #define _PAGE_DIRTY	(1 << 2)
+ #define _PAGE_WRITE	(1 << 3)
+-#define _PAGE_CHG_MASK	(~(_PAGE_PRESENT | _PAGE_ACCESSED | _PAGE_DIRTY | _PAGE_WRITE))
++#define _PAGE_NOACCESS (1 << 4)
++#define _PAGE_CHG_MASK	(~(_PAGE_PRESENT | _PAGE_ACCESSED | _PAGE_DIRTY | _PAGE_WRITE | _PAGE_NOACCESS))
+ 
+ #define pte_none(x)	(pte_val(x) == 0)
+ #define pte_present(x)	(pte_val(x) & _PAGE_PRESENT)
+@@ -42,7 +43,7 @@
+ #define pte_mkclean(x)	(__pte(pte_val(x) & ~_PAGE_DIRTY))
+ #define pte_mkdirty(x)	(__pte(pte_val(x) | _PAGE_DIRTY))
+ #define pte_wrprotect(x)	(__pte(pte_val(x) & ~_PAGE_WRITE))
+-#define pte_mkwrite(x)	(__pte(pte_val(x) | _PAGE_WRITE))
++#define pte_mkwrite_novma(x)	(__pte(pte_val(x) | _PAGE_WRITE))
+ 
+ #define pte_page(x)	pfn_to_page(pte_pfn(x))
+ #define pte_clear(mm, addr, pte)	do { pte_val(*(pte)) = 0; } while (0)
+@@ -61,12 +62,16 @@
+ #define pud_present(x)	(pud_val(x) != 0)
+ #define pud_clear(pud)	do { pud_val(*(pud)) = 0; } while (0)
+ 
+-#define mk_pte(page, pgprot)	pfn_pte(page_to_pfn(page), (pgprot))
++#define PFN_PTE_SHIFT PAGE_SHIFT
+ #define pte_modify(pte, prot)	(__pte((pte_val(pte) & _PAGE_CHG_MASK) | pgprot_val(prot)))
+ #define pte_pfn(x)		phys_to_pfn(pte_val(x))
+-#define pfn_pte(pfn, pgprot)	__pte((pfn << PAGE_SHIFT) | pgprot_val(pgprot))
++#define pfn_pte(pfn, pgprot)	__pte(((unsigned long)(pfn) << PAGE_SHIFT) | pgprot_val(pgprot))
+ #define set_pte(ptep, pte)	do { *ptep = pte; } while (0)
+-#define set_pte_at(mm, addr, ptep, pte)	set_pte(ptep, pte)
++#define pmd_pfn(x) page_to_pfn(pmd_page(x))
++#define pte_swp_exclusive(x) (pte_val(x) & 0x40)
++#define pte_swp_mkexclusive(x) __pte(pte_val(x) | 0x40)
++#define pte_swp_clear_exclusive(x) __pte(pte_val(x) & ~0x40UL)
++#define update_mmu_cache_range(vmf,vma,addr,ptep,nr) flush_tlb_range(vma,addr,(addr) + (nr) * PAGE_SIZE)
+ 
+ #define pte_ERROR(e) \
+ 	printk("%s:%d: bad pte %08lx.\n", __FILE__, __LINE__, pte_val(e))
+@@ -75,7 +80,7 @@
+ #define pgd_ERROR(e) \
+ 	printk("%s:%d: bad pgd %08lx.\n", __FILE__, __LINE__, pgd_val(e))
+ 
+-#define PAGE_NONE	__pgprot(_PAGE_PRESENT)
++#define PAGE_NONE	__pgprot(_PAGE_PRESENT | _PAGE_NOACCESS)
+ #define PAGE_SHARED	__pgprot(_PAGE_PRESENT | _PAGE_WRITE)
+ #define PAGE_COPY	__pgprot(_PAGE_PRESENT)
+ #define PAGE_READONLY	__pgprot(_PAGE_PRESENT)
+@@ -116,7 +121,6 @@
+ #define __swp_entry_to_pte(x)		((pte_t) { .pte = (x).val })
+ #define __pte_to_swp_entry(pte)		((swp_entry_t) { pte_val(pte) })
+ 
+-// TODO! maybe don't
+ #define update_mmu_cache(vma, addr, ptep) flush_tlb_page(vma, addr)
+ 
+ #endif
+--- a/arch/ish/include/asm/processor.h
++++ b/arch/ish/include/asm/processor.h
+@@ -25,7 +25,7 @@
+ 	struct pt_regs regs;
+ 	kjmp_buf kernel_regs;
+ 	struct {
+-		void (*func)(void *);
++		int (*func)(void *);
+ 		void *arg;
+ 	} request;
+ 	ktime_t last_trap_time;
+--- a/arch/ish/include/asm/thread_info.h
++++ b/arch/ish/include/asm/thread_info.h
+@@ -13,18 +13,15 @@
+ struct thread_info {
+ 	unsigned long		flags;		/* low level flags */
+ 	int			preempt_count;	/* 0 => preemptable, <0 => BUG */
+-	mm_segment_t		addr_limit;	/* thread address space */
+ #ifdef CONFIG_SMP
+ 	int			cpu;
+ #endif
+ };
+-#define INIT_THREAD_INFO(tsk) \
+-{ \
+-	.addr_limit	= KERNEL_DS, \
+-}
++#define INIT_THREAD_INFO(tsk) { }
+ 
+ #define TIF_SYSCALL_TRACE	0	/* syscall trace active */
+ #define TIF_SIGPENDING		1	/* signal pending */
++#define _TIF_NEED_RESCHED (1UL << TIF_NEED_RESCHED)
+ #define TIF_NEED_RESCHED	2	/* rescheduling necessary */
+ #define TIF_NOTIFY_SIGNAL	3	/* signal notifications exist */
+ #define TIF_NOTIFY_RESUME	4	/* callback before returning to user */
+--- a/arch/ish/include/asm/uaccess.h
++++ b/arch/ish/include/asm/uaccess.h
+@@ -4,8 +4,8 @@
+ /* TODO: maybe don't use asm-generic/uaccess.h? practically nothing uses it aside from um */
+ 
+ #define __access_ok(addr, size) \
+-	((unsigned long)(size) <= user_addr_max() && \
+-	 (unsigned long)(addr) <= user_addr_max() - (unsigned long)(size))
++	((unsigned long)(size) <= TASK_SIZE && \
++	 (unsigned long)(addr) <= TASK_SIZE - (unsigned long)(size))
+ 
+ extern unsigned long raw_copy_from_user(void *to, const void __user *from, unsigned long n);
+ extern unsigned long raw_copy_to_user(void __user *to, const void *from, unsigned long n);
+@@ -19,6 +19,18 @@
+ #define __strnlen_user __strnlen_user
+ #define __strncpy_from_user __strncpy_from_user
+ 
++/* Linux kernel addresses are native. User addresses require translation. */
++#define __get_kernel_nofault(dst, src, type, label) do { \
++	if (!copy_from_kernel_nofault_allowed((src), sizeof(type))) \
++		goto label; \
++	__builtin_memcpy(dst, src, sizeof(type)); \
++} while (0)
++#define __put_kernel_nofault(dst, src, type, label) do { \
++	if (!virt_addr_valid(dst) || !virt_addr_valid((char *)(dst) + sizeof(type) - 1)) \
++		goto label; \
++	__builtin_memcpy(dst, src, sizeof(type)); \
++} while (0)
++
+ #include <asm-generic/uaccess.h>
+ 
+ #endif
+--- /dev/null
++++ b/arch/ish/include/uapi/asm/ptrace.h
+@@ -0,0 +1,2 @@
++/* SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note */
++#include "../../../../arm64/include/uapi/asm/ptrace.h"
+--- /dev/null
++++ b/arch/ish/include/uapi/asm/sigcontext.h
+@@ -0,0 +1,2 @@
++/* SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note */
++#include "../../../../arm64/include/uapi/asm/sigcontext.h"
+--- /dev/null
++++ b/arch/ish/include/uapi/asm/sve_context.h
+@@ -0,0 +1,2 @@
++/* SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note */
++#include "../../../../arm64/include/uapi/asm/sve_context.h"
+--- a/arch/ish/include/uapi/asm/unistd.h
++++ b/arch/ish/include/uapi/asm/unistd.h
+@@ -1 +1,26 @@
+-#include "../../../../arm64/include/uapi/asm/unistd.h"
++/* SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note */
++/* Kotux imported iSH arch/arm64/include/uapi/asm/unistd.h on 2026-12-14. */
++/*
++ * Copyright (C) 2012 ARM Ltd.
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 as
++ * published by the Free Software Foundation.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++#define __ARCH_WANT_RENAMEAT
++#define __ARCH_WANT_NEW_STAT
++#define __ARCH_WANT_SET_GET_RLIMIT
++#define __ARCH_WANT_TIME32_SYSCALLS
++#define __ARCH_WANT_SYS_CLONE3
++#define __ARCH_WANT_MEMFD_SECRET
++
++#include <asm-generic/unistd.h>
+--- a/arch/ish/kernel/Makefile
++++ b/arch/ish/kernel/Makefile
+@@ -1,11 +1,11 @@
+ ifdef CONFIG_HOST_DARWIN
+-	extra-y += sections.o
++	obj-y += sections.o
+ endif
+ ifdef CONFIG_HOST_LINUX
+ 	extra-y += vmlinux.lds
+ endif
+ 
+-obj-y := persist.o cpu.o irq.o mem.o reboot.o setup.o signal.o time.o trap.o process.o \
++obj-y += persist.o cpu.o irq.o mem.o reboot.o setup.o signal.o time.o trap.o process.o \
+ 	ptrace.o uaccess.o syscalls.o stacktrace.o user_util.o
+ 
+ obj-y += syscalls_user.o irq_user.o time_user.o poll_user.o threads_user.o setup_user.o random_user.o
+@@ -18,5 +18,5 @@
+ obj-$(CONFIG_SMP) += smp.o
+ obj-$(CONFIG_ARCH_KALLSYMS) += kallsyms.o kallsyms_user.o
+ 
+-include arch/um/scripts/Makefile.rules
++include $(srctree)/arch/um/scripts/Makefile.rules
+ obj-y += iosfs.o
+--- a/arch/ish/kernel/code.c
++++ b/arch/ish/kernel/code.c
+@@ -46,7 +46,7 @@
+ 	    pfn_to_virt(pte_pfn(pte)) != host)
+ 		return 0;
+ 	page = pte_page(pte);
+-	if (PageAnon(page) || page_mapping(page) != file->f_mapping)
++	if (PageAnon(page) || folio_mapping(page_folio(page)) != file->f_mapping)
+ 		return 0;
+ 	if (offset)
+ 		*offset = (vma->vm_pgoff << PAGE_SHIFT) + addr - vma->vm_start;
+--- a/arch/ish/kernel/mem.c
++++ b/arch/ish/kernel/mem.c
+@@ -6,10 +6,6 @@
+ unsigned long ish_phys_size;
+ pgd_t swapper_pg_dir[PTRS_PER_PGD];
+ 
+-void __init mem_init(void)
+-{
+-	memblock_free_all();
+-}
+ 
+ void free_initmem(void)
+ {
+@@ -29,3 +25,10 @@
+ 	}
+ 	return pgd;
+ }
++
++pgprot_t vm_get_page_prot(vm_flags_t flags)
++{
++	if ((flags & (VM_SHARED | VM_WRITE)) == (VM_SHARED | VM_WRITE))
++		return PAGE_SHARED;
++	return (flags & (VM_READ | VM_WRITE | VM_EXEC)) ? PAGE_READONLY : PAGE_NONE;
++}
+--- a/arch/ish/kernel/process.c
++++ b/arch/ish/kernel/process.c
+@@ -4,6 +4,7 @@
+ #include <linux/moduleparam.h>
+ #include <linux/ptrace.h>
+ #include <linux/sched.h>
++#include <linux/sched/task.h>
+ #include <linux/seccomp.h>
+ #include <linux/sched/debug.h>
+ #include <linux/sched/task_stack.h>
+@@ -135,9 +136,10 @@
+ 	__user_thread();
+ }
+ 
+-int copy_thread(unsigned long clone_flags, unsigned long usp,
+-		unsigned long arg, struct task_struct *p, unsigned long tls)
+-{
++int copy_thread(struct task_struct *p, const struct kernel_clone_args *args)
++{
++	unsigned long clone_flags = args->flags, usp = args->stack, tls = args->tls;
++
+ 	*task_pt_regs(p) = *current_pt_regs();
+ 	task_pt_regs(p)->x[0] = 0;
+ 	if (clone_flags & CLONE_SETTLS)
+@@ -156,9 +158,9 @@
+ #endif
+ 	KSTK_EIP(p) = (unsigned long) __kernel_thread;
+ 	p->thread.request.func = NULL;
+-	if (unlikely(p->flags & PF_KTHREAD)) {
+-		p->thread.request.func = (void (*)(void *)) usp;
+-		p->thread.request.arg = (void (*)(void *)) arg;
++	if (unlikely(args->fn)) {
++		p->thread.request.func = args->fn;
++		p->thread.request.arg = args->fn_arg;
+ 	}
+ 	return 0;
+ }
+--- a/arch/ish/kernel/ptrace.c
++++ b/arch/ish/kernel/ptrace.c
+@@ -1,6 +1,6 @@
+ #include <linux/ptrace.h>
+ #include <linux/sched.h>
+-#include <linux/tracehook.h>
++
+ void ptrace_disable(struct task_struct *child) {}
+ long arch_ptrace(struct task_struct *child, long req, unsigned long addr, unsigned long data)
+ {
+@@ -8,10 +8,10 @@
+ }
+ int trace_syscall_enter(struct pt_regs *r)
+ {
+-	return test_thread_flag(TIF_SYSCALL_TRACE) && tracehook_report_syscall_entry(r);
++	return test_thread_flag(TIF_SYSCALL_TRACE) && ptrace_report_syscall_entry(r);
+ }
+ void trace_syscall_exit(struct pt_regs *r)
+ {
+ 	if (test_thread_flag(TIF_SYSCALL_TRACE))
+-		tracehook_report_syscall_exit(r, 0);
++		ptrace_report_syscall_exit(r, 0);
+ }
+--- a/arch/ish/kernel/sections.S
++++ b/arch/ish/kernel/sections.S
+@@ -103,6 +103,9 @@
+ 	s_sect	TEXT,spinlock,	__lock_text_start
+ 	sect	TEXT,spinlock
+ 	e_sect	TEXT,spinlock,	__lock_text_end
++	s_sect	TEXT,irqentry, __irqentry_text_start
++	sect	TEXT,irqentry
++	e_sect	TEXT,irqentry, __irqentry_text_end
+ 	s_sect	TEXT,softirqentry, __softirqentry_text_start
+ 	sect	TEXT,softirqentry
+ 	e_sect	TEXT,softirqentry, __softirqentry_text_end
+@@ -111,18 +114,18 @@
+ .endm
+ 
+ .macro RO_DATA_SECTION
+-	s_sect	DATA,const,	__start_rodata
++	s_seg	TEXT,		__start_rodata
+ 	sect	DATA,const
+ 	sect	DATA,const_init
+ 
+ 	# SCHED_DATA
+-	s_sect	DATA,idle_sch_cls, __begin_sched_classes
++	s_sect	DATA,stop_sch_cls, __sched_class_highest
++	sect	DATA,stop_sch_cls
++	sect	DATA,dl_sch_cls
++	sect	DATA,rt_sch_cls
++	sect	DATA,fair_sch_cls
+ 	sect	DATA,idle_sch_cls
+-	sect	DATA,fair_sch_cls
+-	sect	DATA,rt_sch_cls
+-	sect	DATA,dl_sch_cls
+-	sect	DATA,stop_sch_cls
+-	e_sect	DATA,stop_sch_cls, __end_sched_classes
++	e_sect	DATA,idle_sch_cls, __sched_class_lowest
+ 
+ 	s_sect	DATA,tracepts_ptrs, __start___tracepoints_ptrs
+ 	sect	DATA,tracepts_ptrs
+@@ -140,7 +143,7 @@
+ 	sect	DATA,const_notes
+ 	e_sect	DATA,const_notes,	__stop_notes
+ 
+-	e_sect	DATA,const_notes,	__end_rodata
++	e_seg	TEXT,		__end_rodata
+ .endm
+ 
+ .macro RW_DATA_SECTION
+--- a/arch/ish/kernel/signal.c
++++ b/arch/ish/kernel/signal.c
+@@ -74,6 +74,7 @@
+ 	return 0;
+ }
+ 
++#include <linux/rseq.h>
+ void do_signal(struct pt_regs *r)
+ {
+ 	struct ksignal k;
+--- a/arch/ish/kernel/smp.c
++++ b/arch/ish/kernel/smp.c
+@@ -120,7 +120,7 @@
+ 		cpu_relax();
+ }
+ 
+-void smp_send_reschedule(int cpu)
++void arch_smp_send_reschedule(int cpu)
+ {
+ 	trigger_irq_on_cpu(IPI_RESCHEDULE, cpu);
+ }
+--- a/arch/ish/kernel/terminal.c
++++ b/arch/ish/kernel/terminal.c
+@@ -41,7 +41,7 @@
+ {
+ 	tty_port_hangup(ports + tty->index);
+ }
+-static int local_write(struct tty_struct *tty, const unsigned char *bytes, int count)
++static ssize_t local_write(struct tty_struct *tty, const unsigned char *bytes, size_t count)
+ {
+ 	return kotux_terminal_push(tty->index, bytes, count);
+ }
+--- a/arch/ish/kernel/time.c
++++ b/arch/ish/kernel/time.c
+@@ -11,7 +11,8 @@
+ 
+ void __delay(unsigned long cycles)
+ {
+-	while (cycles--);
++	while (cycles--)
++		cpu_relax();
+ }
+ void __const_udelay(unsigned long xloops)
+ {
+@@ -42,7 +43,7 @@
+ 	// * nanos per sec
+ 	// / jiffies per sec
+ 	// = loops_per_jiffy
+-	return test_loops * 1000000000 / test_nanos / HZ;
++	return test_loops * 1000000000 / max_t(u64, test_nanos, 1) / HZ;
+ }
+ 
+ void calibrate_delay(void)
+@@ -147,3 +148,10 @@
+ 	timer_start_thread();
+ 	local_timer_init();
+ }
++
++void __udelay(unsigned long usec)
++{
++	u64 start = host_monotonic_nanos();
++	while (host_monotonic_nanos() - start < usec * NSEC_PER_USEC)
++		cpu_relax();
++}
+--- a/arch/ish/kernel/uaccess.c
++++ b/arch/ish/kernel/uaccess.c
+@@ -41,7 +41,7 @@
+ void *user_to_kernel(struct mm_struct *mm, unsigned long virt, int is_write)
+ {
+ 	pte_t *pte = virt_to_pte(mm, virt);
+-	if (pte == NULL || !pte_present(*pte))
++	if (pte == NULL || !pte_present(*pte) || (pte_val(*pte) & _PAGE_NOACCESS))
+ 		return NULL;
+ 	if (is_write && !pte_write(*pte))
+ 		return NULL;
+@@ -58,7 +58,7 @@
+ 	BUG_ON(mm != current->mm);
+ 
+ 	pte = virt_to_pte(mm, virt);
+-	if (pte == NULL || !pte_present(*pte))
++	if (pte == NULL || !pte_present(*pte) || (pte_val(*pte) & _PAGE_NOACCESS))
+ 		return NULL;
+ 	if (writable) *writable = !!pte_write(*pte);
+ 	return pfn_to_virt(pte_pfn(*pte)) + (virt & ~PAGE_MASK);
+@@ -68,15 +68,8 @@
+ {
+ 	pte_t *pte = virt_to_pte(current->mm, virt);
+ 	int err, code_dummy;
+-	struct vm_area_struct *vma;
+-
+-	if (virt >= TASK_SIZE)
+-		return NULL;
+-	if (!is_write && pte && pte_present(*pte)) {
+-		vma = find_vma(current->mm, virt);
+-		if (!vma || vma->vm_start > virt || !(vma->vm_flags & VM_READ))
+-			return NULL;
+-	}
++	if (!current->mm || virt >= TASK_SIZE)
++		return NULL;
+ 
+ 	if ((pte == NULL) || !pte_present(*pte) ||
+ 	    (is_write && !pte_write(*pte))) {
+@@ -85,7 +78,8 @@
+ 			return NULL;
+ 		pte = virt_to_pte(current->mm, virt);
+ 	}
+-	if (!pte || !pte_present(*pte))
++	if (!pte || !pte_present(*pte) || (pte_val(*pte) & _PAGE_NOACCESS) ||
++	    (is_write && !pte_write(*pte)))
+ 		pte = NULL;
+ 
+ 	return pte;
+@@ -113,9 +107,9 @@
+ {
+ 	long size, remain, n;
+ 
+-	if (!access_ok((void __user *)addr, len))
++	if (!len || !access_ok((void __user *)addr, len))
+ 		return len;
+-	size = min(PAGE_ALIGN(addr) - addr, len);
++	size = min(PAGE_SIZE - offset_in_page(addr), len);
+ 	remain = len;
+ 
+ 	n = do_op_one_page(addr, size, is_write, op, arg);
+@@ -164,10 +158,6 @@
+ 
+ unsigned long raw_copy_from_user(void *to, const void __user *from, unsigned long n)
+ {
+-	if (uaccess_kernel()) {
+-		memcpy(to, (__force void*)from, n);
+-		return 0;
+-	}
+ 
+ 	return buffer_op((unsigned long) from, n, 0, copy_chunk_from_user, &to);
+ }
+@@ -184,10 +174,6 @@
+ 
+ unsigned long raw_copy_to_user(void __user *to, const void *from, unsigned long n)
+ {
+-	if (uaccess_kernel()) {
+-		memcpy((__force void *) to, from, n);
+-		return 0;
+-	}
+ 
+ 	return buffer_op((unsigned long) to, n, 1, copy_chunk_to_user, &from);
+ }
+@@ -228,10 +214,6 @@
+ 	long n;
+ 	char *ptr = dst;
+ 
+-	if (uaccess_kernel()) {
+-		strncpy(dst, (__force void *) src, count);
+-		return strnlen(dst, count);
+-	}
+ 
+ 	n = buffer_op((unsigned long) src, count, 0, strncpy_chunk_from_user,
+ 		      &ptr);
+@@ -249,10 +231,6 @@
+ 
+ unsigned long __clear_user(void __user *mem, unsigned long len)
+ {
+-	if (uaccess_kernel()) {
+-		memset((__force void*)mem, 0, len);
+-		return 0;
+-	}
+ 
+ 	return buffer_op((unsigned long) mem, len, 1, clear_chunk, NULL);
+ }
+@@ -274,8 +252,6 @@
+ {
+ 	int count = 0, n;
+ 
+-	if (uaccess_kernel())
+-		return strnlen((__force char*)str, len) + 1;
+ 
+ 	n = buffer_op((unsigned long) str, len, 0, strnlen_chunk, &count);
+ 	if (n == 0)
+@@ -284,11 +260,81 @@
+ }
+ EXPORT_SYMBOL(__strnlen_user);
+ 
++#include <asm/sections.h>
++
+ bool copy_from_kernel_nofault_allowed(const void *unsafe_src, size_t size)
+ {
+-	if ((unsigned long) unsafe_src < ish_phys_base)
++	unsigned long start = (unsigned long)unsafe_src;
++	if (size > ULONG_MAX - start)
+ 		return false;
+-	if ((unsigned long) unsafe_src + size > ish_phys_base + ish_phys_size)
+-		return false;
+-	return true;
+-}
++	if (is_kernel_rodata(start))
++		return !size || is_kernel_rodata(start + size - 1);
++	return size <= ish_phys_size && start - ish_phys_base <= ish_phys_size - size;
++}
++
++#include <asm/futex.h>
++
++/* Keep the guest translation stable through the atomic operation.
++ * Same locking as the graphical client, with a fallible 6.18 PTE lookup.
++ */
++static int futex_word(u32 __user *addr, int op, u32 arg, u32 expected, u32 *old)
++{
++	unsigned long va = (unsigned long)addr;
++	struct mm_struct *mm = current->mm;
++	struct vm_area_struct *vma;
++	spinlock_t *lock;
++	pte_t *pte;
++	u32 *word;
++	int ret = -EFAULT;
++
++	if (!mm || va >= TASK_SIZE || !IS_ALIGNED(va, sizeof(u32)))
++		return -EFAULT;
++	// The futex bucket is locked. Let the caller fault in a COW page or
++	// retry a contended mapping after it has released the bucket.
++	if (!mmap_read_trylock(mm))
++		return -EAGAIN;
++	vma = find_vma(mm, va);
++	if (!vma || va < vma->vm_start || !(vma->vm_flags & VM_WRITE))
++		goto out;
++	if (vma->vm_flags & VM_SPECIAL) {
++		ret = -EINVAL;
++		goto out;
++	}
++	if (!virt_to_pte(mm, va))
++		goto out;
++	pte = pte_offset_map_lock(mm, pmd_off(mm, va), va, &lock);
++	if (!pte)
++		goto out;
++	if (!pte_present(*pte) || !pte_write(*pte) || (pte_val(*pte) & _PAGE_NOACCESS))
++		goto unlock;
++	word = pfn_to_virt(pte_pfn(*pte)) + offset_in_page(va);
++	ret = 0;
++	switch (op) {
++	case FUTEX_OP_SET:  *old = __atomic_exchange_n(word, arg, __ATOMIC_SEQ_CST); break;
++	case FUTEX_OP_ADD:  *old = __atomic_fetch_add(word, arg, __ATOMIC_SEQ_CST); break;
++	case FUTEX_OP_OR:   *old = __atomic_fetch_or(word, arg, __ATOMIC_SEQ_CST); break;
++	case FUTEX_OP_ANDN: *old = __atomic_fetch_and(word, ~arg, __ATOMIC_SEQ_CST); break;
++	case FUTEX_OP_XOR:  *old = __atomic_fetch_xor(word, arg, __ATOMIC_SEQ_CST); break;
++	case -1:
++		__atomic_compare_exchange_n(word, &expected, arg, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
++		*old = expected;
++		break;
++	default:
++		ret = -ENOSYS;
++	}
++unlock:
++	pte_unmap_unlock(pte, lock);
++out:
++	mmap_read_unlock(mm);
++	return ret;
++}
++
++int arch_futex_atomic_op_inuser(int op, u32 arg, int *old, u32 __user *addr)
++{
++	return futex_word(addr, op, arg, 0, (u32 *)old);
++}
++
++int futex_atomic_cmpxchg_inatomic(u32 *val, u32 __user *addr, u32 old, u32 new)
++{
++	return futex_word(addr, -1, new, old, val);
++}
+--- a/arch/ish/mm/fault.c
++++ b/arch/ish/mm/fault.c
+@@ -24,8 +24,9 @@
+ 		goto good_area;
+ 	if (!(vma->vm_flags & VM_GROWSDOWN))
+ 		goto bad_area;
+-	if (expand_stack(vma, address))
+-		goto bad_area;
++	vma = expand_stack(mm, address);
++	if (!vma)
++		return -EFAULT;
+ 
+ good_area:
+ 	*code_out = SEGV_ACCERR;
+@@ -47,6 +48,9 @@
+ 	/* TODO: this choice of pt_regs may not make any sense */
+ 	if (fault_signal_pending(fault, task_pt_regs(current)))
+ 		return -EFAULT;
++
++	if (fault & VM_FAULT_COMPLETED)
++		return 0;
+ 
+ 	if (unlikely(fault & VM_FAULT_ERROR)) {
+ 		if (fault & VM_FAULT_OOM)
+--- a/arch/ish/net/autoconfig.c
++++ b/arch/ish/net/autoconfig.c
+@@ -36,13 +36,15 @@
+ 		struct sk_buff *skb;
+ 		struct ifaddrmsg *ifm;
+ 		struct nlmsghdr *nlh;
+-		struct rtentry route = {};
+-		struct sockaddr_in *sin;
++		struct rtmsg *rt;
+ 
+ 		/* devinet_ioctl */
+ 		skb = alloc_skb(NLMSG_GOODSIZE, GFP_KERNEL);
++		if (!skb)
++			return -ENOMEM;
+ 		nlh = nlmsg_put(skb, 0, 0, RTM_NEWADDR, sizeof(*ifm), NLM_F_REQUEST);
+ 		ifm = nlmsg_data(nlh);
++		memset(ifm, 0, sizeof(*ifm));
+ 		ifm->ifa_index = golp_index;
+ 		ifm->ifa_family = AF_INET;
+ 		ifm->ifa_prefixlen = 0;
+@@ -51,18 +53,21 @@
+ 
+ 		netlink_unicast(net->rtnl, skb, 0, 0);
+ 
+-		sin = (struct sockaddr_in *) &route.rt_gateway;
+-		sin->sin_family = AF_INET;
+-		sin->sin_addr.s_addr = INADDR_ANY;
+-		sin = (struct sockaddr_in *) &route.rt_dst;
+-		sin->sin_family = AF_INET;
+-		sin->sin_addr.s_addr = INADDR_ANY;
+-		sin = (struct sockaddr_in *) &route.rt_genmask;
+-		sin->sin_family = AF_INET;
+-		sin->sin_addr.s_addr = INADDR_ANY;
+-		route.rt_flags = RTF_UP;
+-		route.rt_dev = "golp";
+-		err = ip_rt_ioctl(net, SIOCADDRT, &route);
++		/* rtentry.rt_dev is a userspace pointer. Use the interface index. */
++		skb = alloc_skb(NLMSG_GOODSIZE, GFP_KERNEL);
++		if (!skb)
++			return -ENOMEM;
++		nlh = nlmsg_put(skb, 0, 0, RTM_NEWROUTE, sizeof(*rt),
++				NLM_F_REQUEST | NLM_F_CREATE);
++		rt = nlmsg_data(nlh);
++		*rt = (struct rtmsg) {
++			.rtm_family = AF_INET, .rtm_table = RT_TABLE_MAIN,
++			.rtm_protocol = RTPROT_BOOT, .rtm_scope = RT_SCOPE_LINK,
++			.rtm_type = RTN_UNICAST,
++		};
++		nla_put_u32(skb, RTA_OIF, golp_index);
++		nlmsg_end(skb, nlh);
++		err = netlink_unicast(net->rtnl, skb, 0, 0);
+ 		if (err < 0)
+ 			pr_warn("failed to bring golp up: %d\n", err);
+ 	}
+--- a/arch/ish/net/golp_tcp.c
++++ b/arch/ish/net/golp_tcp.c
+@@ -472,7 +472,7 @@
+ 		buf_ptr += len;
+ 		data_len -= len;
+ 		seq += len;
+-		ip_hdr(skb)->id = htons((u16) prandom_u32());
++		ip_hdr(skb)->id = htons((u16) get_random_u32());
+ 
+ 		golp_rx(skb);
+ 	}
+--- a/arch/ish/net/golp_tcp.c
++++ b/arch/ish/net/golp_tcp.c
+@@ -480,1 +480,2 @@
+-	if (seq >= sock->remote_next) {
++	/* A receive batch can advance across the 32-bit TCP sequence wrap. */
++	if (!before(seq, sock->remote_next)) {
+--- a/arch/ish/net/golp.c
++++ b/arch/ish/net/golp.c
+@@ -75,1 +75,4 @@
+-			golp_udp4_tx(skb, dev);
++			golp_udp4_tx(skb, dev);
++			/* UDP copies synchronously. Release the socket's send
++			 * credit on both success and drop before NETDEV_TX_OK. */
++			consume_skb(skb);
+--- a/arch/ish/net/golp_udp.c
++++ b/arch/ish/net/golp_udp.c
+@@ -41,2 +41,5 @@
+-	if (!err)
+-		err = host_bind(sock, &sin, sizeof(sin));
++	/* WebRTC binds to the virtual address from golp_autoconfig. Darwin
++	 * cannot bind it. Keep the guest tuple and let the first outbound
++	 * datagram allocate a host source port, as for an unbound socket. */
++	if (!err && address != htonl(0x0a000001))
++		err = host_bind(sock, &sin, sizeof(sin));
+@@ -147,1 +150,1 @@
+-	if (ip_transport_len(skb) < ntohs(udp->len))
++	if (ntohs(udp->len) < sizeof(*udp) || ip_transport_len(skb) < ntohs(udp->len))
+@@ -164,1 +167,2 @@
+-	data.len = ntohs(udp->len);
++	/* The UDP length includes the header, but data starts after it. */
++	data.len = ntohs(udp->len) - sizeof(*udp);
+--- a/fs/ext4/ioctl.c
++++ b/fs/ext4/ioctl.c
+@@ -1534,6 +1534,63 @@
+ 	return ret;
+ }
+ 
++static int resize_to_blocks(struct file *filp, ext4_fsblk_t n_blocks_count)
++{
++	struct super_block *sb = file_inode(filp)->i_sb;
++	int err = 0, err2 = 0;
++	ext4_group_t o_group = EXT4_SB(sb)->s_groups_count;
++
++	err = ext4_resize_begin(sb);
++	if (err)
++		return err;
++
++	err = mnt_want_write_file(filp);
++	if (err)
++		goto resizefs_out;
++
++	err = ext4_resize_fs(sb, n_blocks_count);
++	if (EXT4_SB(sb)->s_journal) {
++		ext4_fc_mark_ineligible(sb, EXT4_FC_REASON_RESIZE, NULL);
++		jbd2_journal_lock_updates(EXT4_SB(sb)->s_journal);
++		err2 = jbd2_journal_flush(EXT4_SB(sb)->s_journal, 0);
++		jbd2_journal_unlock_updates(EXT4_SB(sb)->s_journal);
++	}
++	if (err == 0)
++		err = err2;
++	mnt_drop_write_file(filp);
++	if (!err && (o_group < EXT4_SB(sb)->s_groups_count) &&
++	    ext4_has_group_desc_csum(sb) &&
++	    test_opt(sb, INIT_INODE_TABLE))
++		err = ext4_register_li_request(sb, o_group);
++
++resizefs_out:
++	err2 = ext4_resize_end(sb, true);
++	if (err == 0)
++		err = err2;
++	return err;
++}
++
++int __init kotux_grow_root(void)
++{
++	struct file *root = filp_open("/", O_RDONLY | O_DIRECTORY, 0);
++	struct super_block *sb;
++	int err = -EINVAL;
++
++	if (IS_ERR(root))
++		return PTR_ERR(root);
++	sb = file_inode(root)->i_sb;
++	if (sb->s_magic == EXT4_SUPER_MAGIC && sb->s_bdev) {
++		u64 target = sb_bdev_nr_blocks(sb);
++		u64 current_blocks = ext4_blocks_count(EXT4_SB(sb)->s_es);
++		if (target == current_blocks)
++			err = 0;
++		else if (target > current_blocks)
++			err = resize_to_blocks(root, target);
++	}
++	fput(root);
++	return err;
++}
++
+ static long __ext4_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
+ {
+ 	struct inode *inode = file_inode(filp);
+@@ -1733,42 +1790,10 @@
+ 
+ 	case EXT4_IOC_RESIZE_FS: {
+ 		ext4_fsblk_t n_blocks_count;
+-		int err = 0, err2 = 0;
+-		ext4_group_t o_group = EXT4_SB(sb)->s_groups_count;
+-
+-		if (copy_from_user(&n_blocks_count, (__u64 __user *)arg,
+-				   sizeof(__u64))) {
++
++		if (copy_from_user(&n_blocks_count, (__u64 __user *)arg, sizeof(__u64)))
+ 			return -EFAULT;
+-		}
+-
+-		err = ext4_resize_begin(sb);
+-		if (err)
+-			return err;
+-
+-		err = mnt_want_write_file(filp);
+-		if (err)
+-			goto resizefs_out;
+-
+-		err = ext4_resize_fs(sb, n_blocks_count);
+-		if (EXT4_SB(sb)->s_journal) {
+-			ext4_fc_mark_ineligible(sb, EXT4_FC_REASON_RESIZE, NULL);
+-			jbd2_journal_lock_updates(EXT4_SB(sb)->s_journal);
+-			err2 = jbd2_journal_flush(EXT4_SB(sb)->s_journal, 0);
+-			jbd2_journal_unlock_updates(EXT4_SB(sb)->s_journal);
+-		}
+-		if (err == 0)
+-			err = err2;
+-		mnt_drop_write_file(filp);
+-		if (!err && (o_group < EXT4_SB(sb)->s_groups_count) &&
+-		    ext4_has_group_desc_csum(sb) &&
+-		    test_opt(sb, INIT_INODE_TABLE))
+-			err = ext4_register_li_request(sb, o_group);
+-
+-resizefs_out:
+-		err2 = ext4_resize_end(sb, true);
+-		if (err == 0)
+-			err = err2;
+-		return err;
++		return resize_to_blocks(filp, n_blocks_count);
+ 	}
+ 
+ 	case FITRIM:
+--- a/include/asm-generic/atomic64.h
++++ b/include/asm-generic/atomic64.h
+@@ -9,9 +9,11 @@
+ #define _ASM_GENERIC_ATOMIC64_H
+ #include <linux/types.h>
+ 
++#ifndef CONFIG_64BIT
+ typedef struct {
+ 	s64 counter;
+ } atomic64_t;
++#endif
+ 
+ #define ATOMIC64_INIT(i)	{ (i) }
+ 
+--- a/include/asm-generic/cmpxchg-local.h
++++ b/include/asm-generic/cmpxchg-local.h
+@@ -59,7 +59,7 @@
+ 
+ 	raw_local_irq_save(flags);
+ 	prev = *(u64 *)ptr;
+-	if (prev == old)
++	if (prev == (u64)old)
+ 		*(u64 *)ptr = new;
+ 	raw_local_irq_restore(flags);
+ 	return prev;
+--- a/include/linux/build-salt.h
++++ b/include/linux/build-salt.h
+@@ -4,6 +4,8 @@
+ #include <linux/elfnote.h>
+ 
+ #define LINUX_ELFNOTE_BUILD_SALT       0x100
++
++#ifdef __ELF__
+ 
+ #ifdef __ASSEMBLER__
+ 
+@@ -17,4 +19,10 @@
+ 
+ #endif
+ 
++#else /* __ELF__ */
++
++#define BUILD_SALT
++
++#endif
++
+ #endif /* __BUILD_SALT_H */
+--- a/include/linux/cache.h
++++ b/include/linux/cache.h
+@@ -57,7 +57,7 @@
+  * but may get written to during init, so can't live in .rodata (via "const").
+  */
+ #ifndef __ro_after_init
+-#define __ro_after_init __section(".data..ro_after_init")
++#define __ro_after_init __section_elf_macho(".data..ro_after_init", DATA,ro_after_init)
+ #endif
+ 
+ #ifndef ____cacheline_aligned_in_smp
+@@ -69,9 +69,15 @@
+ #endif
+ 
+ #ifndef __cacheline_aligned
++#if defined(__ELF__)
+ #define __cacheline_aligned					\
+   __attribute__((__aligned__(SMP_CACHE_BYTES),			\
+ 		 __section__(".data..cacheline_aligned")))
++#elif defined(__MACH__)
++#define __cacheline_aligned					\
++  __attribute__((__aligned__(SMP_CACHE_BYTES),			\
++		 __section__("__DATA,__cache_aligned")))
++#endif
+ #endif /* __cacheline_aligned */
+ 
+ #ifndef __cacheline_aligned_in_smp
+--- a/include/linux/compiler.h
++++ b/include/linux/compiler.h
+@@ -289,7 +289,7 @@
+ 	__UNIQUE_ID(__PASTE(__addressable_,sym)) = (void *)(uintptr_t)&sym;
+ 
+ #define __ADDRESSABLE(sym) \
+-	___ADDRESSABLE(sym, __section(".discard.addressable"))
++	___ADDRESSABLE(sym, __section(DATA,addr))
+ 
+ /*
+  * This returns a constant expression while determining if an argument is
+--- a/include/linux/compiler_attributes.h
++++ b/include/linux/compiler_attributes.h
+@@ -23,7 +23,11 @@
+ /*
+  *   gcc: https://gcc.gnu.org/onlinedocs/gcc/Common-Function-Attributes.html#index-alias-function-attribute
+  */
+-#define __alias(symbol)                 __attribute__((__alias__(#symbol)))
++#ifdef __APPLE__
++#define __alias(name, symbol)           ; __asm__(".globl _"#symbol"\n.set _"#symbol", _"#name)
++#else
++#define __alias(name, symbol)           __attribute__((alias(#symbol)))
++#endif
+ 
+ /*
+  *   gcc: https://gcc.gnu.org/onlinedocs/gcc/Common-Function-Attributes.html#index-aligned-function-attribute
+@@ -318,7 +322,14 @@
+  *   gcc: https://gcc.gnu.org/onlinedocs/gcc/Common-Variable-Attributes.html#index-section-variable-attribute
+  * clang: https://clang.llvm.org/docs/AttributeReference.html#section-declspec-allocate
+  */
++#if defined(__ELF__)
+ #define __section(section)              __attribute__((__section__(section)))
++#define __section_elf_macho(S,...)      __section(S)
++#elif defined(__MACH__)
++#define __section(S,s,...)              __attribute__((__section__("__"#S",__"#s","#__VA_ARGS__)))
++#define __section_elf_macho(_,S,s,...)  __section(S,s, ##__VA_ARGS__)
++#endif
++#define __section_data_once             __section_elf_macho(".data.once", DATA,once)
+ 
+ /*
+  * Optional: only supported since gcc >= 12
+--- a/include/linux/compiler_types.h
++++ b/include/linux/compiler_types.h
+@@ -414,7 +414,7 @@
+ 	__no_kcsan __no_sanitize_address __no_profile __no_sanitize_coverage \
+ 	__no_sanitize_memory __signed_wrap
+ 
+-#define noinstr __noinstr_section(".noinstr.text")
++#define noinstr __noinstr_section("__TEXT,__noinstr")
+ 
+ /*
+  * The __cpuidle section is used twofold:
+@@ -426,7 +426,7 @@
+  *     function isn't strictly required for #1, this is interchangeable with
+  *     noinstr.
+  */
+-#define __cpuidle __noinstr_section(".cpuidle.text")
++#define __cpuidle __noinstr_section("__TEXT,__cpuidle")
+ 
+ #endif /* __KERNEL__ */
+ 
+--- a/include/linux/dynamic_debug.h
++++ b/include/linux/dynamic_debug.h
+@@ -102,7 +102,7 @@
+ #define DECLARE_DYNDBG_CLASSMAP(_var, _maptype, _base, ...)		\
+ 	static const char *_var##_classnames[] = { __VA_ARGS__ };	\
+ 	static struct ddebug_class_map __aligned(8) __used		\
+-		__section("__dyndbg_classes") _var = {			\
++		__section(DATA,dyndbg_classes) _var = {			\
+ 		.mod = THIS_MODULE,					\
+ 		.mod_name = KBUILD_MODNAME,				\
+ 		.base = _base,						\
+--- a/include/linux/elfnote.h
++++ b/include/linux/elfnote.h
+@@ -60,6 +60,7 @@
+ 
+ #else	/* !__ASSEMBLER__ */
+ #include <uapi/linux/elf.h>
++#ifdef __ELF__
+ /*
+  * Use an anonymous structure which matches the shape of
+  * Elf{32,64}_Nhdr, but includes the name and desc data.  The size and
+@@ -89,6 +90,10 @@
+ 		name,							\
+ 		desc							\
+ 	}
++#else
++#define _ELFNOTE(size, name, unique, type, desc)
++#endif
++
+ #define ELFNOTE(size, name, type, desc)		\
+ 	_ELFNOTE(size, name, __LINE__, type, desc)
+ 
+--- a/include/linux/fs.h
++++ b/include/linux/fs.h
+@@ -3299,7 +3299,16 @@
+  */
+ static inline int get_write_access(struct inode *inode)
+ {
+-	return atomic_inc_unless_negative(&inode->i_writecount) ? 0 : -ETXTBSY;
++	if (!atomic_inc_unless_negative(&inode->i_writecount))
++		return -ETXTBSY;
++#ifdef CONFIG_ISH
++	/* Invalidate Kotux's shared-object bindings before granting a writer. */
++	if (S_ISREG(inode->i_mode)) {
++		extern void machine_code_write(void);
++		machine_code_write();
++	}
++#endif
++	return 0;
+ }
+ static inline int deny_write_access(struct file *file)
+ {
+--- a/include/linux/init.h
++++ b/include/linux/init.h
+@@ -42,12 +42,12 @@
+ 
+ /* These are for everybody (although not all archs will actually
+    discard it in modules) */
+-#define __init		__section(".init.text") __cold __latent_entropy	\
++#define __init		__section(TEXT,init) __cold __latent_entropy	\
+ 						__no_kstack_erase
+-#define __initdata	__section(".init.data")
+-#define __initconst	__section(".init.rodata")
+-#define __exitdata	__section(".exit.data")
+-#define __exit_call	__used __section(".exitcall.exit")
++#define __initdata	__section(DATA,init)
++#define __initconst	__section(DATA,const_init)
++#define __exitdata	__section(DATA,exit)
++#define __exit_call	__used __section(DATA,exitcall)
+ 
+ /*
+  * modpost check for section mismatches during the kernel build.
+@@ -66,9 +66,9 @@
+  *
+  * The markers follow same syntax rules as __init / __initdata.
+  */
+-#define __ref            __section(".ref.text") noinline
+-#define __refdata        __section(".ref.data")
+-#define __refconst       __section(".ref.rodata")
++#define __ref            __section(TEXT,ref) noinline
++#define __refdata        __section(DATA,ref)
++#define __refconst       __section(DATA,const_ref)
+ 
+ #ifdef MODULE
+ #define __exitused
+@@ -76,7 +76,11 @@
+ #define __exitused  __used
+ #endif
+ 
+-#define __exit          __section(".exit.text") __exitused __cold notrace
++#define __text_section(s) __section_elf_macho("."#s".text", TEXT,s,regular,pure_instructions)
++#define __data_section(s) __section_elf_macho("."#s".data", DATA,s)
++#define __const_section(s) __section_elf_macho("."#s".rodata", DATA,const_##s)
++
++#define __exit          __section(TEXT,exit) __exitused __cold notrace
+ 
+ #ifdef CONFIG_MEMORY_HOTPLUG
+ #define __meminit
+@@ -161,6 +165,7 @@
+ extern initcall_entry_t __initcall_end[];
+ 
+ extern struct file_system_type rootfs_fs_type;
++extern bool rootfs_mounted;
+ 
+ extern bool rodata_enabled;
+ void mark_rodata_ro(void);
+@@ -222,7 +227,7 @@
+  * scripts/link-vmlinux.sh) to specify the order of the sections.
+  */
+ #define __initcall_section(__sec, __iid)			\
+-	#__sec ".init.." #__iid
++	"." #__sec ".init.." #__iid
+ 
+ /*
+  * With LTO, the compiler can rename static functions to avoid
+@@ -241,8 +246,13 @@
+ 	}							\
+ 	__ADDRESSABLE(__stub)
+ #else
++#if defined(__ELF__)
+ #define __initcall_section(__sec, __iid)			\
+-	#__sec ".init"
++	"." #__sec ".init"
++#elif defined(__MACH__)
++#define __initcall_section(__sec, __iid)			\
++	DATA,__sec
++#endif
+ 
+ #define __initcall_stub(fn, __iid, id)	fn
+ 
+@@ -260,8 +270,7 @@
+ 	static_assert(__same_type(initcall_t, &fn));
+ #else
+ #define ____define_initcall(fn, __unused, __name, __sec)	\
+-	static initcall_t __name __used 			\
+-		__attribute__((__section__(__sec))) = fn;
++	static initcall_t __name __used __section(__sec) = fn;
+ #endif
+ 
+ #define __unique_initcall(fn, id, __sec, __iid)			\
+@@ -273,7 +282,7 @@
+ #define ___define_initcall(fn, id, __sec)			\
+ 	__unique_initcall(fn, id, __sec, __initcall_id(fn))
+ 
+-#define __define_initcall(fn, id) ___define_initcall(fn, id, .initcall##id)
++#define __define_initcall(fn, id) ___define_initcall(fn, id, initcall##id)
+ 
+ /*
+  * Early initcalls run before initializing SMP.
+@@ -312,7 +321,7 @@
+ #define __exitcall(fn)						\
+ 	static exitcall_t __exitcall_##fn __exit_call = fn
+ 
+-#define console_initcall(fn)	___define_initcall(fn, con, .con_initcall)
++#define console_initcall(fn)	___define_initcall(fn, con, con_initcall)
+ 
+ struct obs_kernel_param {
+ 	const char *str;
+@@ -332,7 +341,7 @@
+ 	static const char __setup_str_##unique_id[] __initconst		\
+ 		__aligned(1) = str; 					\
+ 	static struct obs_kernel_param __setup_##unique_id		\
+-		__used __section(".init.setup")				\
++		__used __section_elf_macho(".init.setup", DATA,init_setup)\
+ 		__aligned(__alignof__(struct obs_kernel_param))		\
+ 		= { __setup_str_##unique_id, fn, early }
+ 
+@@ -383,7 +392,7 @@
+ #endif
+ 
+ /* Data marked not to be saved by software suspend */
+-#define __nosavedata __section(".data..nosave")
++#define __nosavedata __section_elf_macho(".data..nosave", DATA,nosave)
+ 
+ #ifdef MODULE
+ #define __exit_p(x) x
+--- a/include/linux/init_task.h
++++ b/include/linux/init_task.h
+@@ -38,6 +38,6 @@
+ #define INIT_TASK_COMM "swapper"
+ 
+ /* Attach to the thread_info data structure for proper alignment */
+-#define __init_thread_info __section(".data..init_thread_info")
++#define __init_thread_info __section_elf_macho(.data..init_thread_info, DATA,init_thread_info)
+ 
+ #endif
+--- a/include/linux/interrupt.h
++++ b/include/linux/interrupt.h
+@@ -881,6 +881,6 @@
+ # define __irq_entry	 __section(".irqentry.text")
+ #endif
+ 
+-#define __softirq_entry  __section(".softirqentry.text")
+-
+-#endif
++#define __softirq_entry  __text_section(softirqentry)
++
++#endif
+--- a/include/linux/jiffies.h
++++ b/include/linux/jiffies.h
+@@ -83,7 +83,15 @@
+  * See arch/ARCH/kernel/vmlinux.lds.S
+  */
+ extern u64 __cacheline_aligned_in_smp jiffies_64;
+-extern unsigned long volatile __cacheline_aligned_in_smp __jiffy_arch_data jiffies;
++extern unsigned long volatile __cacheline_aligned_in_smp __jiffy_arch_data jiffies
++#ifdef __MACH__
++#ifndef CONFIG_CPU_BIG_ENDIAN
++asm("_jiffies_64")
++#else
++#error "this is what you get, darwin, for not supporting linker scripts"
++#endif
++#endif
++;
+ 
+ #if (BITS_PER_LONG < 64)
+ u64 get_jiffies_64(void);
+--- a/include/linux/linkage.h
++++ b/include/linux/linkage.h
+@@ -12,6 +12,12 @@
+ #define ASM_NL		 ;
+ #endif
+ 
++#ifdef __APPLE__
++#define SYM "_"
++#else
++#define SYM ""
++#endif
++
+ #ifdef __cplusplus
+ #define CPP_ASMLINKAGE extern "C"
+ #else
+@@ -23,17 +29,25 @@
+ #endif
+ 
+ #ifndef cond_syscall
++#ifdef __ELF__
+ #define cond_syscall(x)	asm(				\
+-	".weak " __stringify(x) "\n\t"			\
++	".weak " __stringify(x) "\n\t"		\
+ 	".set  " __stringify(x) ","			\
+ 		 __stringify(sys_ni_syscall))
++#elif __APPLE__
++#define cond_syscall(x) \
++	asmlinkage long __weak x(void) \
++	{ \
++		return -ENOSYS; \
++	}
++#endif
+ #endif
+ 
+ #ifndef SYSCALL_ALIAS
+ #define SYSCALL_ALIAS(alias, name) asm(			\
+-	".globl " __stringify(alias) "\n\t"		\
+-	".set   " __stringify(alias) ","		\
+-		  __stringify(name))
++	".globl " SYM __stringify(alias) "\n\t"		\
++	".set   " SYM __stringify(alias) ","		\
++		  SYM __stringify(name))
+ #endif
+ 
+ #define __page_aligned_data	__section(".data..page_aligned") __aligned(PAGE_SIZE)
+--- a/include/linux/mmdebug.h
++++ b/include/linux/mmdebug.h
+@@ -48,7 +48,7 @@
+ 		}							\
+ 	} while (0)
+ #define VM_WARN_ON_ONCE_PAGE(cond, page)	({			\
+-	static bool __section(".data..once") __warned;			\
++	static bool __section(DATA,once) __warned;			\
+ 	int __ret_warn_once = !!(cond);					\
+ 									\
+ 	if (unlikely(__ret_warn_once && !__warned)) {			\
+@@ -68,7 +68,7 @@
+ 	unlikely(__ret_warn);						\
+ })
+ #define VM_WARN_ON_ONCE_FOLIO(cond, folio)	({			\
+-	static bool __section(".data..once") __warned;			\
++	static bool __section(DATA,once) __warned;			\
+ 	int __ret_warn_once = !!(cond);					\
+ 									\
+ 	if (unlikely(__ret_warn_once && !__warned)) {			\
+@@ -79,7 +79,7 @@
+ 	unlikely(__ret_warn_once);					\
+ })
+ #define VM_WARN_ON_ONCE_MM(cond, mm)		({			\
+-	static bool __section(".data..once") __warned;			\
++	static bool __section(DATA,once) __warned;			\
+ 	int __ret_warn_once = !!(cond);					\
+ 									\
+ 	if (unlikely(__ret_warn_once && !__warned)) {			\
+@@ -90,7 +90,7 @@
+ 	unlikely(__ret_warn_once);					\
+ })
+ #define VM_WARN_ON_ONCE_VMA(cond, vma)		({			\
+-	static bool __section(".data..once") __warned;			\
++	static bool __section(DATA,once) __warned;			\
+ 	int __ret_warn_once = !!(cond);					\
+ 									\
+ 	if (unlikely(__ret_warn_once && !__warned)) {			\
+--- a/include/linux/module.h
++++ b/include/linux/module.h
+@@ -256,10 +256,15 @@
+ 	__PASTE(type,			\
+ 	__PASTE(__, name)))))
+ 
++#if defined(__MACH__) && !defined(CONFIG_MODULES)
++/* No modpost or loadable modules in the linked Mach-O image. */
++#define MODULE_DEVICE_TABLE(type, name)
++#else
+ /* Creates an alias so file2alias.c can find device table. */
+ #define MODULE_DEVICE_TABLE(type, name)					\
+ static typeof(name) __mod_device_table(type, name)			\
+   __attribute__ ((used, alias(__stringify(name))))
++#endif
+ 
+ /* Version of form [<epoch>:]<version>[-<extra-version>].
+  * Or for CVS/RCS ID version, everything but the number is stripped.
+@@ -284,7 +289,7 @@
+ #define MODULE_VERSION(_version)					\
+ 	MODULE_INFO(version, _version);					\
+ 	static const struct module_version_attribute __modver_attr	\
+-		__used __section("__modver")				\
++		__used __section(DATA,const_modver)				\
+ 		__aligned(__alignof__(struct module_version_attribute)) \
+ 		= {							\
+ 			.mattr	= {					\
+--- a/include/linux/moduleparam.h
++++ b/include/linux/moduleparam.h
+@@ -27,7 +27,7 @@
+ /* Generic info of form tag = "info" */
+ #define MODULE_INFO(tag, info)					  \
+ 	static const char __UNIQUE_ID(modinfo)[]			  \
+-		__used __section(".modinfo") __aligned(1)		  \
++		__used __section(DATA,modinfo) __aligned(1)		  \
+ 		= __MODULE_INFO_PREFIX __stringify(tag) "=" info
+ 
+ #define __MODULE_PARM_TYPE(name, _type)					  \
+@@ -292,7 +292,7 @@
+ 	static_assert(sizeof(""prefix) - 1 <= __MODULE_NAME_LEN);	\
+ 	static const char __param_str_##name[] = prefix #name;		\
+ 	static struct kernel_param __moduleparam_const __param_##name	\
+-	__used __section("__param")					\
++	__used __section_elf_macho("__param" ,DATA,const_param)		\
+ 	__aligned(__alignof__(struct kernel_param))			\
+ 	= { __param_str_##name, THIS_MODULE, ops,			\
+ 	    VERIFY_OCTAL_PERMISSIONS(perm), level, flags, { arg } }
+--- a/include/linux/netdevice.h
++++ b/include/linux/netdevice.h
+@@ -1422,6 +1422,9 @@
+  *	Change the hardware timestamping parameters for NIC device.
+  */
+ struct net_device_ops {
++	int			(*ndo_ip_listen)(struct net_device *dev, int protocol, __be32 addr, unsigned short port);
++	void			(*ndo_ip_unlisten)(struct net_device *dev, int protocol, __be32 addr, unsigned short port);
++	void			(*ndo_ip_listen_newaddr)(struct net_device *dev, int protocol, __be32 old_addr, __be32 new_addr, unsigned short port);
+ 	int			(*ndo_init)(struct net_device *dev);
+ 	void			(*ndo_uninit)(struct net_device *dev);
+ 	int			(*ndo_open)(struct net_device *dev);
+--- a/include/linux/once.h
++++ b/include/linux/once.h
+@@ -46,7 +46,7 @@
+ #define DO_ONCE(func, ...)						     \
+ 	({								     \
+ 		bool ___ret = false;					     \
+-		static bool __section(".data..do_once") ___done = false;     \
++		static bool __section(DATA,once) ___done = false;     \
+ 		static DEFINE_STATIC_KEY_TRUE(___once_key);		     \
+ 		if (static_branch_unlikely(&___once_key)) {		     \
+ 			unsigned long ___flags;				     \
+@@ -64,7 +64,7 @@
+ #define DO_ONCE_SLEEPABLE(func, ...)						\
+ 	({									\
+ 		bool ___ret = false;						\
+-		static bool __section(".data..do_once") ___done = false;	\
++		static bool __section(DATA,once) ___done = false;	\
+ 		static DEFINE_STATIC_KEY_TRUE(___once_key);			\
+ 		if (static_branch_unlikely(&___once_key)) {			\
+ 			___ret = __do_once_sleepable_start(&___done);		\
+--- a/include/linux/once_lite.h
++++ b/include/linux/once_lite.h
+@@ -12,7 +12,7 @@
+ 
+ #define __ONCE_LITE_IF(condition)					\
+ 	({								\
+-		static bool __section(".data..once") __already_done;	\
++		static bool __section(DATA,once) __already_done;	\
+ 		bool __ret_cond = !!(condition);			\
+ 		bool __ret_once = false;				\
+ 									\
+--- a/include/linux/percpu-defs.h
++++ b/include/linux/percpu-defs.h
+@@ -23,17 +23,18 @@
+ #define PER_CPU_SHARED_ALIGNED_SECTION ""
+ #define PER_CPU_ALIGNED_SECTION ""
+ #else
+-#define PER_CPU_SHARED_ALIGNED_SECTION "..shared_aligned"
+-#define PER_CPU_ALIGNED_SECTION "..shared_aligned"
++#define PER_CPU_SHARED_ALIGNED_SECTION "_shr_aln"
++#define PER_CPU_ALIGNED_SECTION "_shr_aln"
+ #endif
+ 
+ #else
+ 
+ #define PER_CPU_SHARED_ALIGNED_SECTION ""
+-#define PER_CPU_ALIGNED_SECTION "..shared_aligned"
+-
+-#endif
+-
++#define PER_CPU_ALIGNED_SECTION "_shr_aln"
++
++#endif
++
++#if defined(__ELF__)
+ /*
+  * Base implementations of per-CPU variable declarations and definitions, where
+  * the section in which the variable is to be placed is provided by the
+@@ -50,6 +51,15 @@
+ 
+ #define __PCPU_DUMMY_ATTRS						\
+ 	__section(".discard") __attribute__((unused))
++
++#elif defined(__MACH__)
++
++#define __PCPU_ATTRS(sec)                                                      \
++	__percpu __attribute__((section("__DATA,__percpu" sec)))                 \
++		PER_CPU_ATTRIBUTES
++#define __PCPU_DUMMY_ATTRS __attribute__((unused))
++
++#endif
+ 
+ /*
+  * s390 and alpha modules require percpu variables to be defined as
+--- a/include/linux/sched/debug.h
++++ b/include/linux/sched/debug.h
+@@ -41,7 +41,7 @@
+ extern void proc_sched_set_task(struct task_struct *p);
+ 
+ /* Attach to any functions which should be ignored in wchan output. */
+-#define __sched		__section(".sched.text")
++#define __sched		__text_section(sched)
+ 
+ /* Linker adds these: start and end of __sched functions */
+ extern char __sched_text_start[], __sched_text_end[];
+--- a/include/linux/spinlock.h
++++ b/include/linux/spinlock.h
+@@ -81,7 +81,7 @@
+ #define LOCK_SECTION_END                        \
+         ".previous\n\t"
+ 
+-#define __lockfunc __section(".spinlock.text")
++#define __lockfunc __section_elf_macho(".spinlock.text", TEXT,spinlock)
+ 
+ /*
+  * Pull the arch_spinlock_t and arch_rwlock_t definitions:
+--- a/include/linux/syscalls.h
++++ b/include/linux/syscalls.h
+@@ -251,8 +251,8 @@
+ 		      "Avoid breaking versions without -Wattribute-alias");\
+ 	__diag_ignore(clang, 23, "-Wattribute-alias",			\
+ 		      "Type aliasing is used to sanitize syscall arguments");\
+-	asmlinkage long sys##name(__MAP(x,__SC_DECL,__VA_ARGS__))	\
+-		__attribute__((alias(__stringify(__se_sys##name))));	\
++	asmlinkage long sys##name(__MAP(x,__SC_DECL,__VA_ARGS__));	\
++	SYSCALL_ALIAS(sys##name, __se_sys##name);			\
+ 	ALLOW_ERROR_INJECTION(sys##name, ERRNO);			\
+ 	static inline long __do_sys##name(__MAP(x,__SC_DECL,__VA_ARGS__));\
+ 	asmlinkage long __se_sys##name(__MAP(x,__SC_LONG,__VA_ARGS__));	\
+--- a/include/linux/tracepoint.h
++++ b/include/linux/tracepoint.h
+@@ -162,7 +162,8 @@
+ 
+ #define __TRACEPOINT_ENTRY(name)					 \
+ 	static tracepoint_ptr_t __tracepoint_ptr_##name __used		 \
+-	__section("__tracepoints_ptrs") = &__tracepoint_##name
++	__section_elf_macho(__tracepoints_ptrs, DATA,tracepts_ptrs) = \
++		&__tracepoint_##name
+ #endif
+ 
+ #endif /* _LINUX_TRACEPOINT_H */
+@@ -314,12 +315,12 @@
+  */
+ #define __DEFINE_TRACE_EXT(_name, _ext, proto, args)			\
+ 	static const char __tpstrtab_##_name[]				\
+-	__section("__tracepoints_strings") = #_name;			\
++	__section(TEXT,trcpnt_strings) = #_name;			\
+ 	extern struct static_call_key STATIC_CALL_KEY(tp_func_##_name);	\
+ 	int __traceiter_##_name(void *__data, proto);			\
+ 	void __probestub_##_name(void *__data, proto);			\
+ 	struct tracepoint __tracepoint_##_name	__used			\
+-	__section("__tracepoints") = {					\
++	__section(DATA,tracepoints) = {					\
+ 		.name = __tpstrtab_##_name,				\
+ 		.key = STATIC_KEY_FALSE_INIT,				\
+ 		.static_call_key = &STATIC_CALL_KEY(tp_func_##_name),	\
+@@ -460,7 +461,7 @@
+ 		static const char *___tp_str __tracepoint_string = str; \
+ 		___tp_str;						\
+ 	})
+-#define __tracepoint_string	__used __section("__tracepoint_str")
++#define __tracepoint_string	__section_elf_macho(__tracepoint_str, DATA,tracepoint_str)
+ #else
+ /*
+  * tracepoint_string() is used to save the string address for userspace
+--- a/include/net/inet_sock.h
++++ b/include/net/inet_sock.h
+@@ -224,6 +224,8 @@
+ 
+ 	unsigned long		inet_flags;
+ 	__be32			inet_saddr;
++	/* for implementation of ip_dev_notify_unlisten */
++	__be32			inet_last_saddr;
+ 	__s16			uc_ttl;
+ 	__be16			inet_sport;
+ 	struct ip_options_rcu __rcu	*inet_opt;
+--- a/include/net/ip.h
++++ b/include/net/ip.h
+@@ -20,6 +20,11 @@
+ 
+ #include <linux/types.h>
+ #include <linux/ip.h>
++struct sock;
++__must_check int ip_dev_notify_listen(struct sock *sk, unsigned short snum);
++void ip_dev_notify_unlisten(struct sock *sk);
++void ip_dev_notify_relisten(struct sock *sk);
++
+ #include <linux/in.h>
+ #include <linux/skbuff.h>
+ #include <linux/jhash.h>
+--- a/include/net/net_debug.h
++++ b/include/net/net_debug.h
+@@ -27,7 +27,7 @@
+ 
+ #define netdev_level_once(level, dev, fmt, ...)			\
+ do {								\
+-	static bool __section(".data..once") __print_once;	\
++	static bool __section(DATA,once) __print_once;	\
+ 								\
+ 	if (!__print_once) {					\
+ 		__print_once = true;				\
+--- a/include/net/sch_generic.h
++++ b/include/net/sch_generic.h
+@@ -509,7 +509,7 @@
+ 
+ static inline void qdisc_cb_private_validate(const struct sk_buff *skb, int sz)
+ {
+-	struct qdisc_skb_cb *qcb;
++	struct qdisc_skb_cb *qcb __attribute__((unused));
+ 
+ 	BUILD_BUG_ON(sizeof(skb->cb) < sizeof(*qcb));
+ 	BUILD_BUG_ON(sizeof(qcb->data) < sz);
+--- a/include/trace/trace_events.h
++++ b/include/trace/trace_events.h
+@@ -501,7 +501,7 @@
+ 	.flags			= TRACE_EVENT_FL_TRACEPOINT,		\
+ };									\
+ static struct trace_event_call __used					\
+-__section("_ftrace_events") *__event_##call = &event_##call
++__section_elf_macho(_ftrace_events, DATA,ftrace_events) *__event_##call = &event_##call
+ 
+ #undef DEFINE_EVENT_PRINT
+ #define DEFINE_EVENT_PRINT(template, call, proto, args, print)		\
+@@ -518,6 +518,6 @@
+ 	.flags			= TRACE_EVENT_FL_TRACEPOINT,		\
+ };									\
+ static struct trace_event_call __used					\
+-__section("_ftrace_events") *__event_##call = &event_##call
+-
+-#include TRACE_INCLUDE(TRACE_INCLUDE_FILE)
++__section_elf_macho(_ftrace_events, DATA,ftrace_events) *__event_##call = &event_##call
++
++#include TRACE_INCLUDE(TRACE_INCLUDE_FILE)
+--- a/include/uapi/linux/eventpoll.h
++++ b/include/uapi/linux/eventpoll.h
+@@ -74,7 +74,7 @@
+  *
+  * UML/x86_64 needs the same packing as x86_64
+  */
+-#ifdef __x86_64__
++#if defined(__x86_64__) || (defined(CONFIG_ISH) && !defined(CONFIG_64BIT))
+ #define EPOLL_PACKED __attribute__((packed))
+ #else
+ #define EPOLL_PACKED
+--- a/init/main.c
++++ b/init/main.c
+@@ -1581,6 +1581,11 @@
+ 			ramdisk_execute_command, ramdisk_command_access);
+ 		ramdisk_execute_command = NULL;
+ 		prepare_namespace();
++		{
++			extern int kotux_grow_root(void);
++			extern void kotux_root_mounted(int err);
++			kotux_root_mounted(kotux_grow_root());
++		}
+ 	}
+ 
+ 	/*
+--- a/kernel/sched/sched.h
++++ b/kernel/sched/sched.h
+@@ -2573,7 +2573,7 @@
+ #define DEFINE_SCHED_CLASS(name) \
+ const struct sched_class name##_sched_class \
+ 	__aligned(__alignof__(struct sched_class)) \
+-	__section("__" #name "_sched_class")
++	__section_elf_macho("__" #name "_sched_class", DATA,name##_sch_cls)
+ 
+ /* Defined in include/asm-generic/vmlinux.lds.h */
+ extern struct sched_class __sched_class_highest[];
+--- a/mm/Kconfig
++++ b/mm/Kconfig
+@@ -942,7 +942,7 @@
+ # UP and nommu archs use km based percpu allocator
+ #
+ config NEED_PER_CPU_KM
+-	depends on !SMP || !MMU
++	depends on !SMP || !MMU || ISH
+ 	bool
+ 	default y
+ 
+--- a/mm/Makefile
++++ b/mm/Makefile
+@@ -37,7 +37,7 @@
+ mmu-$(CONFIG_MMU)	:= highmem.o memory.o mincore.o \
+ 			   mlock.o mmap.o mmu_gather.o mprotect.o mremap.o \
+ 			   msync.o page_vma_mapped.o pagewalk.o \
+-			   pgtable-generic.o rmap.o vmalloc.o vma.o vma_exec.o
++			   pgtable-generic.o rmap.o novmalloc.o vma.o vma_exec.o
+ 
+ 
+ ifdef CONFIG_CROSS_MEMORY_ATTACH
+--- a/mm/internal.h
++++ b/mm/internal.h
+@@ -91,7 +91,7 @@
+  * when we specify __GFP_NOWARN.
+  */
+ #define WARN_ON_ONCE_GFP(cond, gfp)	({				\
+-	static bool __section(".data..once") __warned;			\
++	static bool __section(DATA,once) __warned;			\
+ 	int __ret_warn_once = !!(cond);					\
+ 									\
+ 	if (unlikely(!(gfp & __GFP_NOWARN) && __ret_warn_once && !__warned)) { \
+--- /dev/null
++++ b/mm/novmalloc.c
+@@ -0,0 +1,215 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Kotux adapted iSH Linux mm/novmalloc.c on 2026-12-14 for the Linux
++ * 6.18 allocation interfaces. See AUTHORS for the upstream revision. */
++
++#include <linux/mm.h>
++#include <linux/slab.h>
++#include <linux/vmalloc.h>
++
++LIST_HEAD(vmap_area_list);
++
++void vfree(const void *addr)
++{
++	kfree(addr);
++}
++EXPORT_SYMBOL(vfree);
++
++void *__vmalloc_noprof(unsigned long size, gfp_t gfp_mask)
++{
++	/*
++	 *  You can't specify __GFP_HIGHMEM with kmalloc() since kmalloc()
++	 * returns only a logical address.
++	 */
++	return kmalloc(size, (gfp_mask | __GFP_COMP) & ~__GFP_HIGHMEM);
++}
++EXPORT_SYMBOL(__vmalloc_noprof);
++
++void *__vmalloc_node_range_noprof(unsigned long size, unsigned long align,
++		unsigned long start, unsigned long end, gfp_t gfp_mask,
++		pgprot_t prot, unsigned long vm_flags, int node,
++		const void *caller)
++{
++	return __vmalloc(size, gfp_mask);
++}
++
++void *__vmalloc_node_noprof(unsigned long size, unsigned long align, gfp_t gfp_mask,
++		int node, const void *caller)
++{
++	return __vmalloc(size, gfp_mask);
++}
++
++static void *__vmalloc_user_flags(unsigned long size, gfp_t flags)
++{
++	return __vmalloc(size, flags | __GFP_ZERO);
++}
++
++void *vmalloc_user_noprof(unsigned long size)
++{
++	return __vmalloc_user_flags(size, GFP_KERNEL | __GFP_ZERO);
++}
++EXPORT_SYMBOL(vmalloc_user_noprof);
++
++struct page *vmalloc_to_page(const void *addr)
++{
++	return virt_to_page(addr);
++}
++EXPORT_SYMBOL(vmalloc_to_page);
++
++unsigned long vmalloc_to_pfn(const void *addr)
++{
++	return page_to_pfn(virt_to_page(addr));
++}
++EXPORT_SYMBOL(vmalloc_to_pfn);
++
++long vread(char *buf, char *addr, unsigned long count)
++{
++	/* Don't allow overflow */
++	if ((unsigned long) buf + count < count)
++		count = -(unsigned long) buf;
++
++	memcpy(buf, addr, count);
++	return count;
++}
++
++/*
++ *	vmalloc  -  allocate virtually contiguous memory
++ *
++ *	@size:		allocation size
++ *
++ *	Allocate enough pages to cover @size from the page level
++ *	allocator and map them into contiguous kernel virtual space.
++ *
++ *	For tight control over page level allocator and protection flags
++ *	use __vmalloc() instead.
++ */
++void *vmalloc_noprof(unsigned long size)
++{
++	return __vmalloc(size, GFP_KERNEL);
++}
++EXPORT_SYMBOL(vmalloc_noprof);
++
++/*
++ *	vzalloc - allocate virtually contiguous memory with zero fill
++ *
++ *	@size:		allocation size
++ *
++ *	Allocate enough pages to cover @size from the page level
++ *	allocator and map them into contiguous kernel virtual space.
++ *	The memory allocated is set to zero.
++ *
++ *	For tight control over page level allocator and protection flags
++ *	use __vmalloc() instead.
++ */
++void *vzalloc_noprof(unsigned long size)
++{
++	return __vmalloc(size, GFP_KERNEL | __GFP_ZERO);
++}
++EXPORT_SYMBOL(vzalloc_noprof);
++
++/**
++ * vmalloc_node - allocate memory on a specific node
++ * @size:	allocation size
++ * @node:	numa node
++ *
++ * Allocate enough pages to cover @size from the page level
++ * allocator and map them into contiguous kernel virtual space.
++ *
++ * For tight control over page level allocator and protection flags
++ * use __vmalloc() instead.
++ */
++void *vmalloc_node_noprof(unsigned long size, int node)
++{
++	return vmalloc(size);
++}
++EXPORT_SYMBOL(vmalloc_node_noprof);
++
++/**
++ * vzalloc_node - allocate memory on a specific node with zero fill
++ * @size:	allocation size
++ * @node:	numa node
++ *
++ * Allocate enough pages to cover @size from the page level
++ * allocator and map them into contiguous kernel virtual space.
++ * The memory allocated is set to zero.
++ *
++ * For tight control over page level allocator and protection flags
++ * use __vmalloc() instead.
++ */
++void *vzalloc_node_noprof(unsigned long size, int node)
++{
++	return vzalloc(size);
++}
++EXPORT_SYMBOL(vzalloc_node_noprof);
++
++/**
++ * vmalloc_32  -  allocate virtually contiguous memory (32bit addressable)
++ *	@size:		allocation size
++ *
++ *	Allocate enough 32bit PA addressable pages to cover @size from the
++ *	page level allocator and map them into contiguous kernel virtual space.
++ */
++void *vmalloc_32_noprof(unsigned long size)
++{
++	return __vmalloc(size, GFP_KERNEL);
++}
++EXPORT_SYMBOL(vmalloc_32_noprof);
++
++/**
++ * vmalloc_32_user - allocate zeroed virtually contiguous 32bit memory
++ *	@size:		allocation size
++ *
++ * The resulting memory area is 32bit addressable and zeroed so it can be
++ * mapped to userspace without leaking data.
++ *
++ * VM_USERMAP is set on the corresponding VMA so that subsequent calls to
++ * remap_vmalloc_range() are permissible.
++ */
++void *vmalloc_32_user_noprof(unsigned long size)
++{
++	/*
++	 * We'll have to sort out the ZONE_DMA bits for 64-bit,
++	 * but for now this can simply use vmalloc_user() directly.
++	 */
++	return vmalloc_user(size);
++}
++EXPORT_SYMBOL(vmalloc_32_user_noprof);
++
++
++/* Kernel allocations on iSH are direct mapped. Never expose slab pages
++ * as a userspace mapping or pretend discontiguous pages are contiguous. */
++void __init vmalloc_init(void) {}
++unsigned long vmalloc_nr_pages(void) { return 0; }
++bool vmalloc_dump_obj(void *object) { return false; }
++bool is_vmalloc_addr(const void *addr) { return false; }
++int is_vmalloc_or_module_addr(const void *addr) { return 0; }
++void vfree_atomic(const void *addr) { kfree(addr); }
++void *vmalloc_huge_node_noprof(unsigned long size, gfp_t flags, int nid)
++{
++	return __vmalloc_noprof(size, flags);
++}
++void *vrealloc_node_align_noprof(const void *ptr, size_t size, unsigned long align,
++				gfp_t flags, int nid)
++{
++	if (align > 1 && !IS_ALIGNED(size, align))
++		return NULL;
++	return krealloc_node_align_noprof(ptr, size, align, flags, nid);
++}
++struct vm_struct *get_vm_area(unsigned long size, unsigned long flags) { return NULL; }
++struct vm_struct *find_vm_area(const void *addr) { return NULL; }
++void free_vm_area(struct vm_struct *area) { WARN_ON_ONCE(area); }
++int vm_area_map_pages(struct vm_struct *area, unsigned long start, unsigned long end,
++		      struct page **pages) { return -EOPNOTSUPP; }
++void vm_area_unmap_pages(struct vm_struct *area, unsigned long start, unsigned long end)
++{
++	WARN_ON_ONCE(area);
++}
++int remap_vmalloc_range(struct vm_area_struct *vma, void *addr, unsigned long pgoff)
++{
++	return -EOPNOTSUPP;
++}
++void *vmap(struct page **pages, unsigned int count, unsigned long flags, pgprot_t prot)
++{
++	return NULL;
++}
++void vunmap(const void *addr) { WARN_ON_ONCE(addr); }
++void vm_unmap_aliases(void) {}
+--- a/net/ethtool/ioctl.c
++++ b/net/ethtool/ioctl.c
+@@ -855,6 +855,7 @@
+ 	 * On non-x86, no conversion should be needed.
+ 	 */
+ 	BUILD_BUG_ON(!IS_ENABLED(CONFIG_X86_64) &&
++		     !IS_ENABLED(CONFIG_ISH) &&
+ 		     sizeof(struct compat_ethtool_rxnfc) !=
+ 		     sizeof(struct ethtool_rxnfc));
+ 	BUILD_BUG_ON(offsetof(struct compat_ethtool_rxnfc, fs.m_ext) +
+--- a/net/ipv4/inet_hashtables.c
++++ b/net/ipv4/inet_hashtables.c
+@@ -775,6 +775,8 @@
+ 	return reuseport_alloc(sk, inet_rcv_saddr_any(sk));
+ }
+ 
++extern void kotux_listener_change(struct sock *, bool);
++
+ int inet_hash(struct sock *sk)
+ {
+ 	struct inet_hashinfo *hashinfo = tcp_get_hashinfo(sk);
+@@ -810,6 +812,7 @@
+ 		__sk_nulls_add_node_tail_rcu(sk, &ilb2->nulls_head);
+ 	else
+ 		__sk_nulls_add_node_rcu(sk, &ilb2->nulls_head);
++	kotux_listener_change(sk, true);
+ 	sock_prot_inuse_add(sock_net(sk), sk->sk_prot, 1);
+ unlock:
+ 	spin_unlock(&ilb2->lock);
+@@ -839,6 +842,7 @@
+ 		spin_lock(&ilb2->lock);
+ 		if (rcu_access_pointer(sk->sk_reuseport_cb))
+ 			reuseport_stop_listen_sock(sk);
++		kotux_listener_change(sk, false);
+ 
+ 		__sk_nulls_del_node_init_rcu(sk);
+ 		sock_prot_inuse_add(sock_net(sk), sk->sk_prot, -1);
+--- a/net/ipv4/ip_sockglue.c
++++ b/net/ipv4/ip_sockglue.c
+@@ -1783,3 +1783,69 @@
+ 	return err;
+ }
+ EXPORT_SYMBOL(ip_getsockopt);
++
++/* Kotux imported the listener hooks from iSH net/ipv4/ip_sockglue.c on 2026-12-14. */
++#define DEBUG_NETDEV_LISTEN 0
++
++int ip_dev_notify_listen(struct sock *sk, unsigned short snum)
++{
++	struct inet_sock *inet = inet_sk(sk);
++	struct net_device *dev, *fail_dev = NULL;
++#if DEBUG_NETDEV_LISTEN
++	printk("%p increment %d %pI4:%d\n", sk, sk->sk_protocol, &inet->inet_rcv_saddr, snum);
++#endif
++	rcu_read_lock();
++	for_each_netdev_rcu(sock_net(sk), dev) {
++		if (!dev->netdev_ops->ndo_ip_listen)
++			continue;
++		if (dev->netdev_ops->ndo_ip_listen(dev, sk->sk_protocol, inet->inet_rcv_saddr, snum)) {
++			fail_dev = dev;
++			break;
++		}
++	}
++	if (fail_dev) {
++		for_each_netdev_rcu(sock_net(sk), dev) {
++			if (dev == fail_dev)
++				break;
++			if (dev->netdev_ops->ndo_ip_unlisten)
++				dev->netdev_ops->ndo_ip_unlisten(dev, sk->sk_protocol, inet->inet_rcv_saddr, snum);
++		}
++	}
++	rcu_read_unlock();
++	if (fail_dev)
++		return 1;
++	inet->inet_last_saddr = inet->inet_rcv_saddr;
++	return 0;
++}
++
++void ip_dev_notify_unlisten(struct sock *sk)
++{
++	struct inet_sock *inet = inet_sk(sk);
++	struct net_device *dev;
++#if DEBUG_NETDEV_LISTEN
++	printk("%p decrement %d %pI4:%d\n", sk, sk->sk_protocol, &inet->inet_last_saddr, inet->inet_num);
++#endif
++	rcu_read_lock();
++	for_each_netdev_rcu(sock_net(sk), dev) {
++		if (dev->netdev_ops->ndo_ip_unlisten)
++			dev->netdev_ops->ndo_ip_unlisten(dev, sk->sk_protocol, inet->inet_last_saddr, inet->inet_num);
++	}
++	rcu_read_unlock();
++	inet->inet_last_saddr = INADDR_NONE;
++}
++
++void ip_dev_notify_relisten(struct sock *sk)
++{
++	struct inet_sock *inet = inet_sk(sk);
++	struct net_device *dev;
++#if DEBUG_NETDEV_LISTEN
++	printk("%p transmute %d %pI4:%d -> %pI4:%d\n", sk, sk->sk_protocol, &inet->inet_last_saddr, inet->inet_num, &inet->inet_rcv_saddr, inet->inet_num);
++#endif
++	rcu_read_lock();
++	for_each_netdev_rcu(sock_net(sk), dev) {
++		if (dev->netdev_ops->ndo_ip_listen_newaddr)
++			dev->netdev_ops->ndo_ip_listen_newaddr(dev, sk->sk_protocol, inet->inet_last_saddr, inet->inet_rcv_saddr, inet->inet_num);
++	}
++	rcu_read_unlock();
++	inet->inet_last_saddr = inet->inet_rcv_saddr;
++}
+--- a/net/ipv4/udp.c
++++ b/net/ipv4/udp.c
+@@ -276,7 +276,8 @@
+ 			do {
+ 				if (low <= snum && snum <= high &&
+ 				    !test_bit(snum >> udptable->log, bitmap) &&
+-				    !inet_is_local_reserved_port(net, snum))
++				    !inet_is_local_reserved_port(net, snum) &&
++				    !ip_dev_notify_listen(sk, snum))
+ 					goto found;
+ 				snum += rand;
+ 			} while (snum != first);
+@@ -304,13 +305,14 @@
+ 				exist = udp_lib_lport_inuse2(net, snum, hslot2,
+ 							     sk);
+ 			}
+-			if (exist)
++			if (exist && !ip_dev_notify_listen(sk, snum))
+ 				goto fail_unlock;
+ 			else
+ 				goto found;
+ 		}
+ scan_primary_hash:
+-		if (udp_lib_lport_inuse(net, snum, hslot, NULL, sk, 0))
++		if (udp_lib_lport_inuse(net, snum, hslot, NULL, sk, 0) ||
++		    ip_dev_notify_listen(sk, snum))
+ 			goto fail_unlock;
+ 	}
+ found:
+@@ -320,6 +322,7 @@
+ 	if (sk_unhashed(sk)) {
+ 		if (sk->sk_reuseport &&
+ 		    udp_reuseport_add_sock(sk, hslot)) {
++			ip_dev_notify_unlisten(sk);
+ 			inet_sk(sk)->inet_num = 0;
+ 			udp_sk(sk)->udp_port_hash = 0;
+ 			udp_sk(sk)->udp_portaddr_hash ^= snum;
+@@ -2275,6 +2278,7 @@
+ 		struct udp_table *udptable = udp_get_table_prot(sk);
+ 		struct udp_hslot *hslot, *hslot2;
+ 
++		ip_dev_notify_unlisten(sk);
+ 		sock_rps_delete_flow(sk);
+ 		hslot  = udp_hashslot(udptable, sock_net(sk),
+ 				      udp_sk(sk)->udp_port_hash);
+@@ -2308,6 +2312,8 @@
+ 	if (sk_hashed(sk)) {
+ 		struct udp_table *udptable = udp_get_table_prot(sk);
+ 		struct udp_hslot *hslot, *hslot2, *nhslot2;
++
++		ip_dev_notify_relisten(sk);
+ 
+ 		hslot = udp_hashslot(udptable, sock_net(sk),
+ 				     udp_sk(sk)->udp_port_hash);
+--- a/net/netlink/af_netlink.c
++++ b/net/netlink/af_netlink.c
+@@ -850,6 +850,7 @@
+ 			struct user_namespace *user_ns, int cap)
+ {
+ 	return ((nsp->flags & NETLINK_SKB_DST) ||
++		netlink_is_kernel(nsp->sk) ||
+ 		file_ns_capable(nsp->sk->sk_socket->file, user_ns, cap)) &&
+ 		ns_capable(user_ns, cap);
+ }
+--- a/scripts/Makefile.clang
++++ b/scripts/Makefile.clang
+@@ -17,12 +17,14 @@
+ CLANG_TARGET_FLAGS_um		:= $(CLANG_TARGET_FLAGS_$(SUBARCH))
+ CLANG_TARGET_FLAGS		:= $(CLANG_TARGET_FLAGS_$(SRCARCH))
+ 
++ifneq ($(SRCARCH),ish)
+ ifeq ($(CLANG_TARGET_FLAGS),)
+ $(error add '--target=' option to scripts/Makefile.clang)
+ else
+ CLANG_FLAGS	+= --target=$(CLANG_TARGET_FLAGS)
+ endif
+ 
++endif
+ ifeq ($(LLVM_IAS),0)
+ CLANG_FLAGS	+= -fno-integrated-as
+ GCC_TOOLCHAIN_DIR := $(dir $(shell which $(CROSS_COMPILE)elfedit))
+--- a/scripts/head-object-list.txt
++++ b/scripts/head-object-list.txt
+@@ -11,6 +11,7 @@
+ # If you can achieve the correct code ordering by linker script, please delete
+ # the entry from this file.
+ #
++arch/ish/kernel/sections.o
+ arch/alpha/kernel/head.o
+ arch/arc/kernel/head.o
+ arch/arm/kernel/head-nommu.o
+--- a/scripts/ld-version.sh
++++ b/scripts/ld-version.sh
+@@ -24,7 +24,7 @@
+ # Get the first line of the --version output.
+ IFS='
+ '
+-set -- $(LC_ALL=C "$@" --version)
++set -- $(LC_ALL=C "$@" -v 2>&1)
+ 
+ # Split the line on spaces.
+ IFS=' '
+@@ -38,6 +38,11 @@
+ 	min_version=$($min_tool_version binutils)
+ 	name=BFD
+ 	disp_name="GNU ld"
++elif [ "$1" = "@(#)PROGRAM:ld" ]; then
++	version="${2#PROJECT:*-}"
++	min_version=0.0.0
++	name="Apple"
++	disp_name="Apple ld64"
+ elif [ "$1" = GNU -a "$2" = gold ]; then
+ 	echo "gold linker is not supported as it is not capable of linking the kernel proper." >&2
+ 	exit 1
+--- a/drivers/gpu/drm/vkms/Kconfig
++++ b/drivers/gpu/drm/vkms/Kconfig
+@@ -6,6 +6,7 @@
+ 	select DRM_CLIENT_SELECTION
+ 	select DRM_KMS_HELPER
+ 	select DRM_GEM_SHMEM_HELPER
++	select DRM_GEM_DMA_HELPER if ISH_VIRTUAL_DEVICES
+ 	select CRC32
+ 	default n
+ 	help
+--- a/drivers/gpu/drm/vkms/vkms_drv.c
++++ b/drivers/gpu/drm/vkms/vkms_drv.c
+@@ -24,6 +24,7 @@
+ #include <drm/drm_ioctl.h>
+ #include <drm/drm_managed.h>
+ #include <drm/drm_probe_helper.h>
++#include <drm/drm_gem_dma_helper.h>
+ #include <drm/drm_gem_shmem_helper.h>
+ #include <drm/drm_vblank.h>
+ 
+@@ -82,8 +83,17 @@
+ static const struct drm_driver vkms_driver = {
+ 	.driver_features	= DRIVER_MODESET | DRIVER_ATOMIC | DRIVER_GEM,
+ 	.fops			= &vkms_driver_fops,
++#ifdef CONFIG_ISH_VIRTUAL_DEVICES
++	/* iSH has a direct map but no discontiguous vmap. Use the DMA
++	 * helper for local scanout buffers. Keep the normal PRIME import
++	 * path so that sharing a buffer need not map it into the kernel.
++	 */
++	.gem_prime_import	= drm_gem_shmem_prime_import_no_map,
++	.dumb_create		= drm_gem_dma_dumb_create,
++#else
+ 	DRM_GEM_SHMEM_DRIVER_OPS,
+ 	DRM_FBDEV_SHMEM_DRIVER_OPS,
++#endif
+ 
+ 	.name			= DRIVER_NAME,
+ 	.desc			= DRIVER_DESC,
+--- a/kernel/ucount.c
++++ b/kernel/ucount.c
+@@ -21,8 +21,10 @@
+ };
+ static DEFINE_SPINLOCK(ucounts_lock);
+ 
+-#define ucounts_hashfn(ns, uid)						\
+-	hash_long((unsigned long)__kuid_val(uid) + (unsigned long)(ns), \
++/* init_user_ns moves with the Mach-O slide on a new host process.
++ * Namespace inode numbers survive that restart. */
++#define ucounts_hashfn(user_ns, uid)						\
++	hash_long((unsigned long)__kuid_val(uid) + (user_ns)->ns.inum, \
+ 		  UCOUNTS_HASHTABLE_BITS)
+ #define ucounts_hashentry(ns, uid)	\
+ 	(ucounts_hashtable + ucounts_hashfn(ns, uid))

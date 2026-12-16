@@ -1,0 +1,280 @@
+Kotux changes on 2026-12-12, 2026-12-16
+Coordinate kernel workers and storage for checkpoints.
+
+--- a/arch/ish/drivers/ivd.c
++++ b/arch/ish/drivers/ivd.c
+@@ -48,6 +48,10 @@
+ 	}
+ 	if (bio->bi_opf & REQ_FUA && host_fsync(ivd->fd, 0) < 0)
+ 		bio->bi_status = BLK_STS_IOERR;
++	if (bio->bi_status == BLK_STS_IOERR) {
++		extern void machine_disk_failed(void);
++		machine_disk_failed();
++	}
+ 	bio_endio(bio);
+ }
+ 
+@@ -97,3 +101,8 @@
+ 	return 0;
+ }
+ late_initcall(ivd_init);
++
++void kotux_disk_rebind(void)
++{
++	ivd0.fd = kotux_disk_fd;
++}
+--- a/arch/ish/drivers/kotux_ssh.c
++++ b/arch/ish/drivers/kotux_ssh.c
+@@ -9,6 +9,7 @@
+ #include <user/fs.h>
+ 
+ extern int kotux_accept(void);
++extern void kotux_disconnect(int);
+ extern int kotux_receive(int, void *, size_t);
+ extern int kotux_send(int, const void *, size_t);
+ extern int kotux_listening(void);
+@@ -42,6 +43,11 @@
+ 	return 1;
+ }
+ 
++/* Old host descriptors may already have been reused. Associate each
++ * accepted fd with the incarnation in which it was accepted. */
++static unsigned long incarnation;
++void kotux_relay_rebind(void) { incarnation++; }
++
+ static atomic_t active = ATOMIC_INIT(0);
+ static int forward(void *arg)
+ {
+@@ -49,14 +55,15 @@
+ 		.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK),
+ 		.sin_port = htons(2222),
+ 	};
+-	int fd = (long)arg;
++	unsigned long generation = (unsigned long)arg >> 32;
++	int fd = (int)(long)arg;
+ 	struct socket *sock = NULL;
+ 	struct buffer *buf = kcalloc(2, sizeof(*buf), GFP_KERNEL);
+-	if (!buf || sock_create_kern(&init_net, AF_INET, SOCK_STREAM, IPPROTO_TCP, &sock))
++	if (generation != incarnation || !buf || sock_create_kern(&init_net, AF_INET, SOCK_STREAM, IPPROTO_TCP, &sock))
+ 		goto done;
+ 	if (kernel_connect(sock, (struct sockaddr *)&addr, sizeof(addr), 0))
+ 		goto done;
+-	for (;;) {
++	while (incarnation == generation) {
+ 		int sent = pump(sock, fd, &buf[0], true);
+ 		int received = pump(sock, fd, &buf[1], false);
+ 		if (sent < 0 || received < 0) break;
+@@ -68,7 +75,7 @@
+ done:
+ 	if (sock) sock_release(sock);
+ 	kfree(buf);
+-	host_close(fd);
++	if (incarnation == generation) kotux_disconnect(fd);
+ 	atomic_dec(&active);
+ 	return 0;
+ }
+@@ -82,9 +89,9 @@
+ 			continue;
+ 		}
+ 		if (atomic_inc_return(&active) > 8 ||
+-		    IS_ERR(kthread_run(forward, (void *)(long)fd, "ssh-relay"))) {
++		    IS_ERR(kthread_run(forward, (void *)((incarnation << 32) | (unsigned)fd), "ssh-relay"))) {
+ 			atomic_dec(&active);
+-			host_close(fd);
++			kotux_disconnect(fd);
+ 		}
+ 	}
+ 	return 0;
+--- a/arch/ish/drivers/stdio_console.c
++++ b/arch/ish/drivers/stdio_console.c
+@@ -216,3 +216,12 @@
+ 	return 0;
+ }
+ late_initcall(stdio_init);
++
++void kotux_console_rebind(void)
++{
++	if (stdio_port.client_data) {
++		fd_set_nonblock(kotux_input_fd);
++		fd_listen(kotux_input_fd, POLLIN, stdio_port.client_data);
++		termio_make_raw(kotux_input_fd);
++	}
++}
+--- a/arch/ish/kernel/Makefile
++++ b/arch/ish/kernel/Makefile
+@@ -5,7 +5,7 @@
+ 	extra-y += vmlinux.lds
+ endif
+ 
+-obj-y := cpu.o irq.o mem.o reboot.o setup.o signal.o time.o trap.o process.o \
++obj-y := persist.o cpu.o irq.o mem.o reboot.o setup.o signal.o time.o trap.o process.o \
+ 	ptrace.o uaccess.o syscalls.o stacktrace.o user_util.o
+ 
+ obj-y += syscalls_user.o irq_user.o time_user.o poll_user.o threads_user.o setup_user.o random_user.o
+--- a/arch/ish/kernel/irq_user.c
++++ b/arch/ish/kernel/irq_user.c
+@@ -16,6 +16,8 @@
+ #include "irq_user.h"
+ #include "threads_user.h"
+ 
++extern void kotux_irq_lock(void);
++extern void kotux_irq_unlock(void);
+ static struct real_poll poller;
+ 
+ int fd_listen(int fd, int types, struct fd_listener *listener)
+@@ -41,7 +43,9 @@
+ 		if (listener->data) {
+ 			err = write(listener->pipe, &listener->data, sizeof(listener->data));
+ 		}
++		kotux_irq_lock();
+ 		trigger_irq(listener->irq);
++		kotux_irq_unlock();
+ 	}
+ }
+ 
+--- a/arch/ish/kernel/setup.c
++++ b/arch/ish/kernel/setup.c
+@@ -40,8 +40,13 @@
+ }
+ 
+ static void start_main(void *arg) {
++	/* The initial scheduler stack must survive replacement of the host
++	 * pthread. Darwin need not honor pthread_attr_setstack. */
++	unsigned long top = (unsigned long)task_stack_page(&init_task) + THREAD_SIZE;
+ 	__set_current(arg);
+-	start_kernel();
++	init_task.thread.kernel_regs->jb_sp = top & ~15UL;
++	init_task.thread.kernel_regs->jb_ip = (unsigned long)start_kernel;
++	klongjmp(init_task.thread.kernel_regs, 1);
+ }
+ 
+ extern void wait_for_startup(void);
+@@ -53,7 +58,7 @@
+ 
+ 	setup_current();
+ 	err = start_cpu_thread(0, (void *) start_main, &init_task,
+-			       task_stack_page(&init_task), THREAD_SIZE);
++			       NULL, 0);
+ 	if (err)
+ 		return err;
+ 	wait_for_startup();
+--- a/arch/ish/kernel/syscalls_user.c
++++ b/arch/ish/kernel/syscalls_user.c
+@@ -89,7 +89,9 @@
+ }
+ ssize_t host_pwrite(int fd, void *data, size_t len, off_t offset)
+ {
++	extern void machine_disk_write(uint64_t, size_t);
+ 	ssize_t res = pwrite(fd, data, len, offset);
++	if (res > 0) machine_disk_write(offset, res);
+ 	if (res < 0)
+ 		return errno_map();
+ 	return res;
+@@ -492,10 +494,11 @@
+ 	return mmap(addr, len, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);
+ }
+ 
++extern uint64_t kotux_monotonic(void);
+ uint64_t host_monotonic_nanos(void)
+ {
+ #ifdef __APPLE__
+-	return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++	return kotux_monotonic();
+ #endif
+ #ifdef __linux__
+ 	struct timespec ts;
+--- a/arch/ish/kernel/threads_user.c
++++ b/arch/ish/kernel/threads_user.c
+@@ -18,7 +18,7 @@
+ 		return err_map(EINVAL);
+ 
+ 	pthread_attr_init(&attr);
+-	pthread_attr_setstack(&attr, stack, stack_size);
++	if (stack) pthread_attr_setstack(&attr, stack, stack_size);
+ 	int err = pthread_create(&cpu_threads[cpu], &attr, (void*(*)(void*)) entry, arg);
+ 	cpu_thread_started[cpu] = 1;
+ 	pthread_attr_destroy(&attr);
+--- a/arch/ish/kernel/time_user.c
++++ b/arch/ish/kernel/time_user.c
+@@ -10,6 +10,8 @@
+ #include "time_user.h"
+ #include "irq_user.h"
+ 
++extern void kotux_irq_lock(void);
++extern void kotux_irq_unlock(void);
+ static int timer_pipe[2];
+ 
+ /* TODO error handling */
+@@ -66,7 +68,9 @@
+ 			timers[msg.cpu].active = msg.active;
+ 			timers[msg.cpu].expires = msg.expires;
+ 		} else if (res == 0) {
++			kotux_irq_lock();
+ 			trigger_irq_on_cpu(TIMER_IRQ, cpu);
++			kotux_irq_unlock();
+ 			timers[cpu].active = 0;
+ 		}
+ 	}
+--- a/arch/ish/net/golp.c
++++ b/arch/ish/net/golp.c
+@@ -276,6 +276,7 @@
+ 	return 0;
+ }
+ 
++static struct net_device *kotux_net;
+ static int __init golp_init(void)
+ {
+ 	int err;
+@@ -284,6 +285,7 @@
+ 					      golp_setup);
+ 	if (dev == NULL)
+ 		return -ENOMEM;
++	kotux_net = dev;
+ 	err = register_netdev(dev);
+ 	if (err < 0)
+ 		return err;
+@@ -296,3 +298,30 @@
+ 	return 0;
+ }
+ __initcall(golp_init);
++
++void kotux_net_rebind(void)
++{
++	struct golp_priv *priv;
++	struct golp_socket *sock;
++	struct hlist_node *tmp;
++	int bucket;
++
++	if (!kotux_net) return;
++	priv = netdev_priv(kotux_net);
++	host_pipe(&priv->irq_pipe_read, &priv->irq_pipe_write);
++	fd_set_nonblock(priv->irq_pipe_read);
++	hash_for_each_safe(priv->tcp_hash, bucket, tmp, sock, link) {
++		hash_del(&sock->link);
++		sock->fd = -1;
++		golp_socket_put(sock);
++	}
++	hash_for_each(priv->udp_hash, bucket, sock, link) {
++		extern void kotux_udp_rebind(struct golp_socket *, int);
++		kotux_udp_rebind(sock, priv->irq_pipe_write);
++	}
++	if (priv->ping_sock) {
++		priv->ping_sock->fd = -1;
++		golp_ping_down(kotux_net);
++		golp_ping_up(kotux_net);
++	}
++}
+--- a/arch/ish/net/golp_udp.c
++++ b/arch/ish/net/golp_udp.c
+@@ -192,3 +192,11 @@
+ 		golp_rx(skb);
+ 	}
+ }
++
++void kotux_udp_rebind(struct golp_socket *sock, int pipe)
++{
++	sock->listener.pipe = pipe;
++	sock->fd = open_udp_socket(sock->addr, sock->port);
++	if (sock->fd >= 0)
++		fd_listen(sock->fd, POLLIN, &sock->listener);
++}

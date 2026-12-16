@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{title}}</title>
+  <meta name="author" content="Joonas Lehtinen">
+  <meta name="description" content="{{description}}">
+  <meta name="theme-color" content="#fafbf9">
+  <meta property="og:title" content="{{title}}">
+  <meta property="og:description" content="{{description}}">
+  <meta property="og:type" content="website">
+  <link rel="canonical" href="https://kotux.org{{path}}">
+  <link rel="icon" type="image/svg+xml" href="/icon.svg">
+  <link rel="preload" href="/fonts/inter-tight.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="/site.css">
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="mast">
+    <div class="wrap">
+      <a href="/" class="brand"><img width="32" height="32" src="/icon.svg" alt="">Kotux</a>
+      <nav aria-label="Main">
+        {{navigation}}
+        <a class="github" href="{{repository}}" aria-label="Kotux on GitHub" title="Kotux on GitHub">{{github}}</a>
+      </nav>
+    </div>
+  </header>
+  <main id="main">{{content}}</main>
+  <footer class="wrap">
+    <a class="brand" href="/"><img width="22" height="22" src="/icon.svg" alt="">Kotux</a>
+    <a class="author" href="https://jole.fi/" rel="author">Joonas Lehtinen {{out}}</a>
+    <a href="/license/">License</a>
+    <a href="/docs/security/">Security</a>
+    <a href="/docs/contributing/">Contributing</a>
+    <a href="{{repository}}/issues">GitHub Issues</a>
+  </footer>
+</body>
+</html>

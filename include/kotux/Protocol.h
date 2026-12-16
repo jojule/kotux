@@ -1,0 +1,85 @@
+// SPDX-License-Identifier: MIT
+#pragma once
+#include "Machine.h"
+#include "Device.h"
+#include <limits.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <string.h>
+#include <unistd.h>
+#include <sys/socket.h>
+
+enum operation {
+    START = 1, ATTACH, CONDITIONS, STATUS, SESSION, PORTS_VERSION, PORTS, WIFI,
+    FORWARD, CLOSE_PORT, PAUSE_NETWORK, QUIESCE, CANCEL, CHECK, REQUEST, CONTINUE,
+    EXPORT, ARCHIVE, PRESSURE, PROGRESS, GENERATION, SAVED, CHANGED, DURATION, PAUSE_MS,
+    RESIDENT, LAST_ERROR, TERMINALS, OPEN, ROOT, IS_ROOT, CLOSE, RESIZE, READ, WRITE, DISPLAY, DISPLAY_CLOSE, DISPLAY_SIZE,
+    DISPLAY_INPUT, SERVICE_TAKE, SERVICE_REPLY, SERVICE_RESET, SERVICE_GPU_READ,
+    FILE_CHANNEL, COMMAND, END_SESSION,
+};
+struct paths { char first[PATH_MAX], second[PATH_MAX]; };
+struct message {
+    uint32_t abi, op, length, reserved;
+    uint64_t value[5];
+};
+_Static_assert(sizeof(struct message) == 56 && sizeof(struct kotux_port) == 32, "wire format");
+#define IO_LIMIT 65536
+#define PORT_LIMIT 65536
+static inline void configure_socket(int fd) {
+    int one = 1;
+    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
+}
+static inline bool transfer_bytes(int fd, void *p, size_t left, bool send) {
+    while (left) {
+        ssize_t n = send ? write(fd, p, left) : read(fd, p, left);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return false;
+        left -= n;
+        p = (char *)p + n;
+    }
+    return true;
+}
+// START and ATTACH transfer two descriptors, FILE_CHANNEL transfers one. On a
+// malformed frame the session ends. Never attempt to resynchronize a stream.
+static inline bool machine_header(unsigned abi, int fd, struct message *m, bool send, int rights[2]) {
+    union { struct cmsghdr align; char data[CMSG_SPACE(2*sizeof(int))]; } buf = {0};
+    struct iovec iov = {m, sizeof *m};
+    struct msghdr h = {.msg_iov=&iov, .msg_iovlen=1};
+    if (!send || rights) {
+        h.msg_control = buf.data;
+        h.msg_controllen = sizeof buf;
+    }
+    if (send) {
+        m->abi = abi;
+        if (rights) {
+            struct cmsghdr *c = CMSG_FIRSTHDR(&h);
+            size_t length = (m->op == FILE_CHANNEL ? 1 : 2)*sizeof(int);
+            h.msg_controllen = CMSG_SPACE(length);
+            c->cmsg_len = CMSG_LEN(length);
+            c->cmsg_type = SCM_RIGHTS;
+            c->cmsg_level = SOL_SOCKET;
+            memcpy(CMSG_DATA(c), rights, length);
+        }
+    }
+    ssize_t n;
+    do n = send ? sendmsg(fd, &h, 0) : recvmsg(fd, &h, 0); while (n < 0 && errno == EINTR);
+    if (n <= 0) return false;
+    bool ok = transfer_bytes(fd, (char *)m+n, sizeof *m-n, send) && m->abi == abi;
+    if (send) return ok;
+    struct cmsghdr *c = CMSG_FIRSTHDR(&h);
+    size_t length = (m->op == FILE_CHANNEL ? 1 : 2)*sizeof(int);
+    bool want = rights && (m->op == START || m->op == ATTACH || m->op == FILE_CHANNEL);
+    if (!c) return ok && !want && !(h.msg_flags & MSG_CTRUNC);
+    if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS) return false;
+    if (!ok || !want || (h.msg_flags & MSG_CTRUNC) || c->cmsg_len != CMSG_LEN(length)) {
+        for (size_t i = 0; CMSG_LEN((i+1)*sizeof(int)) <= c->cmsg_len; i++)
+            close(((int *)CMSG_DATA(c))[i]);
+        return false;
+    }
+    memcpy(rights, CMSG_DATA(c), length);
+    return true;
+}
+
+static inline bool header(int fd, struct message *m, bool send, int rights[2]) {
+    return machine_header(MACHINE_ABI, fd, m, send, rights);
+}

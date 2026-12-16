@@ -1,0 +1,49 @@
+Kotux changes on 2026-12-13, 2026-12-16
+Apply machine resource limits to CPU and memory setup.
+
+--- a/arch/ish/kernel/Makefile
++++ b/arch/ish/kernel/Makefile
+@@ -10,7 +10,7 @@
+ 
+ obj-y += syscalls_user.o irq_user.o time_user.o poll_user.o threads_user.o setup_user.o random_user.o
+ obj-y += terminal.o
+-obj-y += code.o
++obj-y += code.o resources.o
+ obj-y += setjmp.o
+ 
+ obj-$(CONFIG_EARLY_PRINTK) += early_printk.o
+--- a/arch/ish/kernel/setup.c
++++ b/arch/ish/kernel/setup.c
+@@ -13,7 +13,7 @@
+ 
+ char *empty_zero_page;
+ extern void *kotux_ram;
+-extern const unsigned long kotux_ram_size;
++extern unsigned long kotux_ram_bytes(void);
+ 
+ void __init setup_arch(char **cmdline_p)
+ {
+@@ -23,7 +23,7 @@
+ 	*cmdline_p = boot_command_line;
+ 	parse_early_param();
+ 
+-	ish_phys_size = kotux_ram_size;
++	ish_phys_size = kotux_ram_bytes();
+ 	ish_phys_base = (unsigned long)kotux_ram;
+ 	memblock_add(__pa(ish_phys_base), ish_phys_size);
+ 
+--- a/arch/ish/kernel/smp.c
++++ b/arch/ish/kernel/smp.c
+@@ -21,10 +21,9 @@
+ {
+ 	unsigned i;
+ 	int err;
+-	int num_threads = host_get_nproc();
+ 
+-	if (max_cpus > num_threads)
+-		max_cpus = num_threads;
++	/* The host chose the machine topology. Active host cores can change. */
++	max_cpus = min(max_cpus, nr_cpu_ids);
+ 	for (i = 0; i < max_cpus; i++)
+ 		set_cpu_present(i, true);
+ 

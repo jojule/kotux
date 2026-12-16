@@ -1,0 +1,11 @@
+# Changes
+
+## 1.0.0-dev · 2026-12-16
+
+- Linux 6.18.68 with a Darwin port based on arch/ish and ARM64 guest userspace.
+- Adapted iSH memory allocation, Mach-O linking and IPv4 listeners to the
+  Linux 6.18 tree. See [upstream sources and changes](AUTHORS).
+- Kotux Machine ABI 1.0 for virtual CPUs, guest memory and virtual devices.
+- Terminal and desktop channel profiles, virtual graphics, input, audio and files.
+- Local checkpoint format 7 with matched executable recovery.
+- Native build and boot probe, Swift extension and visionOS framework adapter.

@@ -1,0 +1,56 @@
+<!-- SPDX-License-Identifier: MIT -->
+<section class="hero wrap">
+  <div class="intro">
+    <p class="eyebrow"><span></span> Open source kernel</p>
+    <h1>Linux for<br>Apple devices<span>.</span></h1>
+    <p class="lead">Kotux brings the Linux kernel to iOS, iPadOS and visionOS. It runs as native code on Apple Silicon, inside a Darwin process.</p>
+    <div class="actions">
+      <a class="button" href="/docs/">Read the docs {{arrow}}</a>
+      <a class="quick" href="#quick-start">Quick start {{down}}</a>
+    </div>
+  </div>
+  <figure class="schematic">
+    <img src="/stack.svg" alt="Linux userspace above the Kotux Linux kernel, running on iOS, iPadOS or visionOS." width="600" height="490">
+  </figure>
+</section>
+<dl class="specs wrap">
+  <div><dt>Project version</dt><dd>{{version}}</dd></div>
+  <div><dt>Linux kernel</dt><dd>{{linux}}</dd></div>
+  <div><dt>Kotux Machine ABI</dt><dd>{{abi}}</dd></div>
+  <div><dt>Checkpoint format</dt><dd>{{checkpoint}}</dd></div>
+</dl>
+<section class="split wrap" id="quick-start">
+  <div>
+    <h2>Quick start</h2>
+    <p>Build the service on an Apple Silicon Mac with Xcode, Git, Python 3, LLVM 22 and GNU Make 4.</p>
+    <a class="textlink" href="/docs/building/">Build instructions {{arrow}}</a>
+  </div>
+  <div>
+    <div class="terminal">
+      <div class="term-title"><svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="m3 5 5 5-5 5m7 0h7"/></svg> macOS</div>
+      <pre><code><span>$</span> git clone {{repository}}.git
+<span>$</span> cd kotux
+<span>$</span> scripts/build.sh native
+<span>$</span> scripts/test.sh</code></pre>
+    </div>
+    <p class="note">To test a real boot, pass a disposable ARM64 ext4 image to <code>scripts/test.sh</code>. The probe stops at the first user instruction.</p>
+  </div>
+</section>
+<section class="split wrap" id="architecture">
+  <h2>How it works</h2>
+  <div>
+    <p>Linux schedules tasks and manages virtual memory. The host supplies a virtual CPU to run ARM64 guest applications and a root filesystem.</p>
+    <p><a href="/docs/machine-interface/">Kotux Machine ABI {{abi}}</a> is the documented interface for virtual CPUs, guest memory and virtual devices. The host and service share guest RAM and exchange registers and guest address translation requests through shared memory.</p>
+    <p>When a guest program makes a Linux ARM64 system call, the virtual CPU exits and Linux handles the call. A Unix socket carries machine control messages.</p>
+    <p>On iPhone and iPad, an app extension runs the kernel in a separate process. Apple Vision Pro support is experimental. On native visionOS, the kernel runs as a framework inside the host app’s process.</p>
+    <a class="textlink" href="/docs/architecture/">Explore the architecture {{arrow}}</a>
+  </div>
+</section>
+<section class="split wrap" id="about">
+  <h2>About Kotux</h2>
+  <div>
+    {{story}}
+    {{license}}
+    <p>Created by <a href="https://jole.fi/">Joonas Lehtinen</a>.</p>
+  </div>
+</section>

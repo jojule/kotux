@@ -1,0 +1,98 @@
+Kotux changes on 2026-12-14
+Track host writes and CPU stacks during incremental checkpoints.
+
+--- a/arch/ish/kernel/setup.c
++++ b/arch/ish/kernel/setup.c
+@@ -43,6 +43,8 @@
+ static void start_main(void *arg) {
++	extern void machine_cpu_stack(void);
+ 	/* The initial scheduler stack must survive replacement of the host
+ 	 * pthread. Darwin need not honor pthread_attr_setstack. */
+ 	unsigned long top = (unsigned long)task_stack_page(&init_task) + THREAD_SIZE;
++	machine_cpu_stack();
+ 	__set_current(arg);
+ 	init_task.thread.kernel_regs->jb_sp = top & ~15UL;
+--- a/arch/ish/kernel/irq_user.c
++++ b/arch/ish/kernel/irq_user.c
+@@ -95,5 +95,7 @@
+ void user_setup_thread(void)
+ {
++	extern void machine_cpu_stack(void);
+ 	sigset_t set;
++	machine_cpu_stack();
+ 	sigemptyset(&set);
+ 	sigaddset(&set, SIGPIPE);
+--- a/arch/ish/kernel/syscalls_user.c
++++ b/arch/ish/kernel/syscalls_user.c
+@@ -29,4 +29,7 @@
+ #include <user/fs.h>
+ 
++/* Darwin copyout may return EFAULT without taking a userspace fault. */
++extern void machine_ram_output(void *, size_t);
++
+ int err_map(int err)
+ {
+@@ -66,4 +69,5 @@
+ int host_pipe(int *r, int *w) {
+ 	int p[2];
++	machine_ram_output(p, sizeof(p));
+ 	int err = pipe(p);
+ 	if (err < 0)
+@@ -83,4 +87,5 @@
+ ssize_t host_read(int fd, void *data, size_t len)
+ {
++	machine_ram_output(data, len);
+ 	ssize_t res = read(fd, data, len);
+ 	if (res < 0)
+@@ -99,4 +104,5 @@
+ ssize_t host_pread(int fd, void *data, size_t len, off_t offset)
+ {
++	machine_ram_output(data, len);
+ 	ssize_t res = pread(fd, data, len, offset);
+ 	if (res < 0)
+@@ -108,4 +114,5 @@
+ {
+ 	struct stat stat;
++	machine_ram_output(&stat, sizeof(stat));
+ 	int err = fstat(fd, &stat);
+ 	if (err < 0)
+@@ -243,4 +250,5 @@
+ {
+ 	struct statvfs svfs;
++	machine_ram_output(&svfs, sizeof(svfs));
+ 	int err = fstatvfs(fd, &svfs);
+ 	if (err < 0)
+@@ -327,4 +335,9 @@
+ 		.msg_namelen = 128, /* TODO do better */
+ 	};
++	machine_ram_output(&msg, sizeof(msg));
++	if (name)
++		machine_ram_output(name, msg.msg_namelen);
++	for (size_t i = 0; i < iov_len; i++)
++		machine_ram_output(iov[i].base, iov[i].len);
+ 	ssize_t len = recvmsg(fd, &msg, flags);
+ 	if (len < 0)
+@@ -366,4 +379,5 @@
+ {
+ 	socklen_t len = name_len;
++	machine_ram_output(name, len);
+ 	int err = (type == GETNAME_PEER ? getpeername : getsockname)(fd, name, &len);
+ 	if (err < 0)
+@@ -377,4 +391,5 @@
+ 	int so_error;
+ 	socklen_t so_error_len = sizeof(so_error);
++	machine_ram_output(&so_error, sizeof(so_error));
+ 	int err = getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_error, &so_error_len);
+ 	if (err < 0)
+@@ -385,4 +400,5 @@
+ static int __host_getsockopt(int fd, int level, int opt, void *res, socklen_t len)
+ {
++	machine_ram_output(res, len);
+ 	int err = getsockopt(fd, level, opt, res, &len);
+ 	if (err < 0)
+@@ -477,4 +493,5 @@
+ {
+ 	struct winsize winsz;
++	machine_ram_output(&winsz, sizeof(winsz));
+ 	int err = ioctl(fd, TIOCGWINSZ, &winsz);
+ 	if (err < 0)

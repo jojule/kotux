@@ -1,0 +1,170 @@
+Kotux changes on 2026-12-13, 2026-12-16
+Coordinate UDP socket access and delivery.
+
+--- a/arch/ish/net/golp.c
++++ b/arch/ish/net/golp.c
+@@ -182,10 +182,15 @@
+ 	unsigned long flags;
+ 
+ 	/* Dance to ensure an irq will see either -1 or a valid fd */
++	if (sock->protocol == IPPROTO_UDP)
++		spin_lock_irqsave(&sock->lock, flags);
+ 	fd = sock->fd;
+ 	WRITE_ONCE(sock->fd, -1);
++	if (sock->protocol == IPPROTO_UDP)
++		spin_unlock_irqrestore(&sock->lock, flags);
+ 	smp_wmb();
+-	host_close(fd);
++	if (fd >= 0)
++		host_close(fd);
+ 	
+ 	spin_lock_irqsave(&sock_freelist_lock, flags);
+ 	list_add(&sock->freelink, &sock_freelist);
+--- a/arch/ish/net/golp.h
++++ b/arch/ish/net/golp.h
+@@ -24,7 +24,11 @@
+ 	int fd;
+ 	u8 protocol;
+ 	__be32 addr;
+-	__be32 remote_addr;
++	union {
++		__be32 remote_addr;
++		/* connect can replace addr with a guest-only source address. */
++		__be32 udp_bind_addr;
++	};
+ 	unsigned short port;
+ 	unsigned short remote_port;
+ 	struct fd_listener listener;
+--- a/arch/ish/net/golp_udp.c
++++ b/arch/ish/net/golp_udp.c
+@@ -36,18 +36,39 @@
+ 	if (sock < 0)
+ 		return sock;
+ 	err = host_set_so_reuseport(sock, 1);
+-	if (err < 0)
++	if (!err)
++		err = fd_set_nonblock(sock);
++	if (!err)
++		err = host_bind(sock, &sin, sizeof(sin));
++	if (err < 0) {
++		host_close(sock);
+ 		return err;
+-	err = host_bind(sock, &sin, sizeof(sin));
+-	if (err < 0)
+-		return err;
++	}
+ 	return sock;
+ }
+ 
++/* The guest still owns the port after the host revokes a descriptor.
++ * Keep the listener alive for queued events and rebind on the next send. */
++static int udp_open(struct golp_socket *sock)
++{
++	int err;
++
++	sock->fd = open_udp_socket(sock->udp_bind_addr, sock->port);
++	if (sock->fd < 0)
++		return sock->fd;
++	err = fd_listen(sock->fd, POLLIN, &sock->listener);
++	if (err < 0) {
++		host_close(sock->fd);
++		sock->fd = -1;
++	}
++	return err;
++}
++
+ int golp_udp4_ip_listen(struct net_device *dev, __be32 address, unsigned short port)
+ {
+ 	struct golp_priv *priv = netdev_priv(dev);
+ 	struct golp_socket *sock;
++	int err;
+ 
+ 	spin_lock(&priv->sockets_lock);
+ 	sock = __udp_socket_lookup(dev, address, port);
+@@ -61,15 +82,15 @@
+ 		printk("golp: failed to kmalloc for port %d\n", port);
+ 		goto fail;
+ 	}
+-	sock->fd = open_udp_socket(address, port);
+-	if (sock->fd < 0) {
+-		printk("golp: failed to reserve port %d: %pe\n", port, ERR_PTR(sock->fd));
++	sock->addr = address;
++	sock->port = port;
++	sock->udp_bind_addr = address;
++	err = udp_open(sock);
++	if (err < 0) {
++		printk("golp: failed to reserve port %d: %pe\n", port, ERR_PTR(err));
+ 		kfree(sock);
+ 		goto fail;
+ 	}
+-	sock->addr = address;
+-	sock->port = port;
+-	fd_listen(sock->fd, POLLIN, &sock->listener);
+ 	hash_add(priv->udp_hash, &sock->link, __udp_hash(dev, address, port));
+ out:
+ 	spin_unlock(&priv->sockets_lock);
+@@ -118,6 +139,7 @@
+ 	struct golp_socket *sock;
+ 	struct sockaddr_in addr;
+ 	struct user_iovec data;
++	unsigned long flags;
+ 	int err;
+ 
+ 	if (ip_transport_len(skb) < sizeof(*udp))
+@@ -140,7 +162,15 @@
+ 	addr.sin_port = udp->dest;
+ 	data.base = udp + 1;
+ 	data.len = ntohs(udp->len);
+-	err = host_sendmsg(sock->fd, &data, 1, &addr, sizeof(addr), 0);
++	spin_lock_irqsave(&sock->lock, flags);
++	err = sock->fd < 0 ? udp_open(sock) : 0;
++	if (!err)
++		err = host_sendmsg(sock->fd, &data, 1, &addr, sizeof(addr), 0);
++	if (err == -ENOTCONN && sock->fd >= 0) {
++		host_close(sock->fd);
++		sock->fd = -1;
++	}
++	spin_unlock_irqrestore(&sock->lock, flags);
+ 	golp_socket_put(sock);
+ 	if (err < 0)
+ 		return golp_drop_tx(dev, skb, "udp sendmsg failed: %pe", ERR_PTR(err));
+@@ -164,12 +194,24 @@
+ 		struct iphdr *ip;
+ 		struct udphdr *udp;
+ 
+-		rcv_len = host_recvmsg(sock->fd, &iov, 1, &addr, &addr_len, &rcv_flags, MSG_DONTWAIT);
+-		if (rcv_len == -EAGAIN)
+-			break;
++		spin_lock(&sock->lock);
++		if (sock->fd < 0) {
++			spin_unlock(&sock->lock);
++			return;
++		}
++		rcv_len = host_recvmsg(sock->fd, &iov, 1, &addr, &addr_len,
++				       &rcv_flags, MSG_DONTWAIT);
++		/* A revoked socket can stay readable forever. Retrying here
++		 * traps a CPU in the IRQ and prevents stop_machine from saving. */
++		if (rcv_len < 0 && rcv_len != -EAGAIN && rcv_len != -EINTR) {
++			host_close(sock->fd);
++			sock->fd = -1;
++		}
++		spin_unlock(&sock->lock);
+ 		if (rcv_len < 0) {
+-			golp_drop_rx(dev, "udp read failed: %pe", ERR_PTR(rcv_len));
+-			continue;
++			if (rcv_len != -EAGAIN && rcv_len != -EINTR)
++				golp_drop_rx(dev, "udp read failed: %pe", ERR_PTR(rcv_len));
++			return;
+ 		}
+ 
+ 		skb = netdev_alloc_skb(dev, rcv_len);
+@@ -196,7 +238,5 @@
+ void kotux_udp_rebind(struct golp_socket *sock, int pipe)
+ {
+ 	sock->listener.pipe = pipe;
+-	sock->fd = open_udp_socket(sock->addr, sock->port);
+-	if (sock->fd >= 0)
+-		fd_listen(sock->fd, POLLIN, &sock->listener);
+-}
++	udp_open(sock);
++}

@@ -1,0 +1,141 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Read from the kernel on each local boot, including on pre-terminal disks.
+export PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin HOME=/root TERM=linux
+mount -t proc proc /proc
+mount -t sysfs sys /sys
+mkdir -p /dev/pts /dev/shm /run
+mount -t devpts devpts /dev/pts -o gid=5,mode=620
+mount -t tmpfs tmpfs /dev/shm
+mount -t tmpfs tmpfs /run
+ln -sf /proc/self/fd /dev/fd
+# A disk may supply its own supervisor after the basic mounts.
+if [[ -x /etc/kotux/init ]]; then exec /etc/kotux/init; fi
+# Bootstrap Debian's unmodified genericcloud filesystem once. The host
+# always boots our own kernel and PID 1, so cloud-init and systemd never run.
+if [[ ! -e /etc/kotux-initialized && -d /etc/cloud ]] && ! id dev >/dev/null 2>&1; then
+    useradd -m -s /bin/bash dev || { echo 'Kotux initialization failed'; exec /bin/bash; }
+    echo kotux >/etc/hostname
+    echo '127.0.0.1 localhost kotux' >/etc/hosts
+    rm -f /etc/resolv.conf
+    echo 'nameserver 1.1.1.1' >/etc/resolv.conf
+    echo 'Acquire::CompressionTypes::Order { "gz"; };' >/etc/apt/apt.conf.d/99kotux-indexes
+    touch /etc/kotux-initialized
+fi
+# There is no udev. Give the terminal user only the virtual sound card.
+if [[ -c /dev/snd/controlC0 ]]; then
+    chown dev /dev/snd/{controlC0,pcmC0D0p,pcmC0D0c}
+    # Helpers launched with a clean environment still need the duplex plug.
+    # Probing dsnoop/dmix hints can itself start capture during discovery.
+    # ALSA loads conf.d before the user's asound.conf and ~/.asoundrc.
+    cat >/run/kotux-alsa.conf <<'ALSA'
+pcm.!default { type plug slave.pcm "hw:0,0" hint { show on description "Kotux Audio" } }
+defaults.namehint.!showall off
+defaults.namehint.!extended off
+defaults.namehint.!basic off
+ALSA
+    mkdir -p /etc/alsa/conf.d
+    if [[ ! -e /etc/alsa/conf.d/99-kotux.conf && ! -L /etc/alsa/conf.d/99-kotux.conf ]]; then
+        ln -s /run/kotux-alsa.conf /etc/alsa/conf.d/99-kotux.conf
+    fi
+fi
+# Only the desktop account can present. Applications live on the guest
+# disk. The supervisor never runs a guest-selected program as root.
+# The optional image packages use the media mailbox as the desktop user.
+# Leave it root-only on disks without the guest helper.
+if [[ -c /dev/kotux-services && -f /etc/kotux/media ]]; then
+    chown dev /dev/kotux-services
+fi
+if chown dev /dev/kotux-display && mkdir -p /run/kotux; then
+    cat >/run/kotux/launch <<'LAUNCH'
+#!/bin/bash
+set -eu
+[[ $(id -u) != 0 && ${1:-} =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]*$ ]] || exit 64
+target=/usr/local/lib/kotux/launchers/$1
+shift
+[[ -x "$target" ]] || { echo "Install the guest package for $target" >&2; exit 69; }
+exec "$target" "$@"
+LAUNCH
+    chmod 755 /run/kotux/launch
+fi
+hostname -F /etc/hostname || hostname kotux
+ip link set lo up
+
+# Apply the initial limits synchronously. Only the terminal supervisor and
+# its descendants enter the group. Keep shutdown and the controller outside.
+group=/sys/fs/cgroup/terminals
+apply_budget() {
+    local cpus=$1 high=$2
+    if (( high )); then high=$((high << 20)); else high=max; fi
+    echo "$cpus" >"$group/cpuset.cpus" && echo "$high" >"$group/memory.high"
+}
+if mount -t cgroup2 none /sys/fs/cgroup &&
+   echo '+cpuset +memory' >/sys/fs/cgroup/cgroup.subtree_control &&
+   mkdir "$group" && exec 8</dev/kotux-resources &&
+   read -r cpus high <&8 && apply_budget "$cpus" "$high"; then
+    (
+        while read -r cpus high; do
+            apply_budget "$cpus" "$high" || echo 'Could not update terminal limits' >&2
+        done
+    ) <&8 &
+else
+    # An older or customized disk may lack a working mount utility.
+    echo 'Adaptive limits unavailable, using boot limits' >&2
+    group=
+fi
+exec 8<&-
+
+# The app resolves grants for the current disk on each request.
+mkdir -p /mnt/ios
+mount -t iosfiles -o nosuid,nodev,noexec iosfiles /mnt/ios || echo 'Files unavailable' >&2
+
+# Identify the image by installed capabilities, independent of its volume
+# name. Only the app decides whether this device can start a desktop.
+if [[ -f /etc/kotux/desktop && -c /dev/kotux-display ]]; then
+    printf G >/dev/kotux-launch
+else
+    printf T >/dev/kotux-launch
+fi
+
+# A-I alone starts a root login. a-i opens a new dev terminal with an argv.
+# j-r are separate desktop PTYs. Never fall back to a shell on login exit.
+# No filename or user command is parsed as shell input by this supervisor.
+(
+    if [[ -n "$group" ]]; then
+        echo "$BASHPID" >"$group/cgroup.procs" || echo 'Could not limit terminal processes' >&2
+    fi
+    declare -A root_slots=([A]=0 [B]=1 [C]=2 [D]=3 [E]=4 [F]=5 [G]=6 [H]=7 [I]=8)
+    while IFS= read -r -N 1 request; do
+        args=()
+        if [[ "$request" == [a-r] ]]; then
+            while IFS= read -r -d '' arg && [[ -n "$arg" ]]; do args+=("$arg"); done
+        fi
+        (
+            case "$request" in
+                [0-8]) slot=$request; account=dev; home=/home/dev ;;
+                [a-i]) slot=${root_slots[${request^^}]}; account=dev; home=/home/dev ;;
+                [j-r]) printf -v code '%d' "'$request"; slot=$((code-97)); account=dev; home=/home/dev ;;
+                [A-I]) slot=${root_slots[$request]}; account=root; home=/root ;;
+                *) exit 1 ;;
+            esac
+            cd "$home" || cd /
+            if [[ "$request" == [j-r] ]]; then
+                (( ${#args[@]} )) || exit 1
+            elif (( ${#args[@]} )); then
+                args=(/bin/bash -c '"$@"; exec /bin/bash -il' kotux "${args[@]}")
+            else
+                args=(/bin/bash -il)
+            fi
+            setsid -c setpriv --reuid="$account" --regid="$account" --init-groups --reset-env \
+                env TERM=xterm-256color COLORTERM=truecolor "${args[@]}" \
+                <"/dev/ttyP$slot" >"/dev/ttyP$slot" 2>&1
+            if [[ "$request" == [j-r] ]]; then slot=$request; fi
+            printf '%s' "$slot" >/dev/kotux-launch
+        ) &
+    done </dev/kotux-launch
+) &
+echo 'Kotux console ready'
+cd /root
+while true; do
+    setsid -c /bin/bash -i </dev/tty1 >/dev/tty1 2>&1
+    sync
+done

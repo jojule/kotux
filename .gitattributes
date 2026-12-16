@@ -1,0 +1,2 @@
+# Upstream diff context may contain tabs and blank context lines.
+*.patch -whitespace

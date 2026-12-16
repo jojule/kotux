@@ -1,0 +1,67 @@
+Kotux licensing
+
+Kotux contains components distributed under different licenses. Keep each
+file's copyright, license and exception notices with that file. The
+following terms apply to original Kotux work.
+
+Component                                              License
+-----------------------------------------------------  ------------------
+Upstream Linux and iSH code                            Original licenses
+                                                       and exceptions
+Linux kernel with our modifications and drivers        GPL-2.0 WITH
+                                                       Linux-syscall-note
+Kernel service and checkpoint engine                   GPL-2.0-only
+Swift extension entry point                            GPL-2.0-only
+Public Kotux Machine ABI headers                       MIT
+IPC and synchronization helpers                         MIT
+Client integration library                             MIT
+Example clients                                        MIT
+Original documentation and protocol specification      MIT
+
+The service, Apple entry points, local supervisor and kernel build and
+packaging scripts use GPL-2.0-only. The MIT scope includes
+include/kotux/, client/, examples/, the README, original documentation
+and original Website/ code and artwork. Third-party fonts and build
+dependencies retain their own licenses.
+Tests and other files with SPDX identifiers use the terms marked there.
+Patches include upstream context and code adapted from Linux and iSH.
+Existing licenses, notices and exceptions continue to apply to those
+portions. See AUTHORS for their origins and the patch headers for dates.
+
+Linux system calls
+
+Our kernel modifications and drivers are distributed under the same
+COPYING terms as the pinned Linux kernel and iSH Linux port. Both state
+the kernel license as GPL-2.0 WITH Linux-syscall-note. The note covers
+user programs using kernel services through normal system calls,
+including calls to the modified kernel.
+
+Our individual driver implementations use GPL-2.0-only.
+Our GPLv2-only Linux user-space API (UAPI) headers explicitly carry
+GPL-2.0 WITH Linux-syscall-note. The separate Kotux Machine ABI headers
+are MIT-licensed.
+
+Interoperability through the Kotux Machine ABI
+
+For the original Kotux code in this release, we make the following
+clarification only to the extent we control the relevant copyrights.
+
+An independently written client that communicates with Kotux as a
+separate program through the documented Kotux Machine ABI makes normal
+use of Kotux. This includes implementing a virtual CPU, exchanging
+register state, sharing guest memory, requesting address translations
+and providing virtual devices. That interaction alone does not make
+the client a derivative work of Kotux. Such a client may be distributed
+under its own license alongside Kotux.
+
+This clarification does not cover copying GPL code into a client or
+linking a client with the kernel or service. It leaves the distribution
+terms for Kotux itself unchanged. It does not alter the Linux syscall
+note or grant rights on behalf of Linux, iSH or other third parties.
+
+License texts
+
+See LICENSES/GPL-2.0-only.txt, LICENSES/MIT.txt and
+LICENSES/Linux-syscall-note.txt. Consult COPYING, LICENSES and file
+headers in the pinned source archives for upstream terms. The MIT grant
+for the public interface does not relicense any kernel code.

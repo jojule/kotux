@@ -1,0 +1,8 @@
+Kotux changes on 2026-12-15
+Build the guest filesystem for host file grants.
+
+--- a/arch/ish/kernel/Makefile
++++ b/arch/ish/kernel/Makefile
+@@ -21 +21,2 @@
+ include arch/um/scripts/Makefile.rules
++obj-y += iosfs.o

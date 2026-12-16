@@ -1,0 +1,66 @@
+Kotux changes on 2026-12-12, 2026-12-16
+Relay host connections to the selected guest service.
+
+--- a/arch/ish/drivers/kotux_ssh.c
++++ b/arch/ish/drivers/kotux_ssh.c
+@@ -1,5 +1,5 @@
+ // SPDX-License-Identifier: GPL-2.0
+-/* Forward accepted host sockets to Linux loopback. Never parse SSH here. */
++/* Relay SSH and opt-in browser connections to guest loopback. */
+ #include <linux/init.h>
+ #include <linux/in.h>
+ #include <linux/net.h>
+@@ -12,7 +12,7 @@
+ extern void kotux_disconnect(int);
+ extern int kotux_receive(int, void *, size_t);
+ extern int kotux_send(int, const void *, size_t);
+-extern int kotux_listening(void);
++extern unsigned short kotux_destination(int);
+ 
+ struct buffer {
+ 	int length, offset;
+@@ -53,7 +53,6 @@
+ {
+ 	struct sockaddr_in addr = {
+ 		.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK),
+-		.sin_port = htons(2222),
+ 	};
+ 	unsigned long generation = (unsigned long)arg >> 32;
+ 	int fd = (int)(long)arg;
+@@ -61,7 +60,8 @@
+ 	struct buffer *buf = kcalloc(2, sizeof(*buf), GFP_KERNEL);
+ 	if (generation != incarnation || !buf || sock_create_kern(&init_net, AF_INET, SOCK_STREAM, IPPROTO_TCP, &sock))
+ 		goto done;
+-	if (kernel_connect(sock, (struct sockaddr *)&addr, sizeof(addr), 0))
++	addr.sin_port = htons(kotux_destination(fd));
++	if (!addr.sin_port || kernel_connect(sock, (struct sockaddr *)&addr, sizeof(addr), 0))
+ 		goto done;
+ 	while (incarnation == generation) {
+ 		int sent = pump(sock, fd, &buf[0], true);
+@@ -82,14 +82,14 @@
+ 
+ static int listener(void *arg)
+ {
+-	while (kotux_listening()) {
++	for (;;) {
+ 		int fd = kotux_accept();
+ 		if (fd < 0) {
+ 			schedule_timeout_interruptible(2);
+ 			continue;
+ 		}
+-		if (atomic_inc_return(&active) > 8 ||
+-		    IS_ERR(kthread_run(forward, (void *)((incarnation << 32) | (unsigned)fd), "ssh-relay"))) {
++		if (atomic_inc_return(&active) > 16 ||
++		    IS_ERR(kthread_run(forward, (void *)((incarnation << 32) | (unsigned)fd), "local-relay"))) {
+ 			atomic_dec(&active);
+ 			kotux_disconnect(fd);
+ 		}
+@@ -99,7 +99,6 @@
+ 
+ static int __init start_relay(void)
+ {
+-	if (!kotux_listening()) return 0;
+-	return PTR_ERR_OR_ZERO(kthread_run(listener, NULL, "ssh-listen"));
++	return PTR_ERR_OR_ZERO(kthread_run(listener, NULL, "local-listen"));
+ }
+ late_initcall(start_relay);
