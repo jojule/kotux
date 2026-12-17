@@ -16,18 +16,29 @@ service exits on peer EOF, including when a vCPU worker is waiting.
 
 ## iOS and iPadOS
 
-1. Add an ExtensionFoundation extension target containing
-   [KotuxService.swift](../apple/ios/KotuxService.swift). Use
-   [Service.h](../service/Service.h) as its bridging header. Give the
-   extension a bundle ID under the host ID.
-2. Define an app extension point with no UI in the host. Set
+Build or obtain the [unsigned extension](building.md#iphone-and-ipad-extensions)
+and its manifest for your platform. Use the matching public source revision
+for the headers, installer, entitlements, privacy manifest and plist.
+
+1. Add an ExtensionFoundation extension target with no sources or link
+   phase. Include [Extension.xcconfig](../apple/ios/Extension.xcconfig).
+   Set KOTUX_SOURCE to this repository and KOTUX_ARTIFACT_DIR to the
+   directory containing LinuxKernel and Kotux.json. For a profiling build
+   set KOTUX_PROFILE to YES in Debug only. Give the extension a bundle ID
+   under the host ID and the same marketing and build versions as the host.
+2. Add a Run Script phase that runs
+   `python3 -B "$KOTUX_SOURCE/apple/ios/artifact.py"` and writes
+   `$(TARGET_BUILD_DIR)/$(EXECUTABLE_PATH)`. Add
+   [PrivacyInfo.xcprivacy](../apple/ios/PrivacyInfo.xcprivacy) to the
+   extension's resources. Xcode generates the host-specific bundle metadata
+   and signs the copy. Verify its UUID against Kotux.json.
+3. Define an app extension point with no UI in the host. Set
    KOTUX_EXTENSION_POINT to its fully qualified identifier in the
    [extension Info.plist](../apple/Info.plist). Set KOTUX_APP_GROUP to a
    provisioned group in the [entitlements](../apple/Shared.entitlements)
    of both signed targets. Store disks and checkpoints in the shared
    container. Keep the service source and libraries in the extension.
-3. Apply the extension build settings and linker flags below. Embed and sign
-   the extension before reading its executable UUID for the host manifest.
+   Embed the signed extension in the host’s Extensions directory.
 4. Discover the extension by its bundle ID, launch an AppExtensionProcess,
    create an XPC connection and declare an Objective-C interface with
    `attach(_:reply:)` taking a FileHandle and an Int32 reply. Transfer the
@@ -37,34 +48,11 @@ service exits on peer EOF, including when a vCPU worker is waiting.
    termination before requesting a replacement. Drop worker translations
    and all old mappings on disconnect.
 
-Apply these settings to the extension target in both Debug and Release.
-
-```xcconfig
-ENABLE_DEBUG_DYLIB = NO
-DEAD_CODE_STRIPPING = NO
-APPLICATION_EXTENSION_API_ONLY = YES
-SKIP_INSTALL = YES
-```
-
-[Checkpoint startup](../service/checkpoint.c) looks for the kernel's
-writable sections in the extension executable, even on a cold boot.
-Keep those sections there when linking. Xcode can otherwise move code
-and data into a [separate debug library](https://developer.apple.com/documentation/xcode/understanding-build-product-layout-changes).
-If startup returns `ENOEXEC`, check the extension executable with
-`otool -l` for sections such as `__kotux_data`, `__kotux_bss` and
-`__percpu` in `__DATA`.
-
-Use the following linker flags, replacing DIR with the archive directory.
-
-```
--Wl,-force_load,DIR/kernel.a
--Wl,-force_load,DIR/libKotuxService.a
--Wl,-sectalign,__DATA,__percpu_first,1000
--Wl,-sectalign,__DATA,__tracepoints,20
--Wl,-u,_kotux_ram_map
-```
-
-The verification build uses `_kotux_ram_verify` as its guard instead.
+The [Kotux linker](../apple/ios/link.py) owns the kernel section layout,
+extension entry point and checkpoint guard. The embedding app must not
+relink or strip the executable. On launch a missing writable section can
+cause `ENOEXEC`. Check `__kotux_data`, `__kotux_bss` and `__percpu` with
+`otool -l`.
 
 ## Native visionOS
 
@@ -81,7 +69,7 @@ simulators also rejected the app-defined extension point.
 The native visionOS host links the kernel as an embedded dynamic
 framework. Add [Lifecycle.c](../apple/visionos/Lifecycle.c) to it
 and add `include/kotux` to the header search path. Set
-`DEAD_CODE_STRIPPING = NO`, use the service linker flags above and
+`DEAD_CODE_STRIPPING = NO`, use the force-load, guard and section alignment flags from the Kotux linker and
 export only `_machine_serve`. Call `machine_serve(fd)`
 on a serial background queue with a fresh socket pair. Use the framework
 UUID when matching saved state.

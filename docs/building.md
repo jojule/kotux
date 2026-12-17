@@ -29,6 +29,21 @@ full scan. `FAULT_TESTS=1 scripts/build.sh native` also produces separate
 fault and disconnected-socket test executables. These variants are for
 development. Build one variant of a given SDK at a time.
 
+## iPhone and iPad extensions
+
+Run `scripts/build.sh device` for a phone or tablet, or `scripts/build.sh ios`
+for the simulator. These commands also compile the Swift entry point and
+link the complete ARM64 ExtensionFoundation executable. No parent application,
+developer account or signing key is needed. Use a clean Git checkout or an
+extracted source release carrying the original `.revision`.
+
+The two files in `.build/device/extension/` (or `.build/ios/extension/`)
+travel together. `LinuxKernel` is unsigned. `Kotux.json` records its SHA-256,
+Mach-O UUID, platform, profile mode, version, commit, Linux release and wire
+ABI. Local edits to a Git checkout mark the commit dirty. Keep the matching
+`LinuxKernel.appex.dSYM` in the parent directory with the private build
+records. See [embedding](embedding.md) for signing and installation.
+
 ## Source inputs
 
 The first build fetches the release in [kernel/release](../kernel/release)

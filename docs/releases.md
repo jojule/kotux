@@ -52,5 +52,17 @@ published branch.
    manifest and any additional source or build instructions required by
    that distribution. The source manifest alone cannot name a future
    binary. Keep the exact executable, matching symbols and source together.
-4. After review, tag the tested commit and make the matching source and
+4. For iOS, keep the exact unsigned extension pair and its matching dSYM.
+   A GitHub Release can carry the pair as a single archive together with
+   the source archive and source manifest. For example, from a clean build:
+
+   ```sh
+   name=kotux-$(cat VERSION)-$(git rev-parse --short=12 HEAD)-iphoneos
+   tar -czf "dist/$name.tar.gz" -C .build/device/extension LinuxKernel Kotux.json
+   shasum -a 256 "dist/$name.tar.gz" > "dist/$name.tar.gz.sha256"
+   ```
+
+   Keep signing assets and app-specific data outside the release. Verify
+   the package checksum from a trusted source before importing a binary.
+5. After review, tag the tested commit and make the matching source and
    notices available with the release. A development build is not a tag.

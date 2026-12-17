@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Package a clean Git commit with the two verified offline build inputs."""
 import gzip
+import io
 import hashlib
 import json
 import os
@@ -51,6 +52,11 @@ with tempfile.TemporaryDirectory(dir=dest) as tmp:
     subprocess.run(["git", "archive", "--format=tar", "--prefix=" + prefix + "/",
                     "-o", raw, commit], check=True)
     with tarfile.open(raw, "a") as tar:
+        revision = tarfile.TarInfo(prefix + "/.revision")
+        content = (commit + "\n").encode()
+        revision.size = len(content)
+        revision.mtime = epoch
+        tar.addfile(revision, io.BytesIO(content))
         for path in inputs:
             item = tarfile.TarInfo(f"{prefix}/{path}")
             item.size = path.stat().st_size

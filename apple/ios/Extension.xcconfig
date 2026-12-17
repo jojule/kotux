@@ -1,0 +1,14 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Settings for the embedding app's signing target. The binary is already linked.
+PRODUCT_NAME = LinuxKernel
+INFOPLIST_FILE = $(KOTUX_SOURCE)/apple/Info.plist
+CODE_SIGN_ENTITLEMENTS[sdk=iphoneos*] = $(KOTUX_SOURCE)/apple/Shared.entitlements
+SUPPORTED_PLATFORMS = iphoneos iphonesimulator
+ARCHS = arm64
+IPHONEOS_DEPLOYMENT_TARGET = 26.0
+APPLICATION_EXTENSION_API_ONLY = YES
+SKIP_INSTALL = YES
+ENABLE_DEBUG_DYLIB = NO
+STRIP_INSTALLED_PRODUCT = NO
+COPY_PHASE_STRIP = NO
+DEBUG_INFORMATION_FORMAT = dwarf
