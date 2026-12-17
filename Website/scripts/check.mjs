@@ -11,6 +11,10 @@ const filename = path => 'dist' + path + (path.endsWith('/') ? 'index.html' : ''
 const read = file => readFileSync(file, 'utf8')
 const sitemap = read('dist/sitemap.xml')
 const home = read('dist/index.html')
+const widget = '<script defer src="https://cdn.stand.chat/widget/stand.js" data-stand-id="a0a46ab8-43bb-4613-8861-aa118c11da39"></script>'
+const headers = read('dist/_headers')
+assert(headers.includes('script-src https://cdn.stand.chat/widget/;'))
+assert(headers.includes('connect-src https://api.stand.chat wss://api.stand.chat;'))
 const repository = 'https://github.com/jojule/kotux'
 const sourceRoot = repository + '/blob/main/'
 assert(home.includes('<pre><code><span>$</span> git clone ' + repository + '.git\n<span>$</span> cd kotux\n'))
@@ -39,7 +43,9 @@ for (const path of paths) {
   assert(html.includes('octicon-mark-github'), path)
   assert(html.includes(`<a href="${repository}/issues">GitHub Issues</a>`), path)
   assert.equal(html.match(/<h1\b/g)?.length, 1, path)
-  assert(!html.includes('{{') && !html.includes('<script'), path)
+  assert(!html.includes('{{'), path)
+  assert.equal(html.match(/<script\b/gi)?.length, 1, path)
+  assert(html.includes(widget), path)
   assert(html.includes('<meta name="author" content="Joonas Lehtinen">'), path)
   assert(html.includes('href="https://jole.fi/" rel="author">Joonas Lehtinen'), path)
   assert(html.includes(`rel="canonical" href="${origin}${path}"`), path)
@@ -66,4 +72,4 @@ for (const [, href] of read('dist/site.css').matchAll(/url\("([^"]+)"\)/g)) {
 for (const name of readdirSync('dist',{recursive:true})) {
   assert(!/\.(?:md|tar|gz|xz|a|c|h|sh|py|m?js)$/.test(name), name)
 }
-console.log(`Checked ${paths.length} pages, all guide sources, local links, assets and author credit`)
+console.log(`Checked ${paths.length} pages, all guide sources, local links, assets, Stand widget and author credit`)

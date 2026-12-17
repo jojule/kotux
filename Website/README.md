@@ -25,7 +25,19 @@ static HTML, with the order and summaries in [the catalog](src/catalog.mjs).
 Links between guides and to the license stay on kotux.org. Relative links
 to source files point to [the main branch on GitHub](https://github.com/jojule/kotux/tree/main).
 The build checks each file locally without copying it into the website.
-The website needs no running service, remote fonts or client JavaScript.
+The documentation and navigation work without JavaScript.
+
+## Stand Chat
+
+The [shared layout](src/layout.html) loads the deferred Stand widget on every
+page. Stand checks the current page URL for an available responder. The
+[site headers](public/_headers) allow the widget scripts, API, WebSocket,
+avatar images and styles. The widget loads PT Sans through Google Fonts.
+The site's own fonts are served locally.
+
+[knowledge-base.md](knowledge-base.md) is the public help reference for
+Stand. Keep it in sync with the documented release. The static site build
+does not upload the file to Stand or copy it into `dist/`.
 
 ## Cloudflare Workers Static Assets
 
