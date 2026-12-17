@@ -66,6 +66,12 @@ in the message values.
    and rejects invalid names with `EINVAL`. Leave it empty for the default.
    The field occupies previously unused padding. Older clients leave it
    zeroed and clients must skip it on services without the feature.
+   With `KOTUX_FEATURE_MANUAL_SNAPSHOTS`, the client may atomically store
+   1 in `control->manual_snapshots` before acknowledging or while running.
+   This disables periodic checkpoints until the client stores 0 (the
+   default). A checkpoint already in progress can finish. Explicit saves,
+   suspension and memory pressure requests still run. The setting belongs
+   to the live connection and must be reapplied on each attachment.
 3. Initialize vCPU workers before acknowledging. Send `ATTACH` without
    descriptors or a body, with an errno or zero in `value[0]`,
    `KOTUX_ACCEPT` in `value[1]` and the selected subset of services in

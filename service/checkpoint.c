@@ -1049,6 +1049,7 @@ int kotux_requested(void) {
     kotux_expire_session();
     if (kotux_state == 3) return 0;
     if (request) return 1;
+    if (machine_manual_snapshots()) return 0;
 #ifdef KOTUX_TESTING
     // Keep the exact crash-injection generation deterministic during full audits.
     if (getenv("KOTUX_MANUAL_ONLY")) return 0;

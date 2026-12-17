@@ -33,6 +33,10 @@ void emu_mmu_destroy(struct emu_mm *m) {}
 void emu_finish_fork(struct emu *e) {}
 void emu_destroy(struct emu *e) {}
 
+bool machine_manual_snapshots(void) {
+    return server_machine && atomic_load_explicit(&server_machine->manual_snapshots, memory_order_relaxed);
+}
+
 uint64_t machine_instructions(void) {
     uint64_t total = 0;
     if (server_machine)

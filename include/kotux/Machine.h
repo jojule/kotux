@@ -16,7 +16,9 @@
 #define KOTUX_FEATURE_DESKTOP (1ULL << 0)
 #define KOTUX_FEATURE_DUPLEX (1ULL << 1)
 #define KOTUX_FEATURE_INITIAL_HOSTNAME (1ULL << 2)
-#define KOTUX_FEATURES (KOTUX_FEATURE_DESKTOP | KOTUX_FEATURE_DUPLEX | KOTUX_FEATURE_INITIAL_HOSTNAME)
+#define KOTUX_FEATURE_MANUAL_SNAPSHOTS (1ULL << 3)
+#define KOTUX_FEATURES (KOTUX_FEATURE_DESKTOP | KOTUX_FEATURE_DUPLEX | KOTUX_FEATURE_INITIAL_HOSTNAME | \
+                        KOTUX_FEATURE_MANUAL_SNAPSHOTS)
 #define KOTUX_HOSTNAME_BYTES 64
 #define MACHINE_CPUS 6
 #define MACHINE_MAX_RAM (4ULL << 30)
@@ -54,6 +56,9 @@ struct machine {
     // In existing padding. With INITIAL_HOSTNAME the client may fill this
     // before acknowledging ATTACH. An empty string selects the default.
     char initial_hostname[KOTUX_HOSTNAME_BYTES];
+    // MANUAL_SNAPSHOTS lets the client disable timer-driven checkpoints.
+    // Zero keeps the default schedule. Explicit and lifecycle saves always run.
+    _Atomic uint32_t manual_snapshots;
     _Alignas(16384) unsigned char display[KOTUX_DISPLAY_BYTES];
 };
 _Static_assert(ATOMIC_LLONG_LOCK_FREE == 2 && ATOMIC_INT_LOCK_FREE == 2, "shared atomics");

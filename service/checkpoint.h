@@ -23,6 +23,7 @@ void machine_started(void);
 void machine_input(void);
 void machine_desktop_input(void);
 bool machine_audio_duplex(uint64_t now);
+bool machine_manual_snapshots(void);
 uint64_t machine_instructions(void);
 void machine_ram_output(void *data, size_t length);
 void machine_ram_translation(uint64_t offset);
