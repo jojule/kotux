@@ -10,12 +10,13 @@ mount -t tmpfs tmpfs /run
 ln -sf /proc/self/fd /dev/fd
 # A disk may supply its own supervisor after the basic mounts.
 if [[ -x /etc/kotux/init ]]; then exec /etc/kotux/init; fi
+initial_hostname=${1:-kotux}
 # Bootstrap Debian's unmodified genericcloud filesystem once. The host
 # always boots our own kernel and PID 1, so cloud-init and systemd never run.
 if [[ ! -e /etc/kotux-initialized && -d /etc/cloud ]] && ! id dev >/dev/null 2>&1; then
     useradd -m -s /bin/bash dev || { echo 'Kotux initialization failed'; exec /bin/bash; }
-    echo kotux >/etc/hostname
-    echo '127.0.0.1 localhost kotux' >/etc/hosts
+    printf '%s\n' "$initial_hostname" >/etc/hostname
+    printf '127.0.0.1 localhost %s\n' "$initial_hostname" >/etc/hosts
     rm -f /etc/resolv.conf
     echo 'nameserver 1.1.1.1' >/etc/resolv.conf
     echo 'Acquire::CompressionTypes::Order { "gz"; };' >/etc/apt/apt.conf.d/99kotux-indexes
@@ -57,7 +58,7 @@ exec "$target" "$@"
 LAUNCH
     chmod 755 /run/kotux/launch
 fi
-hostname -F /etc/hostname || hostname kotux
+hostname -F /etc/hostname || hostname "$initial_hostname"
 ip link set lo up
 
 # Apply the initial limits synchronously. Only the terminal supervisor and

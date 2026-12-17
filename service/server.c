@@ -17,7 +17,7 @@ uint64_t kotux_display_stage(uint64_t previous);
 int kotux_display_close(uint64_t revision);
 int kotux_display_input(uint64_t revision, unsigned type, unsigned a, unsigned b);
 static int connection;
-int attach_processors(const char *disk, int ram) {
+int attach_processors(const char *disk, int ram, char hostname[KOTUX_HOSTNAME_BYTES]) {
     char temp[PATH_MAX];
     if (snprintf(temp, sizeof temp, "%s.XXXXXX", disk) >= sizeof temp) return ENAMETOOLONG;
     int fd = mkstemp(temp);
@@ -37,6 +37,12 @@ int attach_processors(const char *disk, int ram) {
     if (!header(connection, &msg, true, (int[]){fd, ram}) ||
         !header(connection, &msg, false, NULL) || msg.op != ATTACH || msg.length) _exit(74);
     rc = msg.value[0];
+    // The fresh control mapping is zero-filled for clients without a name.
+    // Never read shared memory again after validating the private snapshot.
+    if (!rc) {
+        memcpy(hostname, m->initial_hostname, KOTUX_HOSTNAME_BYTES);
+        if (!kotux_valid_initial_hostname(hostname)) rc = EINVAL;
+    }
     // A v7 client predating services echoes the original offer unchanged.
     if (!rc && msg.value[1] == KOTUX_ACCEPT) {
         rc = msg.value[2] > KOTUX_SERVICES ? EINVAL : enable_services(msg.value[2]);

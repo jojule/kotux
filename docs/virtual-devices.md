@@ -12,11 +12,15 @@ the disk instead.
 
 **First boot can modify the guest disk.** When `/etc/cloud` exists as a
 directory and both the `dev` account and `/etc/kotux-initialized` are
-absent, the default supervisor creates `dev`, sets the hostname to
-`kotux`, overwrites `/etc/hosts`, replaces `/etc/resolv.conf` with a
+absent, the default supervisor creates `dev`, writes the
+[client's initial hostname](machine-interface.md#connection-and-startup)
+(default `kotux`) to `/etc/hostname` and the loopback entry in `/etc/hosts`,
+replaces `/etc/resolv.conf` with a
 single DNS server (`1.1.1.1`), configures APT to prefer gzip indexes and
 creates the marker. To preserve existing settings, provision `dev` or
 install your own executable `/etc/kotux/init` before starting the image.
+Later cold boots read the disk's `/etc/hostname` and use the initial name
+only if that fails. Resuming a checkpoint skips initialization entirely.
 
 The default supervisor reports readiness via `/dev/kotux-launch` and
 prints `Kotux console ready` on tty1. The supplied console descriptors

@@ -13,7 +13,22 @@ static void *mapping(int fd, size_t n) {
     assert(p != MAP_FAILED);
     return p;
 }
+static void check_hostname(void) {
+    assert(kotux_valid_initial_hostname(""));
+    assert(kotux_valid_initial_hostname("Demo-01"));
+    assert(!kotux_valid_initial_hostname("-demo"));
+    assert(!kotux_valid_initial_hostname("demo-"));
+    assert(!kotux_valid_initial_hostname("host.example"));
+    assert(!kotux_valid_initial_hostname("host init=/bin/sh"));
+    assert(!kotux_valid_initial_hostname("host\nother"));
+    char name[KOTUX_HOSTNAME_BYTES];
+    memset(name, 'a', sizeof name);
+    assert(!kotux_valid_initial_hostname(name));
+    name[sizeof name - 1] = 0;
+    assert(kotux_valid_initial_hostname(name));
+}
 int main(void) {
+    check_hostname();
     int s[2], fds[2];
     assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, s));
     int pid = fork();

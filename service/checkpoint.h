@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #pragma once
 #include "resources.h"
+#include "Machine.h"
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -14,7 +15,7 @@ extern _Atomic double machine_progress;
 extern int kotux_resume_kernel(long delta);
 
 int machine_ram_fd(void);
-int attach_processors(const char *disk, int ram);
+int attach_processors(const char *disk, int ram, char hostname[KOTUX_HOSTNAME_BYTES]);
 int machine_prepare(const char *disk, const char *key, bool *resume, long *delta);
 void machine_release(void);
 int machine_halted(void);

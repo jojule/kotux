@@ -54,7 +54,8 @@ int kotux_start_device(const char *disk, const char *key, uint16_t port, int inp
     bool resume = false;
     long delta = 0;
     if (machine_prepare(disk, key, &resume, &delta)) goto failure;
-    int error = attach_processors(disk, machine_ram_fd());
+    char hostname[KOTUX_HOSTNAME_BYTES];
+    int error = attach_processors(disk, machine_ram_fd(), hostname);
     if (error) { errno = error; goto failure; }
     if (resume) {
         if (kotux_resume_kernel(delta)) { errno = EAGAIN; goto failure; }
@@ -62,8 +63,8 @@ int kotux_start_device(const char *disk, const char *key, uint16_t port, int inp
     }
     if (!port && !*key)
         snprintf(boot_command_line, 512,
-                 "maxcpus=%u root=/dev/ivd0 rw ivd.file0=Debian init=/bin/bash -- /dev/kotux-init",
-                 machine_profile.max_cpus);
+                 "maxcpus=%u root=/dev/ivd0 rw ivd.file0=Debian init=/bin/bash -- /dev/kotux-init %s",
+                 machine_profile.max_cpus, hostname);
     else snprintf(boot_command_line, 512,
              "maxcpus=%u root=/dev/ivd0 rw init=/sbin/kotux-init ivd.file0=Debian kotuxkey=%s",
              machine_profile.max_cpus, key);

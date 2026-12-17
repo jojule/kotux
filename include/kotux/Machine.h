@@ -15,7 +15,9 @@
 #define KOTUX_ABI_VERSION ((KOTUX_ABI_MAJOR << 16) | KOTUX_ABI_MINOR)
 #define KOTUX_FEATURE_DESKTOP (1ULL << 0)
 #define KOTUX_FEATURE_DUPLEX (1ULL << 1)
-#define KOTUX_FEATURES (KOTUX_FEATURE_DESKTOP | KOTUX_FEATURE_DUPLEX)
+#define KOTUX_FEATURE_INITIAL_HOSTNAME (1ULL << 2)
+#define KOTUX_FEATURES (KOTUX_FEATURE_DESKTOP | KOTUX_FEATURE_DUPLEX | KOTUX_FEATURE_INITIAL_HOSTNAME)
+#define KOTUX_HOSTNAME_BYTES 64
 #define MACHINE_CPUS 6
 #define MACHINE_MAX_RAM (4ULL << 30)
 #define MACHINE_PAGE 4096
@@ -49,8 +51,22 @@ struct machine {
     // The client finishes copying before another request or a detach.
     _Atomic uint64_t display_revision;
     struct kotux_display_damage damage;
+    // In existing padding. With INITIAL_HOSTNAME the client may fill this
+    // before acknowledging ATTACH. An empty string selects the default.
+    char initial_hostname[KOTUX_HOSTNAME_BYTES];
     _Alignas(16384) unsigned char display[KOTUX_DISPLAY_BYTES];
 };
 _Static_assert(ATOMIC_LLONG_LOCK_FREE == 2 && ATOMIC_INT_LOCK_FREE == 2, "shared atomics");
+// One ASCII DNS label, or empty. Check a private copy of the shared field.
+static inline int kotux_valid_initial_hostname(const char *name) {
+    for (unsigned i = 0; i < KOTUX_HOSTNAME_BYTES; ++i) {
+        unsigned char c = name[i];
+        if (!c) return !i || name[i - 1] != '-';
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9') || (i && c == '-')) continue;
+        return 0;
+    }
+    return 0;
+}
 #define MACHINE_BYTES (16384 + KOTUX_DISPLAY_BYTES)
 _Static_assert(sizeof(struct machine) <= MACHINE_BYTES, "control mapping overflow");

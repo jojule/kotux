@@ -58,6 +58,14 @@ in the message values.
    version and ignore unknown feature bits.
    Desktop channels and duplex activity tracking are independent of the
    services selected by the client.
+   When the service offers `KOTUX_FEATURE_INITIAL_HOSTNAME`, the client
+   can write one NUL-terminated ASCII DNS label to
+   `control->initial_hostname` before acknowledging (in the C client's
+   `ready` callback, for example). Use 1–63 letters, digits or hyphens
+   with no leading or trailing hyphen. The service copies the field once
+   and rejects invalid names with `EINVAL`. Leave it empty for the default.
+   The field occupies previously unused padding. Older clients leave it
+   zeroed and clients must skip it on services without the feature.
 3. Initialize vCPU workers before acknowledging. Send `ATTACH` without
    descriptors or a body, with an errno or zero in `value[0]`,
    `KOTUX_ACCEPT` in `value[1]` and the selected subset of services in
