@@ -13,8 +13,11 @@ const sitemap = read('dist/sitemap.xml')
 const home = read('dist/index.html')
 const widget = '<script defer src="https://cdn.stand.chat/widget/stand.js" data-stand-id="a0a46ab8-43bb-4613-8861-aa118c11da39"></script>'
 const headers = read('dist/_headers')
-assert(headers.includes('script-src https://cdn.stand.chat/widget/;'))
-assert(headers.includes('connect-src https://api.stand.chat wss://api.stand.chat;'))
+// Cloudflare injects the versioned beacon at the edge, after static checks.
+const policy = headers.match(/^ +Content-Security-Policy: (.+)$/m)[1].split(';').map(rule => rule.trim())
+assert(policy.includes('script-src https://cdn.stand.chat/widget/ ' +
+  'https://static.cloudflareinsights.com/beacon.min.js https://static.cloudflareinsights.com/beacon.min.js/'))
+assert(policy.includes('connect-src https://api.stand.chat wss://api.stand.chat https://kotux.org/cdn-cgi/rum'))
 const repository = 'https://github.com/jojule/kotux'
 const sourceRoot = repository + '/blob/main/'
 assert(home.includes('<pre><code><span>$</span> git clone ' + repository + '.git\n<span>$</span> cd kotux\n'))
@@ -72,4 +75,4 @@ for (const [, href] of read('dist/site.css').matchAll(/url\("([^"]+)"\)/g)) {
 for (const name of readdirSync('dist',{recursive:true})) {
   assert(!/\.(?:md|tar|gz|xz|a|c|h|sh|py|m?js)$/.test(name), name)
 }
-console.log(`Checked ${paths.length} pages, all guide sources, local links, assets, Stand widget and author credit`)
+console.log(`Checked ${paths.length} pages, all guide sources, local links, assets, Stand widget, analytics policy and author credit`)

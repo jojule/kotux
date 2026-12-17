@@ -1,4 +1,4 @@
 /*
   X-Content-Type-Options: nosniff
   Referrer-Policy: strict-origin-when-cross-origin
-  Content-Security-Policy: default-src 'none'; script-src https://cdn.stand.chat/widget/; connect-src https://api.stand.chat wss://api.stand.chat; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com/css2; font-src 'self' https://fonts.gstatic.com/s/ptsans/; img-src 'self' data: https://api.stand.chat https://cdn.stand.chat; base-uri 'none'; frame-ancestors 'none'; form-action 'none'
+  Content-Security-Policy: default-src 'none'; script-src https://cdn.stand.chat/widget/ https://static.cloudflareinsights.com/beacon.min.js https://static.cloudflareinsights.com/beacon.min.js/; connect-src https://api.stand.chat wss://api.stand.chat https://kotux.org/cdn-cgi/rum; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com/css2; font-src 'self' https://fonts.gstatic.com/s/ptsans/; img-src 'self' data: https://api.stand.chat https://cdn.stand.chat; base-uri 'none'; frame-ancestors 'none'; form-action 'none'

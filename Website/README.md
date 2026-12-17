@@ -39,6 +39,14 @@ The site's own fonts are served locally.
 Stand. Keep it in sync with the documented release. The static site build
 does not upload the file to Stand or copy it into `dist/`.
 
+## Cloudflare Web Analytics
+
+Cloudflare injects the beacon when serving the site. The content security
+policy allows both the plain and versioned paths for `beacon.min.js` on
+`static.cloudflareinsights.com`. After deployment, check the browser network
+panel for a successful script load and a POST to `https://kotux.org/cdn-cgi/rum`.
+The static HTML needs no additional analytics tag.
+
 ## Cloudflare Workers Static Assets
 
 The [configuration](wrangler.jsonc) serves only `Website/dist/` at the apex
