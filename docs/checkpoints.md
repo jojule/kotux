@@ -23,6 +23,19 @@ cloning, durable synchronization, locking and atomic replacement.
    since that cut can be lost. Never start a cold boot over an ambiguous
    or unverified checkpoint. Preserve the original and work on a copy.
 
+During continuous two-way audio, automatic saves resume after 30 seconds
+since the last cut. Stop or expiry allows a save on the next eligible poll.
+Manual-only mode, writer backoff and minimum spacing still apply. An
+explicit save or suspend bypasses audio deferral. This bounds deferral,
+not time to publication. A busy CPU can still delay the barrier.
+
+For each completed attempt, CAPTURE_WAIT_MS measures the time from the
+first explicit request or the automatic decision to the capture barrier.
+It includes time queued behind a writer, filesystem sync and CPU rendezvous.
+PAUSE_MS and DURATION both start at the barrier. Add CAPTURE_WAIT_MS to
+DURATION for request-to-finish latency. Check LAST_ERROR before treating
+the generation as durable.
+
 The record contains native kernel state. Its address relocation relies on
 classification of pointers in the saved image. It is not portable across
 arbitrary builds or safe to deserialize from untrusted sources. Local

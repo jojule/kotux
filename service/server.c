@@ -130,6 +130,7 @@ static bool dispatch(struct message *m, int fds[2]) {
         case SAVED: result = kotux_saved_at(); break;
         case CHANGED: result = kotux_changed(); break;
         case DURATION: result = kotux_duration(); break;
+        case CAPTURE_WAIT_MS: result = kotux_capture_wait_ms(); break;
         case PAUSE_MS: result = kotux_pause_ms(); break;
         case RESIDENT: result = kotux_resident(); break;
         case LAST_ERROR: result = kotux_last_error(); break;

@@ -98,6 +98,7 @@ feature words. Only enable features that it actually offers.
 | QUIESCE | none | Zero. Pause networking and request background suspension. |
 | CANCEL / CONTINUE | none | Errno from canceling an unclaimed quiesce or continuing a parked machine |
 | GENERATION / SAVED / CHANGED | none | Generation, Unix capture time in seconds, or number of changed 4 KiB RAM pages |
+| CAPTURE_WAIT_MS | Requires the KOTUX_FEATURE_CAPTURE_WAIT offer | Last save’s wait in ms from request to all CPUs parked, including scheduling and sync |
 | DURATION / PAUSE_MS / RESIDENT | none | Save time in ms, frozen time in ms, or resident guest RAM in bytes |
 | PROGRESS / LAST_ERROR | none | IEEE 754 double bits (fraction, negative when unmeasured) or last errno |
 | EXPORT | `struct paths` | Errno from exporting a suspended checkpoint |

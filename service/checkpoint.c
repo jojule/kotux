@@ -90,7 +90,21 @@ static pthread_mutex_t irq = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t transaction = PTHREAD_MUTEX_INITIALIZER;
 // Higher priority requests take precedence over a concurrent periodic save.
 enum { SAVE = 1, SUSPEND, QUIESCE };
-static atomic_int request, lastError;
+// A single exchange claims both the highest priority and the original
+// enqueue time. Uptime is in ns, so reserve its low two bits for priority.
+#define REQUEST_OP(value) ((int)((value) & 3))
+#define REQUEST_TIME(value) ((value) & ~UINT64_C(3))
+static atomic_uint_fast64_t request, capture_wait_ms;
+static atomic_int lastError;
+static bool duplex_since_cut;
+
+static void queue_request(int op) {
+    uint_fast64_t old = atomic_load(&request);
+    while (op > REQUEST_OP(old)) {
+        uint_fast64_t next = REQUEST_TIME(old ? old : RAW_NOW()) | op;
+        if (atomic_compare_exchange_weak(&request, &old, next)) break;
+    }
+}
 static pthread_cond_t resumed = PTHREAD_COND_INITIALIZER;
 static pthread_mutex_t sleeping = PTHREAD_MUTEX_INITIALIZER;
 static atomic_uint_fast64_t committed, saved_at, changed, duration, pause_ms, clock_offset;
@@ -115,6 +129,7 @@ static bool cpu_active(void) {
 static void reset_schedule(void) {
     atomic_store(&desktop_input, 0);
     store.activity = machine_instructions();
+    duplex_since_cut = false;
     store.last_cut = RAW_NOW();
     store.deadline = store.last_cut + SECOND;
     store.idle = 4;
@@ -860,7 +875,7 @@ void machine_reset_checkpoint(void) {
     memset(&store, 0, sizeof store);
     store.lock = store.ram = -1;
     request = lastError = 0;
-    clock_offset = changed = duration = pause_ms = 0;
+    clock_offset = changed = duration = pause_ms = capture_wait_ms = 0;
     ready = retiring = pressure = input_pending = false;
     kotux_state = 0;
 }
@@ -957,7 +972,7 @@ void machine_finish_checkpoint(void) {
 #endif
 
 struct save_job {
-    uint64_t start;
+    uint64_t start, wait;
     int operation;
     bool background;
 };
@@ -969,6 +984,7 @@ static void *save_worker(void *arg) {
     uint64_t finish = RAW_NOW();
     if (!job.background && !error) reclaim();
     uint64_t cut = job.background && released ? release_time : finish;
+    atomic_store(&capture_wait_ms, job.wait / 1000000);
     atomic_store(&pause_ms, (cut - job.start) / 1000000);
     atomic_store(&duration, (finish - job.start) / 1000000);
     atomic_store(&lastError, error);
@@ -1013,11 +1029,12 @@ void kotux_quiesce(void) {
     kotux_pause_network();
     // A writer can move from saving to running between two loads.
     int state = atomic_load(&kotux_state);
-    if (state == 1 || state == 3) atomic_store(&request, QUIESCE);
+    if (state == 1 || state == 3) queue_request(QUIESCE);
 }
 int kotux_cancel_quiesce(void) {
-    int pending = QUIESCE;
-    if (kotux_state != 1 || !atomic_compare_exchange_strong(&request, &pending, 0))
+    uint_fast64_t pending = atomic_load(&request);
+    if (kotux_state != 1 || REQUEST_OP(pending) != QUIESCE ||
+        !atomic_compare_exchange_strong(&request, &pending, 0))
         return EBUSY;
     if (kotux_open_network()) {
         int error = errno;
@@ -1054,15 +1071,23 @@ int kotux_requested(void) {
     // Keep the exact crash-injection generation deterministic during full audits.
     if (getenv("KOTUX_MANUAL_ONLY")) return 0;
 #endif
+    bool duplex = machine_audio_duplex(last_poll);
+    duplex_since_cut |= duplex;
     if (last_poll < store.deadline || last_poll < store.last_cut + SECOND) return 0;
-    // Explicit requests above bypass this gate, including manual and lifecycle saves.
-    if (!pressure && (machine_audio_duplex(last_poll) ||
-        desktop_save_deferred(last_poll, store.last_cut, atomic_load(&desktop_input)))) return 0;
+    // Explicit requests bypass this gate. Save on the first eligible poll
+    // after a call, including abandoned streams whose periods expired.
+    if (duplex_since_cut) return !duplex_save_deferred(last_poll, store.last_cut, duplex);
+    if (!pressure && desktop_save_deferred(last_poll, store.last_cut, atomic_load(&desktop_input))) return 0;
     return input_pending || cpu_active() || last_poll >= store.last_cut + store.idle * SECOND;
 }
 int kotux_capture(void) {
-    uint64_t start = RAW_NOW();
-    int operation = atomic_exchange(&request, 0);
+    uint64_t pending = atomic_exchange(&request, 0);
+    uint64_t start = RAW_NOW(), queued = atomic_load(&last_poll);
+    // A manual save may have arrived after the periodic decision, or while
+    // a previous writer was publishing. Count from the earlier request.
+    if (pending && REQUEST_TIME(pending) < queued) queued = REQUEST_TIME(pending);
+    int operation = REQUEST_OP(pending);
+    duplex_since_cut = machine_audio_duplex(start);
     atomic_store(&kotux_state, 3);
     bool busy = atomic_exchange(&input_pending, false) || cpu_active();
     store.activity = machine_instructions();
@@ -1071,7 +1096,7 @@ int kotux_capture(void) {
     else if (store.idle < 10) store.idle += 2;
     pthread_mutex_lock(&irq);
     pthread_t writer;
-    struct save_job job = {start, operation, operation < SUSPEND && !pressure};
+    struct save_job job = {start, start - queued, operation, operation < SUSPEND && !pressure};
     released = false;
     int error = pthread_create(&writer, NULL, save_worker, &job);
     if (!error && job.background) {
@@ -1088,7 +1113,7 @@ int kotux_capture(void) {
     else lastError = error;
     pthread_mutex_unlock(&irq);
     // A shutdown requested during this save can use the same frozen state.
-    if (request == QUIESCE) operation = atomic_exchange(&request, 0);
+    if (REQUEST_OP(request) == QUIESCE) operation = REQUEST_OP(atomic_exchange(&request, 0));
     if (operation || lastError)
         note(lastError ? "save failed, retaining" : "saved", committed, lastError);
     bool pause = operation == QUIESCE || (operation == SUSPEND && !lastError);
@@ -1124,10 +1149,7 @@ void kotux_woke(void) {
 void kotux_request(int pause) {
     int op = pause ? SUSPEND : SAVE;
     int state = atomic_load(&kotux_state);
-    if (state == 1 || state == 3) {
-        int old = atomic_load(&request);
-        while (op > old && !atomic_compare_exchange_weak(&request, &old, op)) {}
-    }
+    if (state == 1 || state == 3) queue_request(op);
 }
 int kotux_continue(void) {
 #ifdef KOTUX_TESTING
@@ -1151,12 +1173,13 @@ int kotux_continue(void) {
 void kotux_pressure(void) { machine_pressure(); pressure = true; kotux_request(0); }
 double kotux_progress(void) {
     // A queued suspension may still be waiting on an unrelated autosave.
-    return request == QUIESCE ? -1 : machine_progress;
+    return REQUEST_OP(request) == QUIESCE ? -1 : machine_progress;
 }
 uint64_t kotux_generation(void) { return committed; }
 uint64_t kotux_saved_at(void) { return saved_at; }
 uint64_t kotux_changed(void) { return changed; }
 uint64_t kotux_duration(void) { return duration; }
+uint64_t kotux_capture_wait_ms(void) { return capture_wait_ms; }
 uint64_t kotux_pause_ms(void) { return pause_ms; }
 int kotux_last_error(void) { return lastError; }
 uint64_t kotux_resident(void) {

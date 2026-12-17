@@ -56,5 +56,10 @@ int main(void) {
     assert(desktop_save_deferred(1500000000, 0, 1400000000));
     assert(!desktop_save_deferred(2050000000, 0, 1400000000));
     assert(!desktop_save_deferred(3000000000, 0, 2900000000));
+    const uint64_t cut = 1234567890, limit = cut + 30000000000ULL;
+    assert(duplex_save_deferred(limit - 1, cut, true));
+    assert(!duplex_save_deferred(limit, cut, true));
+    assert(!duplex_save_deferred(limit + 1, cut, true));
+    assert(!duplex_save_deferred(cut + 1, cut, false));
     assert(!enable_services(0));
 }

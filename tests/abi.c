@@ -23,5 +23,5 @@ _Static_assert(KOTUX_TERMINALS == 9 && KOTUX_CHANNELS == 18 && KOTUX_DESKTOP_LOG
                "channel bands");
 _Static_assert(KOTUX_AUDIO == 8 && KOTUX_MEDIA == 4 && KOTUX_AUDIO_RATE == 48000 &&
                KOTUX_AUDIO_MIN_BYTES == 1920 && KOTUX_AUDIO_MAX_BYTES == 15360, "PCM");
-_Static_assert(SERVICE_TAKE == 40 && FILE_CHANNEL == 44 && COMMAND == 45 && END_SESSION == 46,
+_Static_assert(SERVICE_TAKE == 40 && FILE_CHANNEL == 44 && COMMAND == 45 && END_SESSION == 46 && CAPTURE_WAIT_MS == 47,
                "append-only operation numbers");

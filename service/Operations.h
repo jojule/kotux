@@ -51,6 +51,9 @@ uint64_t kotux_changed(void);
 uint64_t kotux_duration(void);
 // Milliseconds spent frozen during the latest save, including cloning.
 uint64_t kotux_pause_ms(void);
+// From the first queued request (automatic decision for periodic saves)
+// through filesystem sync and the last CPU parking, in milliseconds.
+uint64_t kotux_capture_wait_ms(void);
 uint64_t kotux_resident(void);
 int kotux_last_error(void);
 // Local terminals. A zero key and port opt into local boot. Slot numbers
