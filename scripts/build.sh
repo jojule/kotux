@@ -8,7 +8,7 @@ source scripts/prepare.sh
 source scripts/compile.sh
 [[ $(uname -m) == arm64 ]] || { echo "Apple Silicon required" >&2; exit 1; }
 variant=${1:-native}
-platform=${variant%-profile}
+platform=${variant%-verify}
 tracking=()
 if [[ $platform != "$variant" ]]; then tracking=(-DKOTUX_VERIFY_DIRTY); fi
 case "$platform" in
@@ -17,7 +17,7 @@ case "$platform" in
     device) sdk=iphoneos; target=arm64-apple-ios26.0 ;;
     xrsimulator) sdk=xrsimulator; target=arm64-apple-xros26.0-simulator ;;
     xros) sdk=xros; target=arm64-apple-xros26.0 ;;
-    *) echo "Usage: $0 [native|ios|device|xrsimulator|xros]" >&2; exit 2 ;;
+    *) echo "Usage: $0 [native|ios|device|xrsimulator|xros][-verify]" >&2; exit 2 ;;
 esac
 prepare
 out=$kernel-objects/$platform

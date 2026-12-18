@@ -23,8 +23,12 @@ for the headers, installer, entitlements, privacy manifest and plist.
 1. Add an ExtensionFoundation extension target with no sources or link
    phase. Include [Extension.xcconfig](../apple/ios/Extension.xcconfig).
    Set KOTUX_SOURCE to this repository and KOTUX_ARTIFACT_DIR to the
-   directory containing LinuxKernel and Kotux.json. For a profiling build
-   set KOTUX_PROFILE to YES in Debug only. Give the extension a bundle ID
+   directory containing LinuxKernel and Kotux.json. For normal builds leave
+   `KOTUX_VERIFY_DIRTY` unset. To check dirty pages in Debug, set
+   `KOTUX_VERIFY_DIRTY=YES` and select `.build/device-verify/extension` or
+   `.build/ios-verify/extension` from the corresponding `-verify` build.
+   The setting must match `verify_dirty` in the manifest. The installer
+   rejects verification builds outside Debug. Give the extension a bundle ID
    under the host ID and the same marketing and build versions as the host.
 2. Add a Run Script phase that runs
    `python3 -B "$KOTUX_SOURCE/apple/ios/artifact.py"` and writes
@@ -49,7 +53,7 @@ for the headers, installer, entitlements, privacy manifest and plist.
    and all old mappings on disconnect.
 
 The [Kotux linker](../apple/ios/link.py) owns the kernel section layout,
-extension entry point and checkpoint guard. The embedding app must not
+[Swift entry point](../apple/ios/KotuxService.swift) and checkpoint guard. The embedding app must not
 relink or strip the executable. On launch a missing writable section can
 cause `ENOEXEC`. Check `__kotux_data`, `__kotux_bss` and `__percpu` with
 `otool -l`.

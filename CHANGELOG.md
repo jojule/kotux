@@ -11,4 +11,6 @@
 - Bounded duplex audio deferral, opt-in interaction scheduling and capture wait timing.
 - Guard Linux block I/O counters against address relocation during restore.
 - Optional per-CPU invalidation ranges and shared address space optimizations.
+- Name dirty-page verification builds with the `-verify` suffix. Update
+  Xcode settings to `KOTUX_VERIFY_DIRTY` and read `verify_dirty` in new manifests.
 - Native build and boot probe, Swift extension and visionOS framework adapter.

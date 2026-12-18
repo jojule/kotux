@@ -100,7 +100,7 @@ Run `scripts/build.sh TARGET` from the repository root. Mobile builds target ARM
 
 The archives are `kernel.a`, `libKotuxService.a` and `libKotuxClient.a` in `.build/TARGET/`. For example, `scripts/build.sh device` produces archives for a physical phone or tablet. The embedding project supplies the signed app and extension targets.
 
-Append `-profile` to the target for a service that verifies dirty-page tracking against a full scan. Build one variant of a given SDK at a time. `FAULT_TESTS=1 scripts/build.sh native` also builds fault and disconnected-socket test executables. See the [build script](https://github.com/jojule/kotux/blob/main/scripts/build.sh).
+Append `-verify` to a target, for example `scripts/build.sh native-verify` or `scripts/build.sh device-verify`, to compare dirty-page tracking against a full RAM scan during development. A mismatch prevents publication of that checkpoint. The extension manifest `Kotux.json` records `verify_dirty` as a boolean. For a verification extension, select the matching artifact directory (such as `.build/device-verify/extension`) and set `KOTUX_VERIFY_DIRTY=YES` in Debug only. Normal builds use `verify_dirty: false`. Build one variant of a given SDK at a time. `FAULT_TESTS=1 scripts/build.sh native` also builds fault and disconnected-socket test executables. See the [build script](https://github.com/jojule/kotux/blob/main/scripts/build.sh).
 
 ### How do I fix a missing compiler, Make or SDK?
 

@@ -24,8 +24,14 @@ scripts/test.sh
 | xros | xros | xros/ |
 
 Each directory contains kernel.a, libKotuxService.a and libKotuxClient.a.
-Append `-profile` to build a service that checks the dirty map against a
-full scan. `FAULT_TESTS=1 scripts/build.sh native` also produces separate
+Append `-verify` to any target for a development service that compares
+dirty-page tracking against an independent full RAM scan. A mismatch
+prevents publication of that checkpoint. For example, run
+`scripts/build.sh native-verify` on a Mac or `scripts/build.sh device-verify`
+for an iPhone or iPad. Outputs go into separate directories such as
+`.build/device-verify/`. The extra scan can slow saves.
+
+`FAULT_TESTS=1 scripts/build.sh native` also produces separate
 fault and disconnected-socket test executables. These variants are for
 development. Build one variant of a given SDK at a time.
 
@@ -39,10 +45,17 @@ extracted source release carrying the original `.revision`.
 
 The two files in `.build/device/extension/` (or `.build/ios/extension/`)
 travel together. `LinuxKernel` is unsigned. `Kotux.json` records its SHA-256,
-Mach-O UUID, platform, profile mode, version, commit, Linux release and wire
-ABI. Local edits to a Git checkout mark the commit dirty. Keep the matching
+Mach-O UUID, platform, version, commit, Linux release, wire ABI and
+the boolean `verify_dirty`. It is `false` for normal builds and `true` for
+verification builds. The installer checks the binary’s mode marker against
+the manifest. Rebuild older artifacts with the matching tools instead of
+editing a manifest. Local edits to a Git checkout mark the commit dirty. Keep the matching
 `LinuxKernel.appex.dSYM` in the parent directory with the private build
 records. See [embedding](embedding.md) for signing and installation.
+
+To test the installer, build both variants for the same SDK from a clean
+checkout. Run `python3 -B tests/extension.py device` after building
+`device` and `device-verify`, or use `ios` for the simulator pair.
 
 ## Source inputs
 

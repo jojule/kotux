@@ -11,17 +11,17 @@ import tempfile
 from artifact import platforms, properties, require, root, uuid
 
 parser = argparse.ArgumentParser(description=__doc__)
-parser.add_argument('variant', choices=['ios', 'device', 'ios-profile', 'device-profile'])
+parser.add_argument('variant', choices=['ios', 'device', 'ios-verify', 'device-verify'])
 parser.add_argument('--test-output', type=Path, help='simulate an upgrade by linking a new simulator UUID')
 args = parser.parse_args()
 platform = platforms[args.variant.split('-')[0]]
-profile = args.variant.endswith('-profile')
+verify_dirty = args.variant.endswith('-verify')
 build = root / '.build' / args.variant
 output = args.test_output or build / 'extension'
 require(not args.test_output or platform == 'iphonesimulator', 'test UUIDs require the simulator')
 target = 'arm64-apple-ios26.0' + ('-simulator' if platform == 'iphonesimulator' else '')
 sdk = subprocess.check_output(['xcrun', '--sdk', platform, '--show-sdk-path'], text=True).strip()
-guard = '_kotux_ram_verify' if profile else '_kotux_ram_map'
+guard = '_kotux_ram_verify' if verify_dirty else '_kotux_ram_map'
 flags = ['-e', '_NSExtensionMain', '-no_adhoc_codesign', '-u', guard,
          '-force_load', build / 'kernel.a', '-force_load', build / 'libKotuxService.a',
          '-sectalign', '__DATA', '__percpu_first', '1000', '-sectalign', '__DATA', '__tracepoints', '20']
@@ -38,7 +38,7 @@ with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
     symbols = binary.with_suffix('.dSYM')
     require(uuid(symbols) == uuid(binary), 'missing matching debug symbols')
     subprocess.run(['xcrun', 'strip', '-S', binary], check=True)
-    info = properties(platform, profile)
+    info = properties(platform, verify_dirty)
     info.update(uuid=uuid(binary), sha256=hashlib.sha256(binary.read_bytes()).hexdigest())
     require(uuid(symbols) == info['uuid'], 'UUID changed while stripping debug information')
     manifest = Path(tmp) / 'Kotux.json'
