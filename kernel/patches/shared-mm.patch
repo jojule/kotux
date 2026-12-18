@@ -1,0 +1,17 @@
+Kotux changes on 2026-12-18
+Keep the CPU in the shootdown mask when scheduling another thread of the same mm.
+
+diff --git a/arch/ish/include/asm/mmu_context.h b/arch/ish/include/asm/mmu_context.h
+--- a/arch/ish/include/asm/mmu_context.h
++++ b/arch/ish/include/asm/mmu_context.h
+@@ -34,6 +34,10 @@ static inline void switch_mm(struct mm_struct *prev,
+ 	BUG_ON(next != tsk->mm);
+ 	if (next != NULL) {
+ 		tsk->thread.emu.mm = &next->context.emu_mm;
++		/* Keep receiving range invalidations without a gap. A lazy
++		 * CPU outside the mask must still drop all cached grants. */
++		if (prev == next && cpumask_test_cpu(cpu, mm_cpumask(next)))
++			return;
+ 		emu_switch_mm(&tsk->thread.emu, &next->context.emu_mm);
+ 	}
+ 	cpumask_clear_cpu(cpu, mm_cpumask(prev));

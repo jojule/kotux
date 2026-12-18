@@ -72,6 +72,10 @@ in the message values.
    default). A checkpoint already in progress can finish. Explicit saves,
    suspension and memory pressure requests still run. The setting belongs
    to the live connection and must be reapplied on each attachment.
+   With `KOTUX_FEATURE_TLB_RANGES`, a vCPU can use the optional
+   [invalidation log](protocol.md#guest-address-translation) instead of
+   dropping every mapping on each translation epoch change. The existing
+   full-flush protocol remains valid. The log does not require a provider.
 3. Initialize vCPU workers before acknowledging. Send `ATTACH` without
    descriptors or a body, with an errno or zero in `value[0]`,
    `KOTUX_ACCEPT` in `value[1]` and the selected subset of services in

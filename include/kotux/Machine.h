@@ -18,8 +18,9 @@
 #define KOTUX_FEATURE_INITIAL_HOSTNAME (1ULL << 2)
 #define KOTUX_FEATURE_MANUAL_SNAPSHOTS (1ULL << 3)
 #define KOTUX_FEATURE_CAPTURE_WAIT (1ULL << 4)
+#define KOTUX_FEATURE_TLB_RANGES (1ULL << 5)
 #define KOTUX_FEATURES (KOTUX_FEATURE_DESKTOP | KOTUX_FEATURE_DUPLEX | KOTUX_FEATURE_INITIAL_HOSTNAME | \
-                        KOTUX_FEATURE_MANUAL_SNAPSHOTS | KOTUX_FEATURE_CAPTURE_WAIT)
+                        KOTUX_FEATURE_MANUAL_SNAPSHOTS | KOTUX_FEATURE_CAPTURE_WAIT | KOTUX_FEATURE_TLB_RANGES)
 #define KOTUX_HOSTNAME_BYTES 64
 #define MACHINE_CPUS 6
 #define MACHINE_MAX_RAM (4ULL << 30)
@@ -44,6 +45,14 @@ struct processor {
     uint32_t permission, kind;
     char image[32];
 };
+// At RUN_USER, epoch n -> n+1 invalidates the half-open guest page
+// interval in slot n % KOTUX_TLB_SLOTS. A zero limit forces a full reset.
+// "limit" is the exclusive end, in 4 KiB pages.
+#define KOTUX_TLB_SLOTS 64
+struct kotux_tlb_span { uint32_t first, limit; };
+struct kotux_tlb_log {
+    _Alignas(128) struct kotux_tlb_span spans[KOTUX_TLB_SLOTS];
+};
 struct machine {
     uint32_t abi, count;
     uint64_t bytes;
@@ -60,6 +69,8 @@ struct machine {
     // MANUAL_SNAPSHOTS lets the client disable timer-driven checkpoints.
     // Zero keeps the default schedule. Explicit and lifecycle saves always run.
     _Atomic uint32_t manual_snapshots;
+    // Optional per-CPU invalidations fit entirely in the ABI 1.0 padding.
+    struct kotux_tlb_log tlb[MACHINE_CPUS];
     _Alignas(16384) unsigned char display[KOTUX_DISPLAY_BYTES];
 };
 _Static_assert(ATOMIC_LLONG_LOCK_FREE == 2 && ATOMIC_INT_LOCK_FREE == 2, "shared atomics");

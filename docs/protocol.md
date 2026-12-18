@@ -107,6 +107,20 @@ Apply these rules for every access, including instruction fetches and atomics.
   `translations` epoch. Linux advances the epoch on address space changes
   and translation flushes. Incremental checkpoints also invalidate writable
   grants so Linux can track writes in the next interval.
+- With the `KOTUX_FEATURE_TLB_RANGES` offer a client may retain unrelated
+  grants on an epoch change. At the start of `RUN_USER`, for each epoch
+  `n` from the last observed epoch up to but excluding `translations`,
+  discard all permissions for the 4 KiB guest pages in `[first, limit)`
+  in `machine.tlb[cpu].spans[n % KOTUX_TLB_SLOTS]`. Invalidate aliases in
+  instruction caches and hardware TLBs as well. The handoff publishes the
+  entire interval. These slots belong to this live CPU only.
+  **Flush everything** on first use, wraparound, more than 64 missed
+  epochs, malformed bounds or any zero limit. Address space changes and
+  checkpoint cuts that expire writable grants always use zero limits.
+  No grants or log entries are serialized. The record format is unchanged
+  and suspended guests still require the matching service executable.
+  Clients without this offer must continue to discard all grants on any
+  epoch change.
 - Exchange guest addresses and offsets. Keep host pointers, callbacks and
   Linux data structures out of protocol messages. The vCPU must treat Linux
   page tables and other kernel storage as opaque.

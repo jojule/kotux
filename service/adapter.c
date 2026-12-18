@@ -9,6 +9,7 @@
 #include <time.h>
 #include "checkpoint.h"
 #include "Channel.h"
+#include "invalidation.h"
 
 extern void *kotux_translate(unsigned long, unsigned);
 extern int get_smp_processor_id(void);
@@ -20,13 +21,15 @@ _Static_assert(KOTUX_MAX_CPUS == MACHINE_CPUS, "machine configuration");
 
 void machine_code_write(void) { atomic_fetch_add(&server_machine->writes, 1); }
 void emu_poke_cpu(int i) { atomic_store(&server_machine->cpu[i].irq, 1); }
-void tlb_flush_all(void) { server_machine->cpu[get_smp_processor_id()].translations++; }
+void tlb_flush_all(void) { invalidate_pages(server_machine, get_smp_processor_id(), 0, 0); }
 // Called with every CPU parked. A cached writable translation would
 // otherwise let the client store after the cut without a new dirty bit.
 void machine_expire_translations(void) {
-    for (unsigned i = 0; i < server_machine->count; ++i) server_machine->cpu[i].translations++;
+    for (unsigned i = 0; i < server_machine->count; ++i) invalidate_pages(server_machine, i, 0, 0);
 }
-void emu_flush_tlb_local(struct emu_mm *m, unsigned long start, unsigned long end) { tlb_flush_all(); }
+void emu_flush_tlb_local(struct emu_mm *m, unsigned long start, unsigned long end) {
+    invalidate_pages(server_machine, get_smp_processor_id(), start, end);
+}
 void emu_switch_mm(struct emu *e, struct emu_mm *m) { tlb_flush_all(); }
 void emu_mmu_init(struct emu_mm *m) {}
 void emu_mmu_destroy(struct emu_mm *m) {}

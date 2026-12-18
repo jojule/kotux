@@ -7,6 +7,7 @@ _Static_assert(KOTUX_ABI_VERSION == 0x10000 && MACHINE_ABI == 0x54580105u, "ABI 
 _Static_assert(sizeof(struct machine) == 3702784 && offsetof(struct machine, cpu) == 128 &&
                offsetof(struct machine, initial_hostname) == 8404 &&
                offsetof(struct machine, manual_snapshots) == 8468 &&
+               offsetof(struct machine, tlb) == 8576 &&
                offsetof(struct machine, display) == 16384, "shared mapping");
 _Static_assert(sizeof(struct registers) == 800 && sizeof(struct processor) == 896 &&
                offsetof(struct processor, regs) == 40 && offsetof(struct processor, offset) == 848,
