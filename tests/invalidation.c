@@ -20,5 +20,18 @@ int main(void) {
         invalidate_pages(&m, 1, i * 4096, (i + 1) * 4096);
     assert(s[0].first == KOTUX_TLB_SLOTS && s[1].first == 511);
     assert(!m.cpu[0].translations && m.cpu[1].translations == KOTUX_TLB_SLOTS + 1);
+    // Exercise both ends of the adjacent optional areas in the same mapping.
+    assert(KOTUX_FEATURES & KOTUX_FEATURE_INTERACTION);
+    m.interaction.typing = 123;
+    m.interaction.tracing = 1;
+    m.display[0] = 42;
+    unsigned cpu = MACHINE_CPUS - 1;
+    for (unsigned i = 0; i < KOTUX_TLB_SLOTS; ++i)
+        invalidate_pages(&m, cpu, 4096, 8192);
+    for (unsigned i = 0; i < KOTUX_TRACE_COUNT; ++i)
+        kotux_record(&m.interaction, i, 1, KOTUX_CAPTURE, 0);
+    assert(m.interaction.typing == 123 && m.display[0] == 42);
+    assert(m.interaction.head == KOTUX_TRACE_COUNT);
+    assert(m.tlb[cpu].spans[KOTUX_TLB_SLOTS - 1].limit == 2);
     puts("PASS translation ranges, full invalidation and per-CPU rollover");
 }

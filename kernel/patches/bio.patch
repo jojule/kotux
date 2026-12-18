@@ -1,0 +1,24 @@
+Kotux changes on 2026-12-17
+--- a/include/linux/blk_types.h
++++ b/include/linux/blk_types.h
+@@ -274,5 +274,11 @@
+ 	unsigned short		bi_max_vecs;	/* max bvl_vecs we can hold */
+
++	/* Kotux rebases aligned words in slab pages. Separately zero
++	 * extend both scalar groups so 256 vectors and one reference
++	 * cannot be mistaken for an image pointer at 0x101000000.
++	 */
++	u32		kotux_vec_high;
+ 	atomic_t		__bi_cnt;	/* pin count */
++	u32		kotux_count_high;
+
+ 	struct bio_vec		*bi_io_vec;	/* the actual vec list */
+--- a/block/bio.c
++++ b/block/bio.c
+@@ -277,2 +277,6 @@
+ #endif
++	static_assert(offsetof(struct bio, bi_vcnt) % 8 == 0);
++	static_assert(offsetof(struct bio, __bi_cnt) % 8 == 0);
++	bio->kotux_vec_high = 0;
++	bio->kotux_count_high = 0;
+ 	bio->bi_vcnt = 0;

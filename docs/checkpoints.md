@@ -47,3 +47,37 @@ A host embedding the service in-process must account for this. Darwin
 outputs into guest RAM must be marked before a syscall writes to them.
 Use a verification build when introducing new device or memory paths.
 See [release compatibility](releases.md) for upgrades.
+
+### Interaction-aware scheduling
+
+The default is `KOTUX_LEGACY`. When `ATTACH` offers `KOTUX_FEATURE_INTERACTION`,
+a client may set `control->interaction.policy` to `KOTUX_CLASSIFIED` or
+`KOTUX_FEEDBACK` and classify user events before IPC.
+See [Interaction.h](../include/kotux/Interaction.h) for fields and constants.
+Use uptime nanoseconds and publish one timestamp per human action, even if
+a paste is split or a display write retried. Classify terminal text as typing
+(200 ms), desktop keys and active gestures as navigation (650 ms). A response
+token also updates navigation. In feedback mode clear it with compare-exchange
+only after matching visible feedback. The token expires after 1.8 seconds.
+Unclassified traffic still counts toward ordinary save eligibility. Policy
+zero keeps legacy desktop scheduling.
+
+All three windows end three seconds after the capture start of the last
+successful publication. Cold starts, restarts and failed saves cannot defer
+the next eligible attempt for typing. The service allows one post-sync veto
+before parking. Requests, pressure, manual mode, duplex scheduling and retry
+backoff retain priority. This bounds input deferral only. It cannot bound
+publication latency. Optional asynchronous RAM preflush is experimental and
+leaves the synchronous durability boundary intact.
+
+The optional trace in the shared mapping records CLOCK_UPTIME_RAW,
+generation or interaction token, phase and reason. Read only under the
+nonblocking busy flag, index modulo KOTUX_TRACE_COUNT and count drops.
+Do not reconstruct exact intervals from a trace with drops.
+
+### Restoring block I/O state
+
+Linux bio vector counts and reference counts are individually zero-extended
+in the pinned kernel. The previous packed word for 256 vectors and one
+reference could be mistaken for an image address during restore. The
+general pointer heuristic remains in use.

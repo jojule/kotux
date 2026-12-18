@@ -113,7 +113,26 @@ static atomic_bool pressure, ready, input_pending;
 #define SECOND 1000000000ULL
 
 #include "interactive.h"
-static atomic_uint_fast64_t desktop_input;
+extern struct machine *server_machine;
+static atomic_uint_fast64_t desktop_input, published_cut;
+// Only the checkpoint loop starts attempts. A writer cannot outlive state 3.
+static uint64_t attempt;
+static bool can_recheck, skipped_sync;
+
+static void record_phase(unsigned event, unsigned detail) {
+    if (server_machine && atomic_load_explicit(&server_machine->interaction.tracing, memory_order_relaxed))
+        kotux_record(&server_machine->interaction, RAW_NOW(), attempt, event, detail);
+}
+
+static unsigned interaction_wait(uint64_t now) {
+    if (!server_machine || pressure || request) return 0;
+    struct kotux_interaction *s = &server_machine->interaction;
+    if (!interaction_enabled(s))
+        return desktop_save_deferred(now, store.last_cut, atomic_load(&desktop_input))
+            ? KOTUX_NAVIGATION : 0;
+    return lastError ? 0 : interaction_delay(s, now, atomic_load(&published_cut));
+}
+
 void machine_desktop_input(void) {
     atomic_store(&desktop_input, RAW_NOW());
     machine_input();
@@ -128,6 +147,7 @@ static bool cpu_active(void) {
 }
 static void reset_schedule(void) {
     atomic_store(&desktop_input, 0);
+    skipped_sync = can_recheck = false;
     store.activity = machine_instructions();
     duplex_since_cut = false;
     store.last_cut = RAW_NOW();
@@ -581,6 +601,7 @@ static uint64_t release_time;
 
 static void unfreeze(void) {
     pthread_mutex_lock(&staging);
+    record_phase(KOTUX_RELEASE, 0);
     release_time = RAW_NOW();
     released = true;
     pthread_cond_signal(&staged);
@@ -619,9 +640,13 @@ static int commit(bool background) {
     globals(r, false);
     char file[PATH_MAX];
     struct batch batch = {0};
-    if (capture_ram(slot, r, &batch) || inject("ram") || fsync(kotux_disk_fd)) goto done;
+    if (capture_ram(slot, r, &batch) || inject("ram")) goto done;
+    record_phase(KOTUX_DISK_SYNC, 0);
+    if (fsync(kotux_disk_fd)) goto done;
     path(file, slot, "ext4");
+    record_phase(KOTUX_DISK_CLONE, 0);
     if (clone_fd(kotux_disk_fd, file) || inject("disk")) goto done;
+    record_phase(KOTUX_ROTATE, 0);
     if (tracker_cut()) goto done;
     // No guest writes are possible before unfreeze. From here on the
     // writer uses only frozen pages, immutable files, globals and this map.
@@ -993,6 +1018,9 @@ static void *save_worker(void *arg) {
         if (!error) atomic_store(&saved_at, store.last->created);
         atomic_store(&committed, store.last->generation);
     }
+    // A failed final directory sync may advance committed, never freshness.
+    if (!error) atomic_store(&published_cut, job.start);
+    record_phase(error ? KOTUX_FAILED : KOTUX_PUBLISHED, error);
     machine_progress = -1;
     if (job.background) {
         if (!released) unfreeze(); // failure before capture finished
@@ -1005,6 +1033,9 @@ static void *save_worker(void *arg) {
     return NULL;
 }
 void machine_started(void) {
+    // Do not guess a monotonic timestamp for a generation from another process.
+    published_cut = 0;
+    attempt = committed;
     machine_progress = -1;
     last_poll = RAW_NOW();
     reset_schedule();
@@ -1062,24 +1093,59 @@ uint64_t kotux_check_guest(void) {
 }
 int kotux_requested(void) {
     if (!ready) return 0;
-    last_poll = RAW_NOW();
+    uint64_t now = RAW_NOW();
+    last_poll = now;
     kotux_expire_session();
     if (kotux_state == 3) return 0;
-    if (request) return 1;
+    can_recheck = false;
+    attempt = committed + 1;
+    if (request) goto sync;
     if (machine_manual_snapshots()) return 0;
 #ifdef KOTUX_TESTING
-    // Keep the exact crash-injection generation deterministic during full audits.
     if (getenv("KOTUX_MANUAL_ONLY")) return 0;
 #endif
-    bool duplex = machine_audio_duplex(last_poll);
+    bool duplex = machine_audio_duplex(now);
     duplex_since_cut |= duplex;
-    if (last_poll < store.deadline || last_poll < store.last_cut + SECOND) return 0;
-    // Explicit requests bypass this gate. Save on the first eligible poll
-    // after a call, including abandoned streams whose periods expired.
-    if (duplex_since_cut) return !duplex_save_deferred(last_poll, store.last_cut, duplex);
-    if (!pressure && desktop_save_deferred(last_poll, store.last_cut, atomic_load(&desktop_input))) return 0;
-    return input_pending || cpu_active() || last_poll >= store.last_cut + store.idle * SECOND;
+    if (now < store.deadline || now - store.last_cut < SECOND) return 0;
+    if (duplex_since_cut) {
+        if (duplex_save_deferred(now, store.last_cut, duplex)) return 0;
+        goto sync; // The post-call cut has its own deadline.
+    }
+    if (!input_pending && !cpu_active() && now < store.last_cut + store.idle * SECOND) return 0;
+    unsigned delay = interaction_wait(now);
+    if (delay) {
+        record_phase(KOTUX_DEFERRED, delay);
+        return 0;
+    }
+    if (server_machine && interaction_enabled(&server_machine->interaction)) {
+        can_recheck = !skipped_sync;
+        // Trial only. Never replace the stopped, synchronous flush and paired clones.
+        if (!pressure && !request && atomic_load(&server_machine->interaction.preflush)) {
+            record_phase(KOTUX_PREFLUSH, 0);
+            (void)msync(kotux_ram, kotux_ram_bytes(), MS_ASYNC);
+        }
+    }
+sync:
+    record_phase(KOTUX_SYNC, REQUEST_OP(request));
+    return 1;
 }
+
+// Still on the Linux thread, before stop_machine and before claiming a
+// request, rotating maps, changing cadence or creating a writer.
+int kotux_after_sync(void) {
+    if (can_recheck && !request && !pressure) {
+        unsigned delay = interaction_wait(RAW_NOW());
+        if (!request && !pressure && (delay || machine_manual_snapshots())) {
+            skipped_sync = true;
+            record_phase(KOTUX_SKIPPED, delay);
+            return 0;
+        }
+    }
+    record_phase(KOTUX_PARK, 0);
+    return 1;
+}
+void kotux_unparked(void) { record_phase(KOTUX_RUNNING, 0); }
+
 int kotux_capture(void) {
     uint64_t pending = atomic_exchange(&request, 0);
     uint64_t start = RAW_NOW(), queued = atomic_load(&last_poll);
@@ -1087,6 +1153,8 @@ int kotux_capture(void) {
     // a previous writer was publishing. Count from the earlier request.
     if (pending && REQUEST_TIME(pending) < queued) queued = REQUEST_TIME(pending);
     int operation = REQUEST_OP(pending);
+    skipped_sync = false;
+    record_phase(KOTUX_CAPTURE, operation);
     duplex_since_cut = machine_audio_duplex(start);
     atomic_store(&kotux_state, 3);
     bool busy = atomic_exchange(&input_pending, false) || cpu_active();

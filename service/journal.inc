@@ -56,7 +56,10 @@ static int capture_ram(int slot, struct record *r, struct batch *b) {
         last->frames < MAX_FRAMES && last->entries < MAX_ENTRIES;
     char file[PATH_MAX];
     path(file, slot, "ram");
-    return msync(kotux_ram, bytes, MS_SYNC) || fsync(store.ram) || clone_fd(store.ram, file);
+    record_phase(KOTUX_RAM_SYNC, 0);
+    if (msync(kotux_ram, bytes, MS_SYNC) || fsync(store.ram)) return -1;
+    record_phase(KOTUX_RAM_CLONE, 0);
+    return clone_fd(store.ram, file);
 }
 
 // A full journal frame can exceed 16 MiB. Keep only a small window of

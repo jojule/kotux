@@ -5,6 +5,7 @@
 #include <stdatomic.h>
 
 #include "Display.h"
+#include "Interaction.h"
 // The legacy terminal machine is an identical CPU/control prefix. No
 // display operations or device extensions are legal on this wire format.
 #define MACHINE_TERMINAL_ABI 0x54580101u
@@ -18,9 +19,12 @@
 #define KOTUX_FEATURE_INITIAL_HOSTNAME (1ULL << 2)
 #define KOTUX_FEATURE_MANUAL_SNAPSHOTS (1ULL << 3)
 #define KOTUX_FEATURE_CAPTURE_WAIT (1ULL << 4)
-#define KOTUX_FEATURE_TLB_RANGES (1ULL << 5)
+// Bit 5 identified two incompatible development layouts. Never offer it.
+#define KOTUX_FEATURE_TLB_RANGES (1ULL << 6)
+#define KOTUX_FEATURE_INTERACTION (1ULL << 7)
 #define KOTUX_FEATURES (KOTUX_FEATURE_DESKTOP | KOTUX_FEATURE_DUPLEX | KOTUX_FEATURE_INITIAL_HOSTNAME | \
-                        KOTUX_FEATURE_MANUAL_SNAPSHOTS | KOTUX_FEATURE_CAPTURE_WAIT | KOTUX_FEATURE_TLB_RANGES)
+                        KOTUX_FEATURE_MANUAL_SNAPSHOTS | KOTUX_FEATURE_CAPTURE_WAIT | \
+                        KOTUX_FEATURE_TLB_RANGES | KOTUX_FEATURE_INTERACTION)
 #define KOTUX_HOSTNAME_BYTES 64
 #define MACHINE_CPUS 6
 #define MACHINE_MAX_RAM (4ULL << 30)
@@ -71,6 +75,7 @@ struct machine {
     _Atomic uint32_t manual_snapshots;
     // Optional per-CPU invalidations fit entirely in the ABI 1.0 padding.
     struct kotux_tlb_log tlb[MACHINE_CPUS];
+    struct kotux_interaction interaction;
     _Alignas(16384) unsigned char display[KOTUX_DISPLAY_BYTES];
 };
 _Static_assert(ATOMIC_LLONG_LOCK_FREE == 2 && ATOMIC_INT_LOCK_FREE == 2, "shared atomics");

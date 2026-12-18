@@ -76,6 +76,11 @@ in the message values.
    [invalidation log](protocol.md#guest-address-translation) instead of
    dropping every mapping on each translation epoch change. The existing
    full-flush protocol remains valid. The log does not require a provider.
+   With `KOTUX_FEATURE_INTERACTION`, a client may opt into
+   [interaction-aware autosaves](checkpoints.md#interaction-aware-scheduling).
+   Without the offer, leave the interaction area untouched. These offers are
+   independent. Bit 5 is reserved and must be ignored.
+
 3. Initialize vCPU workers before acknowledging. Send `ATTACH` without
    descriptors or a body, with an errno or zero in `value[0]`,
    `KOTUX_ACCEPT` in `value[1]` and the selected subset of services in

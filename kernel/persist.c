@@ -17,6 +17,8 @@
 
 extern int kotux_requested(void);
 extern int kotux_capture(void);
+extern int kotux_after_sync(void);
+extern void kotux_unparked(void);
 extern void kotux_woke(void);
 extern void kotux_console_rebind(void);
 extern void kotux_terminal_rebind(void);
@@ -89,7 +91,10 @@ static int checkpoint_loop(void *unused)
 		if (!smp_load_acquire(&mounted) || !kotux_requested())
 			continue;
 		ksys_sync();
+		if (!kotux_after_sync())
+			continue;
 		stop_machine(capture_cpu, &woke, cpu_online_mask);
+		kotux_unparked();
 		if (woke) {
 			struct timespec64 now = ns_to_timespec64(host_unix_nanos());
 			do_settimeofday64(&now);
