@@ -2,6 +2,9 @@
 #include <kotux/Client.h>
 #include <stddef.h>
 
+_Static_assert(KOTUX_INPUT == 2 && KOTUX_TRACE_INPUT == 1 && KOTUX_ACCEPTED == 2,
+               "input service mask and input trace event have independent names");
+
 // Lock the published 1.0 prefix independently of the producer and consumer.
 _Static_assert(KOTUX_ABI_VERSION == 0x10000 && MACHINE_ABI == 0x54580105u, "ABI 1.0");
 _Static_assert(sizeof(struct machine) == 3702784 && offsetof(struct machine, cpu) == 128 &&

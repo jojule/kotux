@@ -73,6 +73,8 @@ leaves the synchronous durability boundary intact.
 The optional trace in the shared mapping records CLOCK_UPTIME_RAW,
 generation or interaction token, phase and reason. Read only under the
 nonblocking busy flag, index modulo KOTUX_TRACE_COUNT and count drops.
+Use `KOTUX_TRACE_INPUT` (event 1) for an input timestamp. The
+`KOTUX_INPUT` service mask belongs to the virtual device interface.
 Do not reconstruct exact intervals from a trace with drops.
 
 ### Restoring block I/O state
