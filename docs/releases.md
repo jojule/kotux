@@ -1,19 +1,25 @@
 # Releases and compatibility
 
 Kotux uses semantic versioning independently of Linux. [VERSION](../VERSION)
-is the project version. The first stable release is
-[Kotux 1.0.0](https://github.com/jojule/kotux/releases/tag/v1.0.0).
-Use the [complete source archive](https://github.com/jojule/kotux/releases/download/v1.0.0/kotux-1.0.0-source.tar.gz)
+is the project version. The current stable release is
+[Kotux 1.0.1](https://github.com/jojule/kotux/releases/tag/v1.0.1).
+Use the [complete source archive](https://github.com/jojule/kotux/releases/download/v1.0.1/kotux-1.0.1-source.tar.gz)
 for an offline build. It includes the pinned Linux and iSH archives.
+
+Kotux 1.0.1 fixes [guest CPU accounting](architecture.md#guest-cpu-time).
+In 1.0.0, a program running entirely in userspace could report nearly all
+of its CPU time as system time. Existing Machine ABI 1.0 clients can use
+the fix without changes. Resume a suspended machine with the executable
+that created its checkpoint.
 
 For macOS, [build the native service from source](building.md#macos-service).
 The prebuilt downloads are unsigned extensions for iPhone, iPad and the
 ARM64 iOS Simulator. The [experimental visionOS adapter](embedding.md#native-visionos)
 builds from source and runs in the host process.
 
-| Property | Release v1.0.0 | What it identifies |
+| Property | Release v1.0.1 | What it identifies |
 | --- | --- | --- |
-| Project release | 1.0.0 | Versioned source and documented client contract |
+| Project release | 1.0.1 | Versioned source and documented client contract |
 | Upstream Linux | 6.18.68 | Guest kernel baseline, independently upgraded |
 | [Kotux Machine ABI](machine-interface.md) | 1.0 | Interface for virtual CPUs, guest memory and virtual devices |
 | Checkpoint format | 7 | Record layout. Publication marker format is 3 |
@@ -22,8 +28,8 @@ builds from source and runs in the host process.
 
 ## Extension identity
 
-The 1.0.0 extension packages preserve the tested executables from
-[06f6c60](https://github.com/jojule/kotux/commit/06f6c60b565e357ab25abf50cd7cddfd2c67b2b3).
+The 1.0.1 extension packages preserve the executables built from
+[9b142fc](https://github.com/jojule/kotux/commit/9b142fc5363308458e9db7e9351055f070e74038).
 Only release metadata and documentation changed between that commit and
 the tag. In `Kotux.json`, `commit` identifies the release source and
 `build_commit` identifies the checkout used to link the executable.
@@ -31,8 +37,8 @@ Keep each executable with its matching manifest.
 
 | Platform | Mach-O UUID |
 | --- | --- |
-| iPhone and iPad | `FFEC7306-1958-37C9-AA44-4AB3A8D011C5` |
-| ARM64 iOS Simulator | `EB1D89A5-CA17-3043-8B71-2E3EA23C950E` |
+| iPhone and iPad | `CB5DFF7C-3F34-3311-85C6-B2D30210332F` |
+| ARM64 iOS Simulator | `52EAFC98-C650-30D5-8724-B3051C262C11` |
 
 ## Change policy
 

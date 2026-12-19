@@ -1,6 +1,6 @@
 # Changes
 
-## 1.0.1 (unreleased)
+## [1.0.1](https://github.com/jojule/kotux/releases/tag/v1.0.1) · 2026-12-19
 
 - Fix guest CPU accounting so Linux reports user and system time separately.
   Existing Machine ABI 1.0 clients require no changes.
