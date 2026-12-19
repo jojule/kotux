@@ -2,8 +2,8 @@
 // Order determines the documentation index, sidebar and previous/next links.
 export const chapters = [
   ['architecture', 'Architecture', 'See how Linux, the kernel service and the virtual CPU fit together.'],
-  ['building', 'Building Kotux', 'Build for Apple Silicon, choose a target SDK and test a boot.'],
-  ['embedding', 'Embedding', 'Connect the kernel to a host on macOS, iOS, iPadOS or visionOS.'],
+  ['building', 'Building Kotux', 'Build the macOS service, choose a target SDK and test a Linux boot.'],
+  ['embedding', 'Embedding', 'Launch Kotux on iOS, iPadOS or macOS, or try the experimental visionOS adapter.'],
   ['machine-interface', 'Kotux Machine ABI', 'Look up virtual CPU operations, shared guest memory initialization and machine control.'],
   ['protocol', 'Virtual CPU protocol', 'Implement virtual CPU execution, exits and guest address translation.'],
   ['virtual-devices', 'Virtual devices', 'Configure consoles, display, input, audio and file access.'],

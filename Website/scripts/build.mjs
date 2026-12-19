@@ -98,8 +98,8 @@ function section(title) {
   if (!part) throw Error('Missing README section ' + title)
   return markdown('README.md', part.slice(title.length))
 }
-page('/', 'Kotux — Linux for Apple devices', 'An open source Linux kernel port for iOS, iPadOS and visionOS on Apple Silicon. Explore the architecture, build instructions and Kotux Machine ABI.',
-  fill(read('index.html'), {...release, arrow, down, out, repository, story:section('Why Kotux?'), license:section('License and origins')}))
+page('/', 'Kotux — Linux for Apple devices', 'Kotux runs Linux on iOS, iPadOS and macOS on Apple silicon. Support for visionOS is experimental. Explore the open source kernel and Kotux Machine ABI.',
+  fill(read('index.html'), {...release, arrow, down, out, repository, platforms:section('Supported platforms'), story:section('Why Kotux?'), license:section('License and origins')}))
 
 const docList = chapters.map(ch => `<a class="chapter" href="${ch.path}"><div><strong>${ch.title}</strong><span>${ch.summary}</span></div>${arrow}</a>`).join('')
 page('/docs/', 'Documentation — Kotux', 'Guides and reference for building and embedding Kotux and working with the Kotux Machine ABI.',

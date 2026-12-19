@@ -9,10 +9,21 @@ application lifecycle, permission prompts and platform UI.
 
 ## macOS
 
-Create a connected Unix stream socket pair. Launch the native executable
-with the service end duplicated onto descriptor 3 and close redundant
-handles. [examples/boot.c](../examples/boot.c) shows the exchange. The
-service exits on peer EOF, including when a vCPU worker is waiting.
+On a Mac with Apple silicon, [build the native service](building.md#macos-service)
+from source. Launch `.build/native/kotux` as a separate executable for
+each machine. The Mac application owns the client end of the connection.
+
+1. Create a connected Unix stream socket pair with `socketpair(AF_UNIX, SOCK_STREAM, 0, pair)`.
+2. When launching the executable, map the service end to file descriptor 3
+   in the child. Close unused copies of both ends. The [service entry point](../service/main.c)
+   reads the control protocol on descriptor 3.
+3. Use the client end to check status and start the machine. The
+   [boot example](../examples/boot.c) shows the launch and handoff.
+   A client that runs guest programs continues with the
+   [virtual CPU protocol](protocol.md).
+4. After a clean halt or durable suspension, close the client socket and
+   wait for the service to exit. The service exits on peer EOF even when
+   a vCPU worker is waiting.
 
 ## iOS and iPadOS
 

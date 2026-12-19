@@ -3,14 +3,14 @@
   <div class="intro">
     <p class="eyebrow"><span></span> Open source kernel</p>
     <h1>Linux for<br>Apple devices<span>.</span></h1>
-    <p class="lead">Kotux brings the Linux kernel to iOS, iPadOS and visionOS. It runs as native code on Apple Silicon, inside a Darwin process.</p>
+    <p class="lead">Kotux brings the Linux kernel to iOS, iPadOS, macOS and visionOS. It runs as native code on Apple silicon inside a Darwin process.</p>
     <div class="actions">
       <a class="button" href="/docs/">Read the docs {{arrow}}</a>
       <a class="quick" href="#quick-start">Quick start {{down}}</a>
     </div>
   </div>
   <figure class="schematic">
-    <img src="/stack.svg" alt="From top to bottom, Linux userspace, the Kotux Linux kernel, iOS, iPadOS or visionOS, and Apple silicon." width="600" height="490">
+    <img src="/stack.svg" alt="From top to bottom, Linux userspace, the Kotux Linux kernel, iOS, iPadOS, macOS or visionOS, and Apple silicon." width="600" height="490">
   </figure>
 </section>
 <dl class="specs wrap">
@@ -21,8 +21,8 @@
 </dl>
 <section class="split wrap" id="quick-start">
   <div>
-    <h2>Quick start</h2>
-    <p>Build on an Apple Silicon Mac with Xcode, Git, Python 3, LLVM 22 and GNU Make 4.</p>
+    <h2>Try Kotux on your Mac</h2>
+    <p>Build the standalone macOS service from source on a Mac with Apple silicon. You’ll need Xcode, Git, Python 3, LLVM 22 and GNU Make 4.</p>
     <p>The <a href="{{repository}}/releases/download/v{{version}}/kotux-{{version}}-source.tar.gz">complete source archive</a> includes Linux and iSH for offline builds. The <a href="{{repository}}/releases/tag/v{{version}}">GitHub release</a> also includes unsigned extensions for iPhone, iPad and the ARM64 iOS Simulator.</p>
     <a class="textlink" href="/docs/building/">Build instructions {{arrow}}</a>
   </div>
@@ -35,16 +35,19 @@
 <span>$</span> scripts/build.sh native
 <span>$</span> scripts/test.sh</code></pre>
     </div>
-    <p class="note">To test a real boot, pass a disposable ARM64 ext4 image to <code>scripts/test.sh</code>. The probe stops at the first user instruction.</p>
+    <p class="note">To boot Linux, pass a disposable ARM64 ext4 image to <code>scripts/test.sh</code>. The probe launches the service and stops at the first userspace instruction.</p>
   </div>
+</section>
+<section class="split wrap" id="platforms">
+  <h2>Supported platforms</h2>
+  <div>{{platforms}}</div>
 </section>
 <section class="split wrap" id="architecture">
   <h2>How it works</h2>
   <div>
-    <p>Linux schedules tasks and manages virtual memory. The host supplies a virtual CPU to run ARM64 guest applications and a root filesystem.</p>
+    <p>Linux schedules tasks and manages virtual memory. The host supplies a root filesystem and a virtual CPU to run ARM64 guest applications.</p>
     <p><a href="/docs/machine-interface/">Kotux Machine ABI {{abi}}</a> is the documented interface for virtual CPUs, guest memory and virtual devices. The host and service share guest RAM and exchange registers and guest address translation requests through shared memory.</p>
     <p>When a guest program makes a Linux ARM64 system call, the virtual CPU exits and Linux handles the call. A Unix socket carries machine control messages.</p>
-    <p>On iPhone and iPad, an app extension runs the kernel in a separate process. Apple Vision Pro support is experimental. On native visionOS, the kernel runs as a framework inside the host app’s process.</p>
     <a class="textlink" href="/docs/architecture/">Explore the architecture {{arrow}}</a>
   </div>
 </section>

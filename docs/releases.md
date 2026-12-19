@@ -6,6 +6,11 @@ is the project version. The first stable release is
 Use the [complete source archive](https://github.com/jojule/kotux/releases/download/v1.0.0/kotux-1.0.0-source.tar.gz)
 for an offline build. It includes the pinned Linux and iSH archives.
 
+For macOS, [build the native service from source](building.md#macos-service).
+The prebuilt downloads are unsigned extensions for iPhone, iPad and the
+ARM64 iOS Simulator. The [experimental visionOS adapter](embedding.md#native-visionos)
+builds from source and runs in the host process.
+
 | Property | Release v1.0.0 | What it identifies |
 | --- | --- | --- |
 | Project release | 1.0.0 | Versioned source and documented client contract |

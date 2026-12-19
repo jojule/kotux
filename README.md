@@ -1,42 +1,48 @@
 # Kotux
 
-Kotux runs a Linux kernel on Apple Silicon for iOS, iPadOS and visionOS.
-It also builds a standalone macOS service for development and testing.
-Linux runs as native code inside a Darwin process. The host supplies a
-virtual CPU (vCPU) that executes ARM64 guest userspace instructions.
-On iPhone and iPad, the kernel runs in a separate app extension process.
-[Apple Vision Pro support](docs/embedding.md) is experimental. The native
-visionOS adapter currently runs in the host process.
-
-[Kotux Machine ABI 1.0](docs/machine-interface.md) is the documented
-interface for virtual CPUs, guest memory and virtual devices. Guest
-programs use the Linux ARM64 system call ABI.
+Kotux brings the Linux kernel to iOS, iPadOS, macOS and visionOS.
+The kernel runs as native code on Apple silicon inside a Darwin process.
+The host application supplies a root filesystem and a virtual CPU (vCPU)
+that executes ARM64 guest programs. Those programs use the Linux ARM64
+system call ABI.
 
 **[Kotux 1.0.0](https://github.com/jojule/kotux/releases/tag/v1.0.0)** · Linux 6.18.68 · checkpoint format 7.
-The release includes complete source and unsigned extensions for iPhone,
-iPad and the ARM64 iOS Simulator.
-
-To run applications, supply an ARM64 root filesystem and a virtual CPU.
-The supplied boot probe reaches the first user instruction without
-executing it.
+The [complete source archive](https://github.com/jojule/kotux/releases/download/v1.0.0/kotux-1.0.0-source.tar.gz)
+includes Linux and iSH. Build the macOS service from source. The release
+also provides unsigned extensions for iPhone, iPad and the ARM64 iOS Simulator.
 
 Created by [Joonas Lehtinen](https://jole.fi/). The [kotux.org website](Website/README.md)
 is built from the documentation in this repository.
 
-## Try it on a Mac
+## Supported platforms
 
-On Apple Silicon with Xcode, Git, Python 3, LLVM 22 and GNU Make 4 installed, run
+All four platforms use the same Linux kernel port and
+[Kotux Machine ABI 1.0](docs/machine-interface.md). Apple silicon is required.
+
+| Platform | How Kotux runs | Support |
+| --- | --- | --- |
+| [iOS](docs/embedding.md#ios-and-ipados) | App extension in a separate process | Supported |
+| [iPadOS](docs/embedding.md#ios-and-ipados) | App extension in a separate process | Supported |
+| [macOS](docs/embedding.md#macos) | Native executable in a separate process | Supported |
+| [visionOS](docs/embedding.md#native-visionos) | Framework in the host app’s process | Experimental |
+
+## Try Kotux on your Mac
+
+Build the standalone kernel service on a Mac with Apple silicon.
+You’ll need Xcode, Git, Python 3, LLVM 22 and GNU Make 4.
 
 ```sh
 git clone https://github.com/jojule/kotux.git
 cd kotux
+git switch --detach v1.0.0
 scripts/build.sh native
 scripts/test.sh
 ```
 
-To exercise a real Linux handoff, pass a disposable ARM64 ext4 image with
-/bin/bash to `scripts/test.sh /path/to/test.ext4`. The test uses a private
-copy. See [building](docs/building.md) for prerequisites and platform builds.
+The build produces the service at `.build/native/kotux` and an example
+client at `.build/native/boot`. To [test a Linux boot](docs/building.md#check-an-actual-boot),
+run `scripts/test.sh /path/to/test.ext4` with a disposable ARM64 ext4 image.
+The probe starts the service and stops at the first userspace instruction.
 
 ## How it fits together
 

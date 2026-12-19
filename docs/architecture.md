@@ -3,6 +3,8 @@
 Kotux builds a Linux kernel, a Darwin service and an independent client
 library. The service hosts one Linux machine. The host application supplies
 a virtual CPU (vCPU) to execute ARM64 guest userspace instructions.
+Each client chooses how to execute guest instructions. All clients use
+the same protocol to report register state and exit reasons to Kotux.
 
 [Kotux Machine ABI 1.0](machine-interface.md) is the documented
 interface for virtual CPUs, guest memory and virtual devices. Guest tasks
@@ -44,7 +46,13 @@ With a valid cached translation the vCPU can access guest RAM directly.
 Workers can sleep on a shared word. Control traffic uses a serialized
 socket and must continue while user execution is active.
 
-On macOS, iPhone and iPad, the service can terminate independently.
-The native visionOS worker shares the host's address space, permissions,
-signal handlers and failure domain. Its cleanup path is different. See
-[embedding](embedding.md) and the [trust model](../SECURITY.md).
+## Where the service runs
+
+On iOS and iPadOS, an app extension hosts the kernel in a separate process.
+On macOS, the client launches the native `kotux` executable as a separate
+process. In both cases, the service can terminate independently of the host.
+
+The experimental native visionOS adapter runs the service in a framework
+inside the host process. It shares the host’s address space, permissions
+and signal handlers. A service failure can terminate the host.
+See [embedding](embedding.md) and the [trust model](../SECURITY.md).

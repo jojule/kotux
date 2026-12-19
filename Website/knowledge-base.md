@@ -4,7 +4,7 @@
 
 ## What is Kotux?
 
-Kotux is an open source port of the Linux kernel to Apple Silicon. It lets developers embed a Linux machine in an application on iOS, iPadOS or visionOS. A standalone macOS service lets developers build, test and explore the same interfaces on a Mac. Apple Vision Pro support is experimental.
+Kotux is an open source port of the Linux kernel to Apple silicon. Kotux 1.0.0 supports iOS, iPadOS and macOS. Native visionOS support is experimental. All four platforms use the same kernel port and Kotux Machine ABI 1.0.
 
 Linux runs as native code inside a Darwin process. The Apple operating system continues to run the device. Inside the guest, Linux schedules tasks, manages memory, mounts filesystems, drives virtual devices and handles Linux system calls. The embedding application supplies a virtual CPU (vCPU) to execute ARM64 userspace instructions and a disk containing the guest programs.
 
@@ -18,23 +18,25 @@ To try the kernel itself, start with the [Mac quick start](https://kotux.org/#qu
 
 ### What runs natively? Does Kotux emulate Linux?
 
-The Linux kernel itself runs natively. The host supplies the execution mechanism for guest userspace. A guest application uses the Linux ARM64 system call ABI. When it makes a system call, the vCPU returns control to Linux, which handles the call for that task. The **Kotux Machine ABI** is the separate interface between a host and the kernel service.
+The Linux kernel itself runs natively. The host supplies the virtual CPU. Clients can use different ways of executing ARM64 guest instructions as long as they follow the same register, memory and exit protocol. A guest application uses the Linux ARM64 system call ABI. When it makes a system call, the vCPU returns control to Linux, which handles the call for that task. The **Kotux Machine ABI** is the separate interface between a host and the kernel service.
 
-Think of three layers, from top to bottom.
+The [homepage diagram](https://kotux.org/) shows four layers, from top to bottom.
 
 1. **Guest userspace** contains ARM64 programs and libraries from the guest disk. The host's vCPU executes their instructions.
 2. **The Kotux Linux kernel and service** manage tasks, virtual memory, system calls, storage and virtual devices.
-3. **iOS, iPadOS, visionOS or macOS** provides the underlying process, memory, filesystem and socket services.
+3. **iOS, iPadOS, macOS or visionOS** provides the underlying process, memory, filesystem and socket services.
+4. **Apple silicon** runs the Apple operating system and the native Kotux kernel code.
 
 The documented guest architecture is ARM64. A program also needs its loader, libraries and any required guest services. The presence of a kernel feature alone does not establish that a particular application or distribution will work.
 
-### Which platforms use a separate process?
+### Which platforms does Kotux support? Which use a separate process?
 
-| Platform | How the kernel runs |
-| --- | --- |
-| iPhone and iPad | An ExtensionFoundation app extension runs the kernel in a separate process. |
-| Apple Silicon Mac | A standalone service runs as a separate executable for development and testing. |
-| Native visionOS | An embedded dynamic framework runs on a serial worker in the host process. Support is experimental. |
+| Platform | How Kotux runs | Support |
+| --- | --- | --- |
+| iOS | App extension in a separate process | Supported |
+| iPadOS | App extension in a separate process | Supported |
+| macOS | Native executable in a separate process | Supported |
+| visionOS | Framework in the host app’s process | Experimental |
 
 Each service hosts one Linux machine. Native visionOS shares the host's address space, permissions, signal handlers and failure domain. A failure there can terminate the host. See [platform integration](https://kotux.org/docs/embedding/).
 
@@ -57,15 +59,22 @@ This guide covers [Kotux 1.0.0](https://github.com/jojule/kotux/releases/tag/v1.
 
 The project version, Linux version and ABI have independent meanings. A matching version number alone cannot identify the executable required to resume a saved machine. See [releases and compatibility](https://kotux.org/docs/releases/).
 
+### Can I use Kotux in a Mac application? Where is the Mac download?
+
+Yes. The standalone macOS service is a supported way to embed Kotux in an application on a Mac with Apple silicon. Build it from source with `scripts/build.sh native` and [launch it as a separate process](https://kotux.org/docs/embedding/#macos). The executable is `.build/native/kotux`. The example client is `.build/native/boot`.
+
+The [1.0.0 release](https://github.com/jojule/kotux/releases/tag/v1.0.0) provides the [complete source archive](https://github.com/jojule/kotux/releases/download/v1.0.0/kotux-1.0.0-source.tar.gz) with Linux and iSH for offline builds. There is no prebuilt macOS service in this release. The unsigned extension downloads target iPhone, iPad and the ARM64 iOS Simulator. They are not Mac executables.
+
 ## Getting started on a Mac
 
 ### How do I build Kotux and run the tests?
 
-Use an Apple Silicon Mac with Xcode, its command line tools, Git, Python 3, LLVM 22 and GNU Make 4. Choose a checkout path without spaces. Run these commands in a terminal.
+Use a Mac with Apple silicon, Xcode, its command line tools, Git, Python 3, LLVM 22 and GNU Make 4. Choose a checkout path without spaces. Run these commands in a terminal.
 
 ```sh
-git clone --branch v1.0.0 https://github.com/jojule/kotux.git
+git clone https://github.com/jojule/kotux.git
 cd kotux
+git switch --detach v1.0.0
 scripts/build.sh native
 scripts/test.sh
 ```
@@ -92,13 +101,13 @@ Run `scripts/build.sh TARGET` from the repository root. Mobile builds target ARM
 
 | Target | SDK | Intended use |
 | --- | --- | --- |
-| `native` | `macosx` | Mac service and boot probe |
+| `native` | `macosx` | Standalone macOS kernel service and boot probe |
 | `ios` | `iphonesimulator` | iPhone or iPad simulator |
 | `device` | `iphoneos` | Physical iPhone or iPad |
-| `xrsimulator` | `xrsimulator` | visionOS simulator |
-| `xros` | `xros` | Physical Apple Vision Pro |
+| `xrsimulator` | `xrsimulator` | visionOS simulator (experimental) |
+| `xros` | `xros` | Apple Vision Pro (experimental) |
 
-The archives are `kernel.a`, `libKotuxService.a` and `libKotuxClient.a` in `.build/TARGET/`. For example, `scripts/build.sh device` produces archives for a physical phone or tablet. The embedding project supplies the signed app and extension targets.
+The archives are `kernel.a`, `libKotuxService.a` and `libKotuxClient.a` in `.build/TARGET/`. For example, `scripts/build.sh device` produces archives for a physical phone or tablet. On iOS and iPadOS the build also produces an unsigned extension executable and manifest. The embedding project packages and signs the extension.
 
 Append `-verify` to a target, for example `scripts/build.sh native-verify` or `scripts/build.sh device-verify`, to compare dirty-page tracking against a full RAM scan during development. A mismatch prevents publication of that checkpoint. The extension manifest `Kotux.json` records `verify_dirty` as a boolean. For a verification extension, select the matching artifact directory (such as `.build/device-verify/extension`) and set `KOTUX_VERIFY_DIRTY=YES` in Debug only. Normal builds use `verify_dirty: false`. Build one variant of a given SDK at a time. `FAULT_TESTS=1 scripts/build.sh native` also builds fault and disconnected-socket test executables. See the [build script](https://github.com/jojule/kotux/blob/main/scripts/build.sh).
 
@@ -119,7 +128,7 @@ If the SDK cannot be located, check that the selected Xcode includes the target 
 
 Kotux overlays the pinned iSH `arch/ish` port on Linux, applies patches and adds its drivers and supervisor. [AUTHORS](https://github.com/jojule/kotux/blob/main/AUTHORS) describes additional adapted code and its origins. The build verifies both upstream archives by SHA-256 on every build.
 
-For offline use, put both matching archives in `.build/downloads/`. The exact filenames and checksums are in [linux.sha256](https://github.com/jojule/kotux/blob/main/kernel/linux.sha256) and [ish.sha256](https://github.com/jojule/kotux/blob/main/kernel/ish.sha256). The iSH input is a Git archive of `arch/ish`, `COPYING` and `LICENSES` at the pinned revision, created with `tar.umask=0002`. A generic repository download can have different contents or metadata. If verification fails, obtain the matching input and check it again. Keep the pinned checksums intact.
+For offline use, extract the [complete 1.0.0 source archive](https://github.com/jojule/kotux/releases/download/v1.0.0/kotux-1.0.0-source.tar.gz). It includes both matching archives in `.build/downloads/`. The exact filenames and checksums are in [linux.sha256](https://github.com/jojule/kotux/blob/main/kernel/linux.sha256) and [ish.sha256](https://github.com/jojule/kotux/blob/main/kernel/ish.sha256). The iSH input is a Git archive of `arch/ish`, `COPYING` and `LICENSES` at the pinned revision, created with `tar.umask=0002`. A generic repository download can have different contents or metadata. If verification fails, obtain the matching input and check it again. Keep the pinned checksums intact.
 
 ## Guest disks, startup and consoles
 
@@ -172,19 +181,19 @@ The client supplies the vCPU, disk, console descriptors, user interface, permiss
 
 ### How do I launch the macOS service?
 
-Create a connected Unix stream socket pair. Launch `.build/native/kotux` with the service end duplicated onto file descriptor 3. Close redundant handles and use the other end for the control protocol. The service exits when it sees end of file, including when a vCPU worker is waiting. The [boot example](https://github.com/jojule/kotux/blob/main/examples/boot.c) shows the socket setup. Running the executable alone omits the client connection.
+For each machine, create a connected Unix stream socket pair and launch `.build/native/kotux` in a separate process with the service end duplicated onto file descriptor 3. Close redundant handles and use the other end for the control protocol. The service exits when it sees end of file, including when a vCPU worker is waiting. The [boot example](https://github.com/jojule/kotux/blob/main/examples/boot.c) shows the socket setup. Running the executable alone omits the client connection. After a clean halt or durable suspension, close the client socket and wait for the process to exit.
 
 ### How do I connect an iPhone or iPad extension?
 
-1. Create an ExtensionFoundation extension target with [KotuxService.swift](https://github.com/jojule/kotux/blob/main/apple/ios/KotuxService.swift) and [Service.h](https://github.com/jojule/kotux/blob/main/service/Service.h) as the bridging header. Place the extension bundle ID under the host ID.
+1. Build or download the [unsigned extension](https://kotux.org/docs/building/#iphone-and-ipad-extensions) and keep `LinuxKernel` and `Kotux.json` together. Create an ExtensionFoundation extension target without a compile or link phase. Use the matching [extension settings](https://github.com/jojule/kotux/blob/main/apple/ios/Extension.xcconfig) and set `KOTUX_SOURCE` and `KOTUX_ARTIFACT_DIR`. Place the extension bundle ID under the host ID.
 2. Declare a non-UI extension point in the host. Use its full identifier for `KOTUX_EXTENSION_POINT` in the [extension plist](https://github.com/jojule/kotux/blob/main/apple/Info.plist). Set `KOTUX_APP_GROUP` to the same provisioned group in [both targets' entitlements](https://github.com/jojule/kotux/blob/main/apple/Shared.entitlements). Store the disk and checkpoint files in that shared container.
-3. Keep the kernel and service in the extension. Use the [extension settings and linker flags](https://kotux.org/docs/embedding/#ios-and-ipados) in both Debug and Release. Embed and sign the extension, then record its executable UUID.
+3. Follow the [embedding guide](https://kotux.org/docs/embedding/#ios-and-ipados) to install the pair with `apple/ios/artifact.py` and include the privacy manifest. Embed and sign the extension. Verify the UUID against `Kotux.json`. Do not relink or strip the executable.
 4. Discover the extension by bundle ID. Launch an `AppExtensionProcess`, open an XPC connection and transfer the service socket once through `attach(_:reply:)`. A zero reply means the socket is ready. Retain the process and connection during operation.
 5. After a clean halt or durable suspension, close the socket and wait for termination before launching a replacement. Stop workers and discard translations and mappings on disconnect.
 
 ### Why does extension startup return ENOEXEC or EALREADY?
 
-For `ENOEXEC`, inspect the linked extension executable with `otool -l`. Check that `__DATA` contains `__kotux_data`, `__kotux_bss` and `__percpu`. The service needs these sections even on a cold boot. Set `ENABLE_DEBUG_DYLIB = NO`, `DEAD_CODE_STRIPPING = NO`, `APPLICATION_EXTENSION_API_ONLY = YES` and `SKIP_INSTALL = YES`. Check the force-load and section-alignment flags. The usual link guard is `_kotux_ram_map`. The verification build uses `_kotux_ram_verify`.
+For `ENOEXEC`, check that the packaged executable matches the extension pair for this platform and release. Inspect it with `otool -l` and check for `__kotux_data`, `__kotux_bss` and `__percpu`. Kotux’s linker sets up these sections. Use the original executable and its matching manifest if a packaging step stripped or relinked the binary.
 
 For `EALREADY` from the Swift attachment method, check whether the same extension instance already accepted a stream. Each instance accepts one attachment. A second machine start on an already active service can also return `EALREADY`. [Extension startup](https://kotux.org/docs/embedding/#ios-and-ipados)
 

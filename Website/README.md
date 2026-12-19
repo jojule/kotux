@@ -17,8 +17,8 @@ a change. For a one-time build, use `npm run build` and `npm run preview`.
 Run `npm test` to rebuild and verify the pages, links, guide coverage,
 platform support note, release metadata and attribution.
 
-The [homepage](index.html) uses the project's README for the name and
-license sections. The [generator](scripts/build.mjs) reads the project
+The [homepage](index.html) uses the project's README for the platform table,
+name and license sections. The [generator](scripts/build.mjs) reads the project
 version, Linux release, Kotux Machine ABI and checkpoint format from the
 repository. It renders [docs/](../docs/), SECURITY.md and CONTRIBUTING.md as
 static HTML, with the order and summaries in [the catalog](src/catalog.mjs).

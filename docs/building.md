@@ -1,6 +1,6 @@
 # Building Kotux
 
-Use an Apple Silicon Mac with Xcode, command line tools, the target SDKs,
+Use a Mac with Apple silicon, Xcode, its command line tools, the target SDKs,
 Python 3, Git, LLVM 22 and GNU Make 4. The platform targets use ARM64 and
 the mobile deployment target is 26.0. Choose a full Xcode installation with
 DEVELOPER_DIR when multiple installations are present.
@@ -8,6 +8,7 @@ DEVELOPER_DIR when multiple installations are present.
 ```sh
 git clone https://github.com/jojule/kotux.git
 cd kotux
+git switch --detach v1.0.0
 export LLVM_BIN=/opt/homebrew/opt/llvm/bin
 export GMAKE=gmake
 export JOBS=8
@@ -20,8 +21,8 @@ scripts/test.sh
 | native | macosx | native/kotux and native/boot plus archives |
 | ios | iphonesimulator | ios/ |
 | device | iphoneos for phones and tablets | device/ |
-| xrsimulator | xrsimulator | xrsimulator/ |
-| xros | xros | xros/ |
+| xrsimulator | xrsimulator | xrsimulator/ (experimental) |
+| xros | xros | xros/ (experimental) |
 
 Each directory contains kernel.a, libKotuxService.a and libKotuxClient.a.
 Append `-verify` to any target for a development service that compares
@@ -34,6 +35,17 @@ for an iPhone or iPad. Outputs go into separate directories such as
 `FAULT_TESTS=1 scripts/build.sh native` also produces separate
 fault and disconnected-socket test executables. These variants are for
 development. Build one variant of a given SDK at a time.
+
+## macOS service
+
+The `native` target builds the standalone kernel service from source.
+A Mac application can launch `.build/native/kotux` as a separate process
+and use `.build/native/libKotuxClient.a` to communicate with it.
+See [embedding on macOS](embedding.md#macos) for the socket setup.
+
+`scripts/test.sh` runs the interface and service tests. To start the
+service with the example client, [supply a test disk](#check-an-actual-boot).
+The client at `.build/native/boot` stops before executing guest code.
 
 ## iPhone and iPad extensions
 

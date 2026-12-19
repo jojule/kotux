@@ -41,9 +41,23 @@ assert(reference.includes(`href="${sourceRoot}include/kotux/Machine.h"`))
 assert(read(filename('/docs/embedding/')).includes(`href="${sourceRoot}apple/ios/KotuxService.swift"`))
 assert(reference.includes('href="/docs/protocol/"'))
 assert(home.includes('href="/license/"'))
-const architecture = home.match(/id="architecture">([\s\S]*?)<\/section>/)?.[1]
-assert.match(architecture, /iPhone and iPad[^<]*app extension[^<]*separate process/)
-assert.match(architecture, /Apple Vision Pro support is experimental\.[^<]*visionOS[^<]*framework[^<]*host app/)
+const platforms = home.match(/id="platforms">([\s\S]*?)<\/section>/)?.[1]
+const knowledge = read('knowledge-base.md')
+const stack = read('dist/stack.svg')
+for (const label of ['iOS · iPadOS', 'macOS · visionOS']) assert(stack.includes('>' + label + '</tspan>'))
+const rows = [...platforms.matchAll(/<tr>([\s\S]*?)<\/tr>/g)].slice(1)
+const support = {iOS:'Supported', iPadOS:'Supported', macOS:'Supported', visionOS:'Experimental'}
+const observed = {}
+for (const [, row] of rows) {
+  const [platform, integration, status] = row.replace(/<[^>]*>/g, '').trim().split('\n')
+  observed[platform] = status
+  assert(knowledge.includes(`| ${platform} | ${integration} | ${status} |`), platform)
+}
+assert.deepEqual(observed, support)
+assert(home.includes('standalone macOS service from source'))
+assert(read(filename('/docs/embedding/')).includes('file descriptor 3'))
+assert(read(filename('/docs/building/')).includes('.build/native/kotux'))
+assert(releases.includes('build the native service from source'))
 const security = read(filename('/docs/security/'))
 assert(security.includes(`href="${repository}/security/advisories/new"`))
 assert(security.includes('href="https://jole.fi/">jole.fi</a>'))
@@ -85,4 +99,4 @@ for (const [, href] of read('dist/site.css').matchAll(/url\("([^"]+)"\)/g)) {
 for (const name of readdirSync('dist',{recursive:true})) {
   assert(!/\.(?:md|tar|gz|xz|a|c|h|sh|py|m?js)$/.test(name), name)
 }
-console.log(`Checked ${paths.length} pages, all guide sources, local links, assets, Stand widget, analytics policy and author credit`)
+console.log(`Checked ${paths.length} pages, platform support, knowledge base, all guide sources, local links, assets, Stand widget, analytics policy and author credit`)

@@ -134,6 +134,10 @@ table { border-collapse: collapse; font-size: 15.5px; min-width: 500px; width: 1
 th, td { padding: 12px; border-bottom: 1px solid var(--line); vertical-align: top }
 th { font-weight: 570; background: #edf0f6 }
 td:first-child { font: 14px/1.5 var(--mono) }
+#platforms .table { margin: 20px 0 0 }
+#platforms table { min-width: 0 }
+#platforms td { vertical-align: middle }
+#platforms td:last-child { color: var(--quiet) }
 .pager { display: flex; justify-content: space-between; gap: 24px; border-top: 1px solid var(--line); padding-top: 24px; margin-top: 55px; font-size: 16px }
 .pager a + a { text-align: right }
 details { border-top: 1px solid var(--line) }
@@ -186,6 +190,10 @@ summary { padding: 15px 0; color: var(--blue); cursor: pointer }
   .term-title { padding: 12px 14px }
   .note, footer a { font-size: 14px }
   .table, pre { font-size: 13px }
+  #platforms table, #platforms td:first-child { font-size: 14px }
+  #platforms :is(th,td) { padding: 10px 6px }
+  #platforms :is(th,td):first-child { padding-left: 0 }
+  #platforms :is(th,td):last-child { padding-right: 0 }
   article pre { white-space: pre-wrap; overflow-wrap: anywhere; padding: 14px }
   article pre:has(.language-text), .reading pre { white-space: pre; overflow: auto }
   .index h1, article h1 { font-size: clamp(32px,9vw,42px) }

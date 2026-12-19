@@ -27,7 +27,7 @@ const leads = (y, n, step, length) => mirrored(repeat(n, i => {
 const label = (x, y, text, lines, style = '') => `<g transform="translate(${x} ${y})" class="${style}">
   <path d="M0 0l27 -13.5H${373-x}" fill="none" stroke="#405ea6"/>
   <circle r="4.2" fill="#234fdb" stroke="#fff" stroke-width="1.5"/>
-  <text class="wide" x="${381-x}" y="-10">${text}</text>
+  ${text ? `<text class="wide" x="${381-x}" y="-10">${text}</text>` : ''}
   <text class="compact" y="${-8-(lines.length-1)*12}">${lines.map((line,i) =>
     `<tspan x="${381-x}" dy="${i ? 24 : 0}">${line}</tspan>`).join('')}</text>
 </g>`
@@ -58,8 +58,8 @@ export default `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 490">
 <style>
   text { font: 16px ui-monospace, Menlo, monospace; fill: #2f4675 }
   .kernel text { fill: #1644c9; font-weight: bold }
-  .platform .wide { font-size: 14px }
   .compact { display: none }
+  .platform .compact { display: block }
   @media (max-width: 500px) {
     .wide { display: none }
     .compact { display: block; font-size: 21px }
@@ -144,6 +144,6 @@ ${tile(118, .9, '#f4f8ff', '#92b1fd', `<path d="M-80 -56v-14q0 -10 10 -10H70q10 
 
 ${label(314,118,'Linux userspace',['Linux userspace'])}
 ${label(331,231,'Kotux Linux kernel',['Kotux','Linux kernel'],'kernel')}
-${label(310,330,'iOS · iPadOS · visionOS',['iOS · iPadOS','visionOS'],'platform')}
+${label(310,330,null,['iOS · iPadOS','macOS · visionOS'],'platform')}
 ${label(331,395,'Apple silicon',['Apple silicon'])}
 </svg>`
