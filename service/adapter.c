@@ -21,6 +21,11 @@ _Static_assert(KOTUX_MAX_CPUS == MACHINE_CPUS, "machine configuration");
 
 void machine_code_write(void) { atomic_fetch_add(&server_machine->writes, 1); }
 void emu_poke_cpu(int i) { atomic_store(&server_machine->cpu[i].irq, 1); }
+// Only run_user hands the slot to the client. Bit 1 marks a waiter,
+// so both 1 and 3 mean userspace. No slot payload is read by the timer.
+int emu_cpu_in_user(int cpu) {
+    return atomic_load_explicit(&server_machine->cpu[cpu].turn, memory_order_relaxed) & 1u;
+}
 void tlb_flush_all(void) { invalidate_pages(server_machine, get_smp_processor_id(), 0, 0); }
 // Called with every CPU parked. A cached writable translation would
 // otherwise let the client store after the cut without a new dirty bit.

@@ -107,3 +107,32 @@ offer, then requests execute access to the initial PC. It can return a page
 fault to Linux and retry. It prints the first instruction and closes the
 connection. Running guest commands, suspending and resuming require a
 virtual CPU. Do not use the probe on valuable data.
+
+## Check guest CPU time
+
+Use the same ARM64 guest, client and CPU settings with each kernel.
+Cold boot a disposable disk for each run. A suspended machine still
+requires its original executable. The boot probe alone cannot run this test.
+
+Use the test files from the checkout containing the fix for both runs.
+Build the static probe on ARM64 Linux with GCC, or cross-compile it with
+`aarch64-linux-gnu-gcc`. No guest C library is required for the probe.
+
+```sh
+gcc -nostdlib -static -no-pie -o cputime tests/cputime.S
+```
+
+Copy `cputime` and `tests/cputime.sh` into the same guest directory.
+Run this in an otherwise idle guest with Bash, awk and /bin/sleep.
+
+```sh
+chmod +x cputime
+bash cputime.sh ./cputime
+```
+
+The script prints elapsed, user and system seconds for each workload.
+On 1.0.0 the spin check should fail. With the fix, at least 80% of the
+spin loop’s CPU time should be user time, repeated `getpid` calls should
+consume measurable system time, and a one-second sleep should use less
+than 100 ms of CPU. Repeat for each execution engine. Compare the split
+over several runs because individual ticks can vary.

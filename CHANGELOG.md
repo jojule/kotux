@@ -1,5 +1,10 @@
 # Changes
 
+## 1.0.1 (unreleased)
+
+- Fix guest CPU accounting so Linux reports user and system time separately.
+  Existing Machine ABI 1.0 clients require no changes.
+
 ## [1.0.0](https://github.com/jojule/kotux/releases/tag/v1.0.0) · 2026-12-18
 
 - Linux 6.18.68 with a Darwin port based on arch/ish and ARM64 guest userspace.

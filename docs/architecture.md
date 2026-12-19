@@ -56,3 +56,20 @@ The experimental native visionOS adapter runs the service in a framework
 inside the host process. It shares the host’s address space, permissions
 and signal handlers. A service failure can terminate the host.
 See [embedding](embedding.md) and the [trust model](../SECURITY.md).
+
+## Guest CPU time
+
+Linux accounts for guest CPU time on scheduler ticks. In 1.0.0 every
+tick appeared to interrupt kernel work, so even a loop running entirely
+in userspace could report all its CPU time as system time.
+
+The 1.0.1 fix samples the [vCPU turn](protocol.md) when the timer
+interrupt is queued. A client turn represents guest userspace. A service
+turn covers work such as handling system calls and translating addresses.
+By the time Linux handles a pending interrupt, the service has the turn
+again. Kotux therefore keeps the sampled mode with the interrupt until
+delivery. Linux still accounts for each tick once, including idle time.
+
+These are guest CPU estimates. The split can vary with the execution
+engine and tick timing. CPU time summed across threads can exceed elapsed
+time. See the [guest regression test](building.md#check-guest-cpu-time).
