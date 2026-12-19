@@ -12,7 +12,10 @@ visionOS adapter currently runs in the host process.
 interface for virtual CPUs, guest memory and virtual devices. Guest
 programs use the Linux ARM64 system call ABI.
 
-**Status** — 1.0.0-dev, Linux 6.18.68, checkpoint format 7.
+**[Kotux 1.0.0](https://github.com/jojule/kotux/releases/tag/v1.0.0)** · Linux 6.18.68 · checkpoint format 7.
+The release includes complete source and unsigned extensions for iPhone,
+iPad and the ARM64 iOS Simulator.
+
 To run applications, supply an ARM64 root filesystem and a virtual CPU.
 The supplied boot probe reaches the first user instruction without
 executing it.

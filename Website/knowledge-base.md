@@ -44,11 +44,11 @@ Each service hosts one Linux machine. Native visionOS shares the host's address 
 
 ### Which version does this guide describe?
 
-This guide covers [Kotux source revision e19ba3d](https://github.com/jojule/kotux/tree/e19ba3de411f9f164b93b6f2a93e67985e64531b). Check the version and commit of the checkout you are using when comparing behavior.
+This guide covers [Kotux 1.0.0](https://github.com/jojule/kotux/releases/tag/v1.0.0). Check the version and commit of the checkout you are using when comparing behavior.
 
 | Identifier | Value in this revision |
 | --- | --- |
-| Kotux project version | `1.0.0-dev` (development version) |
+| Kotux project version | `1.0.0` (stable) |
 | Linux kernel | `6.18.68` |
 | Kotux Machine ABI | `1.0` |
 | Wire identifier | `0x54580105` |
@@ -64,7 +64,7 @@ The project version, Linux version and ABI have independent meanings. A matching
 Use an Apple Silicon Mac with Xcode, its command line tools, Git, Python 3, LLVM 22 and GNU Make 4. Choose a checkout path without spaces. Run these commands in a terminal.
 
 ```sh
-git clone https://github.com/jojule/kotux.git
+git clone --branch v1.0.0 https://github.com/jojule/kotux.git
 cd kotux
 scripts/build.sh native
 scripts/test.sh

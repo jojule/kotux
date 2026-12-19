@@ -1,10 +1,12 @@
 # Releases and compatibility
 
 Kotux uses semantic versioning independently of Linux. [VERSION](../VERSION)
-is the project version. The current development line is 1.0.0-dev. The
-first stable tag would be v1.0.0 after release validation.
+is the project version. The first stable release is
+[Kotux 1.0.0](https://github.com/jojule/kotux/releases/tag/v1.0.0).
+Use the [complete source archive](https://github.com/jojule/kotux/releases/download/v1.0.0/kotux-1.0.0-source.tar.gz)
+for an offline build. It includes the pinned Linux and iSH archives.
 
-| Property | Example for the first stable release | What it identifies |
+| Property | Release v1.0.0 | What it identifies |
 | --- | --- | --- |
 | Project release | 1.0.0 | Versioned source and documented client contract |
 | Upstream Linux | 6.18.68 | Guest kernel baseline, independently upgraded |
@@ -12,6 +14,20 @@ first stable tag would be v1.0.0 after release validation.
 | Checkpoint format | 7 | Record layout. Publication marker format is 3 |
 | Build identity | Mach-O UUID | Exact linked kernel executable or framework for a platform |
 | Source identity | Git commit and SHA-256 | Commit and checksum of the complete source archive |
+
+## Extension identity
+
+The 1.0.0 extension packages preserve the tested executables from
+[06f6c60](https://github.com/jojule/kotux/commit/06f6c60b565e357ab25abf50cd7cddfd2c67b2b3).
+Only release metadata and documentation changed between that commit and
+the tag. In `Kotux.json`, `commit` identifies the release source and
+`build_commit` identifies the checkout used to link the executable.
+Keep each executable with its matching manifest.
+
+| Platform | Mach-O UUID |
+| --- | --- |
+| iPhone and iPad | `FFEC7306-1958-37C9-AA44-4AB3A8D011C5` |
+| ARM64 iOS Simulator | `EB1D89A5-CA17-3043-8B71-2E3EA23C950E` |
 
 ## Change policy
 
