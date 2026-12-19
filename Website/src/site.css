@@ -35,7 +35,7 @@ a:hover { text-decoration: none; color: #13329e }
 .skip:focus { top: 0; left: 1em }
 .wrap { width: min(1140px, 100% - 2 * var(--gutter)); margin-inline: auto }
 .mast { border-bottom: 1px solid var(--line) }
-.mast .wrap, .brand, .mast nav, footer, .actions, .actions a, .textlink, .eyebrow, .term-title, .chapter, .author {
+.mast .wrap, .brand, .mast nav, footer, .actions, .actions a, .textlink, .eyebrow, .term-title, .chapter, .specs a {
   display: flex;
   align-items: center;
 }
@@ -79,6 +79,8 @@ p { color: var(--body); font-size: 18px; line-height: 1.6; letter-spacing: .002e
 .schematic img { display: block; width: 100%; height: auto }
 .specs { display: grid; grid-template-columns: repeat(4,1fr); border-block: 1px solid var(--line); padding-block: 30px }
 .specs div + div { border-left: 1px solid var(--line); padding-left: 22% }
+.specs a { width: fit-content; gap: 5px; text-decoration: none }
+.specs a:hover { text-decoration: underline }
 dt { color: var(--quiet); letter-spacing: .055em }
 dd { margin-top: 8px; font: 400 22px/1.25 var(--mono); letter-spacing: -.045em }
 .split { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); gap: 10%; padding-block: 84px; scroll-margin: 10px }
@@ -98,9 +100,7 @@ pre { overflow: auto; line-height: 1.65; font-size: 14px; tab-size: 4 }
 .note { color: var(--quiet); margin-top: 17px }
 :not(pre) > code { font-size: .87em; background: #edf0f6; border-radius: 4px; padding: 1px 4px }
 footer { padding-block: 35px; gap: 26px; flex-wrap: wrap }
-footer .brand { font-size: 21px; gap: 8px }
-.author { margin-right: auto; gap: 4px }
-.author svg { width: 14px }
+footer .brand { font-size: 21px; gap: 8px; margin-right: auto }
 
 /* Guides use the same navigation and type as the project overview. */
 .reading { width: min(800px, 100% - 2 * var(--gutter)); margin: 82px auto 108px }
@@ -165,7 +165,7 @@ summary { padding: 15px 0; color: var(--blue); cursor: pointer }
   article, p { font-size: 17px }
   article h2 { font-size: 27px }
   footer { gap: 20px }
-  .author { flex-basis: 55% }
+  footer .brand { flex-basis: 100% }
 }
 @media(max-width: 550px) {
   .brand { gap: 7px; font-size: 24px }

@@ -47,7 +47,7 @@ function page(path, title, description, content) {
   const active = path.startsWith('/docs/') && path !== '/docs/releases/' ? '/docs/' : path
   const navigation = nav.map(([href, text]) =>
     `<a href="${href}"${href === active ? ' aria-current="page"' : ''}>${text}</a>`).join('')
-  const html = fill(layout, {path, title:escape(title), description:escape(description), navigation, content, out, repository, github})
+  const html = fill(layout, {path, title:escape(title), description:escape(description), navigation, content, repository, github})
   if (path === '/404.html') return output('404.html', html)
   urls.push('https://kotux.org' + path)
   output(path.slice(1) + 'index.html', html)
@@ -99,7 +99,7 @@ function section(title) {
   return markdown('README.md', part.slice(title.length))
 }
 page('/', 'Kotux — Linux for Apple devices', 'An open source Linux kernel port for iOS, iPadOS and visionOS on Apple Silicon. Explore the architecture, build instructions and Kotux Machine ABI.',
-  fill(read('index.html'), {...release, arrow, down, repository, story:section('Why Kotux?'), license:section('License and origins')}))
+  fill(read('index.html'), {...release, arrow, down, out, repository, story:section('Why Kotux?'), license:section('License and origins')}))
 
 const docList = chapters.map(ch => `<a class="chapter" href="${ch.path}"><div><strong>${ch.title}</strong><span>${ch.summary}</span></div>${arrow}</a>`).join('')
 page('/docs/', 'Documentation — Kotux', 'Guides and reference for building and embedding Kotux and working with the Kotux Machine ABI.',

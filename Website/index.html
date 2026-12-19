@@ -14,7 +14,7 @@
   </figure>
 </section>
 <dl class="specs wrap">
-  <div><dt>Project version</dt><dd>{{version}}</dd></div>
+  <div><dt>Latest release</dt><dd><a href="{{repository}}/releases/tag/v{{version}}" aria-label="Kotux {{version}} on GitHub">{{version}} {{out}}</a></dd></div>
   <div><dt>Linux kernel</dt><dd>{{linux}}</dd></div>
   <div><dt>Kotux Machine ABI</dt><dd>{{abi}}</dd></div>
   <div><dt>Checkpoint format</dt><dd>{{checkpoint}}</dd></div>
@@ -22,7 +22,8 @@
 <section class="split wrap" id="quick-start">
   <div>
     <h2>Quick start</h2>
-    <p>Build the service on an Apple Silicon Mac with Xcode, Git, Python 3, LLVM 22 and GNU Make 4.</p>
+    <p>Build on an Apple Silicon Mac with Xcode, Git, Python 3, LLVM 22 and GNU Make 4.</p>
+    <p>The <a href="{{repository}}/releases/download/v{{version}}/kotux-{{version}}-source.tar.gz">complete source archive</a> includes Linux and iSH for offline builds. The <a href="{{repository}}/releases/tag/v{{version}}">GitHub release</a> also includes unsigned extensions for iPhone, iPad and the ARM64 iOS Simulator.</p>
     <a class="textlink" href="/docs/building/">Build instructions {{arrow}}</a>
   </div>
   <div>
@@ -30,6 +31,7 @@
       <div class="term-title"><svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="m3 5 5 5-5 5m7 0h7"/></svg> macOS</div>
       <pre><code><span>$</span> git clone {{repository}}.git
 <span>$</span> cd kotux
+<span>$</span> git switch --detach v{{version}}
 <span>$</span> scripts/build.sh native
 <span>$</span> scripts/test.sh</code></pre>
     </div>
@@ -51,6 +53,6 @@
   <div>
     {{story}}
     {{license}}
-    <p>Created by <a href="https://jole.fi/">Joonas Lehtinen</a>.</p>
+    <p>Created by <a href="https://jole.fi/" rel="author">Joonas Lehtinen</a>.</p>
   </div>
 </section>

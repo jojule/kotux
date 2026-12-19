@@ -21,6 +21,15 @@ assert(policy.includes('connect-src https://api.stand.chat wss://api.stand.chat 
 const repository = 'https://github.com/jojule/kotux'
 const sourceRoot = repository + '/blob/main/'
 assert(home.includes('<pre><code><span>$</span> git clone ' + repository + '.git\n<span>$</span> cd kotux\n'))
+const tag = 'v' + read('../VERSION').trim()
+const releases = read(filename('/docs/releases/'))
+assert(home.includes('<span>$</span> git switch --detach ' + tag + '\n'))
+for (const html of [home, releases]) {
+  assert(html.includes(`href="${repository}/releases/tag/${tag}"`))
+  assert(html.includes(`href="${repository}/releases/download/${tag}/kotux-${tag.slice(1)}-source.tar.gz"`))
+}
+const about = home.match(/id="about">([\s\S]*?)<\/section>/)?.[1]
+assert(about.includes('href="https://jole.fi/" rel="author">Joonas Lehtinen</a>'))
 assert(existsSync('dist/octicons-license.txt'))
 const reference = read(filename('/docs/machine-interface/'))
 const version = reference.match(/Kotux Machine ABI (\d+\.\d+)/)?.[1]
@@ -50,7 +59,8 @@ for (const path of paths) {
   assert.equal(html.match(/<script\b/gi)?.length, 1, path)
   assert(html.includes(widget), path)
   assert(html.includes('<meta name="author" content="Joonas Lehtinen">'), path)
-  assert(html.includes('href="https://jole.fi/" rel="author">Joonas Lehtinen'), path)
+  const footer = html.match(/<footer\b[^>]*>([\s\S]*?)<\/footer>/)?.[1]
+  assert(footer && !/jole\.fi|Joonas Lehtinen/.test(footer), path)
   assert(html.includes(`rel="canonical" href="${origin}${path}"`), path)
   if (path !== '/404.html') assert(sitemap.includes(`<loc>${origin}${path}</loc>`))
   for (const [, href] of html.matchAll(/(?:src|href)="([^"]+)"/g)) {
