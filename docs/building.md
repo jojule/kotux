@@ -8,7 +8,7 @@ DEVELOPER_DIR when multiple installations are present.
 ```sh
 git clone https://github.com/jojule/kotux.git
 cd kotux
-git switch --detach v1.0.2
+git switch --detach v1.0.3
 export LLVM_BIN=/opt/homebrew/opt/llvm/bin
 export GMAKE=gmake
 export JOBS=8
@@ -161,7 +161,10 @@ node socket-activity.cjs check ADDRESS PORT
 
 The guest checks 5,000 TCP replies while a second process opens and
 closes 15,000 UDP listeners. Require the PASS line, a responsive shell
-and a clean shutdown. Repeat on fresh boots because interrupt delivery
+and a clean shutdown. Check the kernel console for warnings, especially
+`refcount_t` messages, even if all TCP replies arrived. Discard a run
+with missing logs and treat any kernel warning as a failure.
+Repeat on fresh boots because interrupt delivery
 depends on timing. Stop the responder with Control-C. A freeze can block
 the guest's own timeout, so monitor completion from the host.
 

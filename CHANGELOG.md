@@ -1,8 +1,8 @@
 # Changes
 
-## 1.0.3 (unreleased)
+## [1.0.3](https://github.com/jojule/kotux/releases/tag/v1.0.3) · 2026-12-19
 
-- Serialize TCP connection setup with the first readiness notification.
+- Fix intermittent TCP timeouts and socket reference-count warnings.
   Queued events now take a reference to a live socket by ID. Late events
   for closed sockets are ignored, including during concurrent UDP turnover.
   Machine ABI 1.0 remains unchanged.
