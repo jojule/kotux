@@ -136,3 +136,38 @@ spin loop’s CPU time should be user time, repeated `getpid` calls should
 consume measurable system time, and a one-second sleep should use less
 than 100 ms of CPU. Repeat for each execution engine. Compare the split
 over several runs because individual ticks can vary.
+
+## Check concurrent socket activity
+
+Run this test on a disposable two-CPU ARM64 guest on the same Mac as the
+host endpoint, with Node.js available on both. Use the test file from
+this checkout for both kernels. Use an otherwise idle host on a trusted
+local network. Start the local responder with the Mac's own IPv4 address
+on the active interface. It chooses a temporary port and only returns
+a fixed acknowledgement to connections from that same address.
+
+```sh
+node tests/socket-activity.cjs serve "$(ipconfig getifaddr en0)"
+```
+
+Copy `tests/socket-activity.cjs` to the guest. Pass the address and port
+printed by the responder to the guest command below. Use the Mac's
+address so the traffic crosses the virtual network device. Guest
+loopback would bypass it.
+
+```sh
+node socket-activity.cjs check ADDRESS PORT
+```
+
+The guest checks 5,000 TCP replies while a second process opens and
+closes 15,000 UDP listeners. Require the PASS line, a responsive shell
+and a clean shutdown. Repeat on fresh boots because interrupt delivery
+depends on timing. Stop the responder with Control-C. A freeze can block
+the guest's own timeout, so monitor completion from the host.
+
+The shared socket table is used from process, softirq and IRQ context.
+An interrupt delivered inside UDP teardown can run TCP processing that
+needs the same lock. Masking only softirqs leaves a second lock ordering
+problem between the table and a TCP socket. Both protocols now save
+the local interrupt state before taking the table lock and restore it
+after releasing the lock.

@@ -6,6 +6,7 @@ ping.patch
 terminal.patch
 code.patch
 udp.patch
+socket-irq.patch
 resources.patch
 ports.patch
 dirty.patch

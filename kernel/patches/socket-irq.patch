@@ -1,0 +1,148 @@
+Kotux changes on 2026-12-19
+Restore local interrupts only after releasing the shared socket table lock.
+
+--- a/arch/ish/net/golp_udp.c
++++ b/arch/ish/net/golp_udp.c
+@@ -64,13 +64,18 @@
+ 	return err;
+ }
+ 
++/* A socket IRQ may take a TCP lock while its owner is removing the
++ * connection under sockets_lock. Its softirq can also transmit and
++ * acquire sockets_lock directly. Restore IRQs only after unlocking.
++ */
+ int golp_udp4_ip_listen(struct net_device *dev, __be32 address, unsigned short port)
+ {
+ 	struct golp_priv *priv = netdev_priv(dev);
++	unsigned long flags;
+ 	struct golp_socket *sock;
+ 	int err;
+ 
+-	spin_lock(&priv->sockets_lock);
++	spin_lock_irqsave(&priv->sockets_lock, flags);
+ 	sock = __udp_socket_lookup(dev, address, port);
+ 	if (sock) {
+ 		golp_socket_hold(sock);
+@@ -93,20 +98,21 @@
+ 	}
+ 	hash_add(priv->udp_hash, &sock->link, __udp_hash(dev, address, port));
+ out:
+-	spin_unlock(&priv->sockets_lock);
++	spin_unlock_irqrestore(&priv->sockets_lock, flags);
+ 	return 0;
+ 
+ fail:
+-	spin_unlock(&priv->sockets_lock);
++	spin_unlock_irqrestore(&priv->sockets_lock, flags);
+ 	return 1;
+ }
+ 
+ void golp_udp4_ip_unlisten(struct net_device *dev, __be32 address, unsigned short port)
+ {
+ 	struct golp_priv *priv = netdev_priv(dev);
++	unsigned long flags;
+ 	struct golp_socket *sock;
+ 	
+-	spin_lock(&priv->sockets_lock);
++	spin_lock_irqsave(&priv->sockets_lock, flags);
+ 	sock = __udp_socket_lookup(dev, address, port);
+ 	BUG_ON(sock == NULL);
+ 	/* TODO: this sucks */
+@@ -114,21 +120,22 @@
+ 		hash_del(&sock->link);
+ 		__golp_socket_destroy(sock);
+ 	}
+-	spin_unlock(&priv->sockets_lock);
++	spin_unlock_irqrestore(&priv->sockets_lock, flags);
+ }
+ 
+ void golp_udp4_ip_listen_newaddr(struct net_device *dev, __be32 old_addr, __be32 new_addr, unsigned short port)
+ {
+ 	struct golp_priv *priv = netdev_priv(dev);
++	unsigned long flags;
+ 	struct golp_socket *sock;
+ 	
+-	spin_lock(&priv->sockets_lock);
++	spin_lock_irqsave(&priv->sockets_lock, flags);
+ 	sock = __udp_socket_lookup(dev, old_addr, port);
+ 	BUG_ON(sock == NULL);
+ 	hash_del(&sock->link);
+ 	sock->addr = new_addr;
+ 	hash_add(priv->udp_hash, &sock->link, __udp_hash(dev, sock->addr, port));
+-	spin_unlock(&priv->sockets_lock);
++	spin_unlock_irqrestore(&priv->sockets_lock, flags);
+ }
+ 
+ void golp_udp4_tx(struct sk_buff *skb, struct net_device *dev)
+@@ -147,13 +154,13 @@
+ 	if (ip_transport_len(skb) < ntohs(udp->len))
+ 		return golp_drop_tx(dev, skb, "udp packet truncated after header");
+ 
+-	spin_lock(&priv->sockets_lock);
++	spin_lock_irqsave(&priv->sockets_lock, flags);
+ 	sock = __udp_socket_lookup(dev, ip->saddr, ntohs(udp->source));
+ 	if (!sock)
+ 		sock = __udp_socket_lookup(dev, INADDR_ANY, ntohs(udp->source));
+ 	if (sock)
+ 		golp_socket_hold(sock);
+-	spin_unlock(&priv->sockets_lock);
++	spin_unlock_irqrestore(&priv->sockets_lock, flags);
+ 	if (sock == NULL)
+ 		return golp_drop_tx(dev, skb, "no socket available to send from %pI4:%d", &ip->saddr, ntohs(udp->source));
+ 
+--- a/arch/ish/net/golp_tcp.c
++++ b/arch/ish/net/golp_tcp.c
+@@ -50,20 +50,24 @@
+ 				struct golp_socket *sock)
+ {
+ 	struct golp_priv *priv = netdev_priv(dev);
+-	spin_lock(&priv->sockets_lock);
++	unsigned long flags;
++
++	spin_lock_irqsave(&priv->sockets_lock, flags);
+ 	hash_add(priv->tcp_hash, &sock->link,
+ 		 __tcp_hash(dev, sock->addr, sock->port, sock->remote_addr,
+ 			    sock->remote_port));
+-	spin_unlock(&priv->sockets_lock);
++	spin_unlock_irqrestore(&priv->sockets_lock, flags);
+ }
+ 
+ static void __tcp_socket_remove(struct net_device *dev,
+ 				struct golp_socket *sock)
+ {
+ 	struct golp_priv *priv = netdev_priv(dev);
+-	spin_lock(&priv->sockets_lock);
++	unsigned long flags;
++
++	spin_lock_irqsave(&priv->sockets_lock, flags);
+ 	hash_del(&sock->link);
+-	spin_unlock(&priv->sockets_lock);
++	spin_unlock_irqrestore(&priv->sockets_lock, flags);
+ 	golp_socket_put(sock);
+ }
+ 
+@@ -380,21 +384,21 @@
+ 	struct golp_socket *sock;
+ 	struct iphdr *ip = ip_hdr(skb);
+ 	struct tcphdr *tcp = tcp_hdr(skb);
++	unsigned long flags;
+ 
+ 	if (ip_transport_len(skb) < sizeof(*tcp) ||
+ 	    ip_transport_len(skb) < tcp_hdrlen(skb))
+ 		return golp_drop_tx(dev, skb,
+ 				    "tcp packet truncated before header");
+ 
+-	spin_lock(&priv->sockets_lock);
++	spin_lock_irqsave(&priv->sockets_lock, flags);
+ 	sock = __tcp_socket_lookup(dev, ip->saddr, ntohs(tcp->source),
+ 				   ip->daddr, ntohs(tcp->dest));
+ 	if (sock) {
+ 		golp_socket_hold(sock);
+ 	}
+-	spin_unlock(&priv->sockets_lock);
++	spin_unlock_irqrestore(&priv->sockets_lock, flags);
+ 	if (sock) {
+-		unsigned long flags;
+ 		spin_lock_irqsave(&sock->lock, flags);
+ 		golp_tcp_tx_conn(sock, skb, dev);
+ 		spin_unlock_irqrestore(&sock->lock, flags);
