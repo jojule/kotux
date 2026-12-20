@@ -1,0 +1,366 @@
+Kotux changes on 2026-12-19
+Keep host socket events valid across concurrent connect and close.
+
+--- a/arch/ish/kernel/irq_user.c
++++ b/arch/ish/kernel/irq_user.c
+@@ -24,10 +24,22 @@
+ static atomic_bool stopping;
+ #endif
+ 
++/* GOLP has one interrupt pipe. A queued event may outlive both close()
++ * and the containing socket. Pass its odd cookie by value through kqueue.
++ * Other IRQ sources still use aligned fd_listener pointers.
++ */
++static atomic_int golp_pipe;
++
+ int fd_listen(int fd, int types, struct fd_listener *listener)
+ {
++	void *data = listener;
+ 	int err;
+-	err = real_poll_update(&poller, fd, types, listener);
++
++	if (listener->irq == GOLP_IRQ) {
++		atomic_store(&golp_pipe, listener->pipe);
++		data = listener->data;
++	}
++	err = real_poll_update(&poller, fd, types, data);
+ 	if (err < 0)
+ 		return err;
+ 	return 0;
+@@ -46,12 +58,24 @@
+ 		if (err != 1) {
+ 			panic("failed real_poll_wait: %d\n", err);
+ 		}
+-		struct fd_listener *listener = rpe_data(&event);
+-		if (listener->data) {
+-			err = write(listener->pipe, &listener->data, sizeof(listener->data));
++		void *event_data = rpe_data(&event);
++		int irq;
++		if ((uintptr_t)event_data & 1) {
++			int fd = atomic_load(&golp_pipe);
++			do {
++				err = write(fd, &event_data, sizeof(event_data));
++			} while (err < 0 && errno == EINTR);
++			if (err != sizeof(event_data))
++				continue;
++			irq = GOLP_IRQ;
++		} else {
++			struct fd_listener *listener = event_data;
++			irq = listener->irq;
++			if (listener->data)
++				write(listener->pipe, &listener->data, sizeof(listener->data));
+ 		}
+ 		kotux_irq_lock();
+-		trigger_irq(listener->irq);
++		trigger_irq(irq);
+ 		kotux_irq_unlock();
+ 	}
+ }
+--- a/arch/ish/net/golp.h
++++ b/arch/ish/net/golp.h
+@@ -32,7 +32,8 @@
+ 	unsigned short port;
+ 	unsigned short remote_port;
+ 	struct fd_listener listener;
+-	struct list_head freelink;
++	struct hlist_node event_link;
++	unsigned int udp_bindings;
+ 
+ 	/* TCP state */
+ 	u32 send_bufsize;
+--- a/arch/ish/net/golp.c
++++ b/arch/ish/net/golp.c
+@@ -76,6 +76,8 @@
+ 			break;
+ 		case IPPROTO_TCP:
+ 			golp_tcp4_tx(skb, dev);
++			/* No TCP path keeps the outgoing skb after copying it. */
++			consume_skb(skb);
+ 			break;
+ 		default:
+ 			golp_drop_tx(dev, skb, "unrecognized IP protocol %d",
+@@ -91,28 +93,43 @@
+ 	return NETDEV_TX_OK;
+ }
+ 
+-/* Mitigation for the classic multithreaded epoll UaF in which:
+- * Thread 1 wakes up from epoll, grabs a data pointer
+- * Thread 2 removes the corresponding FD from the epoll and frees the data
+- * Thread 1 uses the data pointer
+- * The fix is to delay the freeing until epoll processing is done. Here,
+- * that is at the end of the IRQ handler.
++/* The poll thread and the guest IRQ run independently. Draining a pipe
++ * does not retire an event that the poll thread has already dequeued.
++ * Resolve the cookie under the same lock that protects final unlink.
++ * Never take the socket or protocol table lock while holding event_lock.
+  */
+-static LIST_HEAD(sock_freelist);
+-static DEFINE_SPINLOCK(sock_freelist_lock);
++static DEFINE_HASHTABLE(event_sockets, GOLP_HASH_BITS);
++static DEFINE_SPINLOCK(event_lock);
++static unsigned long next_cookie = 1;
++
++static struct golp_socket *golp_event_get(unsigned long cookie)
++{
++	struct golp_socket *sock;
++
++	spin_lock(&event_lock);
++	hash_for_each_possible(event_sockets, sock, event_link, cookie) {
++		if ((unsigned long)sock->listener.data == cookie &&
++		    refcount_inc_not_zero(&sock->refcount)) {
++			spin_unlock(&event_lock);
++			return sock;
++		}
++	}
++	spin_unlock(&event_lock);
++	return NULL;
++}
+ 
+ char __golp_irq_buf[65536];
+ static irqreturn_t golp_irq(int irq, void *dev_id)
+ {
+ 	struct net_device *dev = dev_id;
+ 	struct golp_priv *priv = netdev_priv(dev);
+-	struct golp_socket *sock, *n;
+-
+-	for (;;) {
+-		int err = host_read(priv->irq_pipe_read, &sock,
+-				    sizeof(struct golp_socket *));
+-		if (err <= 0)
+-			break;
++	struct golp_socket *sock;
++	unsigned long cookie;
++
++	while (host_read(priv->irq_pipe_read, &cookie, sizeof(cookie)) == sizeof(cookie)) {
++		sock = golp_event_get(cookie);
++		if (!sock)
++			continue;
+ 
+ 		switch (sock->protocol) {
+ 		case IPPROTO_ICMP:
+@@ -125,14 +142,8 @@
+ 			golp_tcp4_rx(sock, dev);
+ 			break;
+ 		}
+-	}
+-
+-	spin_lock(&sock_freelist_lock);
+-	list_for_each_entry_safe(sock, n, &sock_freelist, freelink) {
+-		list_del(&sock->freelink);
+-		kfree(sock);
+-	}
+-	spin_unlock(&sock_freelist_lock);
++		golp_socket_put(sock);
++	}
+ 	return IRQ_HANDLED;
+ }
+ 
+@@ -164,37 +175,35 @@
+ struct golp_socket *golp_socket_alloc(struct net_device *dev, int proto)
+ {
+ 	struct golp_priv *priv = netdev_priv(dev);
+-	struct golp_socket *sock = kmalloc(sizeof(*sock), GFP_KERNEL);
++	unsigned long flags;
++	struct golp_socket *sock = kzalloc(sizeof(*sock), GFP_ATOMIC);
++
+ 	if (sock == NULL)
+ 		return NULL;
+ 	refcount_set(&sock->refcount, 1);
+ 	spin_lock_init(&sock->lock);
++	sock->fd = -1;
+ 	sock->protocol = proto;
+ 	sock->listener.irq = GOLP_IRQ;
+ 	sock->listener.pipe = priv->irq_pipe_write;
+-	sock->listener.data = (void *) sock;
++	spin_lock_irqsave(&event_lock, flags);
++	sock->listener.data = (void *)next_cookie;
++	hash_add(event_sockets, &sock->event_link, next_cookie);
++	next_cookie += 2;
++	spin_unlock_irqrestore(&event_lock, flags);
+ 	return sock;
+ }
+ 
+ void __golp_socket_destroy(struct golp_socket *sock)
+ {
+-	int fd;
+ 	unsigned long flags;
+ 
+-	/* Dance to ensure an irq will see either -1 or a valid fd */
+-	if (sock->protocol == IPPROTO_UDP)
+-		spin_lock_irqsave(&sock->lock, flags);
+-	fd = sock->fd;
+-	WRITE_ONCE(sock->fd, -1);
+-	if (sock->protocol == IPPROTO_UDP)
+-		spin_unlock_irqrestore(&sock->lock, flags);
+-	smp_wmb();
+-	if (fd >= 0)
+-		host_close(fd);
+-	
+-	spin_lock_irqsave(&sock_freelist_lock, flags);
+-	list_add(&sock->freelink, &sock_freelist);
+-	spin_unlock_irqrestore(&sock_freelist_lock, flags);
++	spin_lock_irqsave(&event_lock, flags);
++	hash_del(&sock->event_link);
++	spin_unlock_irqrestore(&event_lock, flags);
++	if (sock->fd >= 0)
++		host_close(sock->fd);
++	kfree(sock);
+ }
+ 
+ static int golp_ip_listen(struct net_device *dev, int protocol, __be32 addr,
+--- a/arch/ish/net/golp_udp.c
++++ b/arch/ish/net/golp_udp.c
+@@ -78,7 +78,7 @@
+ 	spin_lock_irqsave(&priv->sockets_lock, flags);
+ 	sock = __udp_socket_lookup(dev, address, port);
+ 	if (sock) {
+-		golp_socket_hold(sock);
++		sock->udp_bindings++;
+ 		goto out;
+ 	}
+ 
+@@ -90,10 +90,11 @@
+ 	sock->addr = address;
+ 	sock->port = port;
+ 	sock->udp_bind_addr = address;
++	sock->udp_bindings = 1;
+ 	err = udp_open(sock);
+ 	if (err < 0) {
+ 		printk("golp: failed to reserve port %d: %pe\n", port, ERR_PTR(err));
+-		kfree(sock);
++		golp_socket_put(sock);
+ 		goto fail;
+ 	}
+ 	hash_add(priv->udp_hash, &sock->link, __udp_hash(dev, address, port));
+@@ -115,10 +116,11 @@
+ 	spin_lock_irqsave(&priv->sockets_lock, flags);
+ 	sock = __udp_socket_lookup(dev, address, port);
+ 	BUG_ON(sock == NULL);
+-	/* TODO: this sucks */
+-	if (refcount_dec_and_test(&sock->refcount)) {
++	/* A temporary TX or IRQ reference must not keep an unbound
++	 * socket discoverable, or leave a dead entry in udp_hash. */
++	if (--sock->udp_bindings == 0) {
+ 		hash_del(&sock->link);
+-		__golp_socket_destroy(sock);
++		golp_socket_put(sock);
+ 	}
+ 	spin_unlock_irqrestore(&priv->sockets_lock, flags);
+ }
+--- a/arch/ish/net/golp_tcp.c
++++ b/arch/ish/net/golp_tcp.c
+@@ -244,6 +244,8 @@
+ 		sock->local_window--;
+ 
+ 	golp_tcp_conn_rx(sock, dev);
++	if (!hash_hashed(&sock->link))
++		return; /* receive reset removed the connection */
+ 
+ 	/* move data along */
+ 	if (data.len > 0) {
+@@ -287,6 +289,7 @@
+ 	struct iphdr *ip = ip_hdr(skb);
+ 	struct tcphdr *tcp = tcp_hdr(skb);
+ 	struct sockaddr_in sin = { .sin_family = AF_INET };
++	unsigned long flags;
+ 	int err;
+ 
+ 	/* 3.9 p65: If the state is LISTEN then: */
+@@ -328,7 +331,7 @@
+ 	if (sock->fd < 0) {
+ 		golp_drop_tx(dev, skb, "failed to create client socket: %pe",
+ 			     ERR_PTR(sock->fd));
+-		kfree(sock);
++		golp_socket_put(sock);
+ 		return;
+ 	}
+ 
+@@ -348,14 +351,6 @@
+ 	sock->remote_syn = FL_OFF;
+ 	sock->local_fin = sock->remote_fin = FL_OFF;
+ 
+-	/* TODO: turn off POLLOUT once the connect() finishes */
+-	err = fd_listen(sock->fd, POLLIN | POLLOUT | POLLHUP | EPOLLET,
+-			&sock->listener);
+-	if (err < 0) {
+-		golp_socket_put(sock);
+-		return golp_drop_tx(dev, skb,
+-				    "failed to listen on connecting socket");
+-	}
+ 	err = fd_set_nonblock(sock->fd);
+ 	if (err < 0) {
+ 		golp_socket_put(sock);
+@@ -375,7 +370,19 @@
+ 	/* A connection attempt counts for 1 sequence unit */
+ 	sock->local_next++;
+ 
+-	__tcp_socket_insert(dev, sock);
++	/* Register after connect and SYN accounting. A local peer can reply
++	 * before fd_listen returns. Serialize that first event with publication
++	 * of the fully initialized tuple, including its table reference. */
++	spin_lock_irqsave(&sock->lock, flags);
++	err = fd_listen(sock->fd, POLLIN | POLLOUT | POLLHUP | EPOLLET,
++			&sock->listener);
++	if (!err)
++		__tcp_socket_insert(dev, sock);
++	spin_unlock_irqrestore(&sock->lock, flags);
++	if (err) {
++		golp_socket_put(sock);
++		golp_drop_tx(dev, skb, "failed to listen on connecting socket");
++	}
+ }
+ 
+ void golp_tcp4_tx(struct sk_buff *skb, struct net_device *dev)
+@@ -400,7 +407,8 @@
+ 	spin_unlock_irqrestore(&priv->sockets_lock, flags);
+ 	if (sock) {
+ 		spin_lock_irqsave(&sock->lock, flags);
+-		golp_tcp_tx_conn(sock, skb, dev);
++		if (hash_hashed(&sock->link))
++			golp_tcp_tx_conn(sock, skb, dev);
+ 		spin_unlock_irqrestore(&sock->lock, flags);
+ 		golp_socket_put(sock);
+ 	} else {
+@@ -494,9 +502,9 @@
+ 	struct sk_buff *skb;
+ 	int err;
+ 
+-	if (sock->remote_fin) {
+-		pr_notice("remote end hung up, why did we get notified?\n");
+-	}
++	/* A final writable or EOF notification can follow the FIN. */
++	if (sock->remote_fin)
++		return;
+ 
+ 	if (sock->local_syn == FL_INFLIGHT) {
+ 		/* Receive syn/ack, or rst if connection failed */
+@@ -508,9 +516,6 @@
+ 		if (err < 0) {
+ 			pr_notice("golp: connection failed (%pe), resetting\n",
+ 				  ERR_PTR(err));
+-			skb = golp_tcp_make_recv(sock, 0, dev);
+-			if (skb == NULL)
+-				return;
+ 			tcp_hdr(skb)->rst = 1;
+ 			tcp_hdr(skb)->seq = 0;
+ 			golp_rx(skb);
+@@ -531,15 +536,9 @@
+ {
+ 	BUG_ON(!in_interrupt());
+ 	spin_lock(&sock->lock);
+-	/* Do nothing if the socket has been destroyed already */
+-	if (refcount_read(&sock->refcount) == 0)
+-		/* TODO @smp: carefully reconsider */
+-		goto nvm;
+-	/* We are in the irq, so the socket is not going to get freed, at least until
+-	 * we finish. */
+-	golp_socket_hold(sock);
+-	__golp_tcp4_rx(sock, dev);
+-	golp_socket_put(sock);
+-nvm:
++	/* The IRQ owns a live reference. A concurrent close can still
++	 * have removed the connection while we waited for its lock. */
++	if (hash_hashed(&sock->link))
++		__golp_tcp4_rx(sock, dev);
+ 	spin_unlock(&sock->lock);
+ }

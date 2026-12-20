@@ -1,5 +1,12 @@
 # Changes
 
+## 1.0.3 (unreleased)
+
+- Serialize TCP connection setup with the first readiness notification.
+  Queued events now take a reference to a live socket by ID. Late events
+  for closed sockets are ignored, including during concurrent UDP turnover.
+  Machine ABI 1.0 remains unchanged.
+
 ## [1.0.2](https://github.com/jojule/kotux/releases/tag/v1.0.2) · 2026-12-19
 
 - Fix a guest freeze when UDP socket teardown overlaps TCP traffic.
