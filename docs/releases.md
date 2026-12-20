@@ -2,24 +2,29 @@
 
 Kotux uses semantic versioning independently of Linux. [VERSION](../VERSION)
 is the project version. The current stable release is
-[Kotux 1.0.1](https://github.com/jojule/kotux/releases/tag/v1.0.1).
-Use the [complete source archive](https://github.com/jojule/kotux/releases/download/v1.0.1/kotux-1.0.1-source.tar.gz)
+[Kotux 1.0.2](https://github.com/jojule/kotux/releases/tag/v1.0.2).
+Use the [complete source archive](https://github.com/jojule/kotux/releases/download/v1.0.2/kotux-1.0.2-source.tar.gz)
 for an offline build. It includes the pinned Linux and iSH archives.
 
-Kotux 1.0.1 fixes [guest CPU accounting](architecture.md#guest-cpu-time).
-In 1.0.0, a program running entirely in userspace could report nearly all
-of its CPU time as system time. Existing Machine ABI 1.0 clients can use
-the fix without changes. Resume a suspended machine with the executable
-that created its checkpoint.
+Kotux 1.0.2 fixes a guest freeze during concurrent UDP and TCP activity.
+The network driver now restores interrupts after releasing its shared
+socket table lock. The [socket regression test](building.md#check-concurrent-socket-activity)
+exercises both protocols. The [CPU accounting fix](architecture.md#guest-cpu-time)
+from 1.0.1 is included.
+
+Existing Machine ABI 1.0 clients work unchanged. The fix does not depend
+on optional providers. Halted disks can boot on 1.0.2. Resume a suspended
+machine with its original executable, save work and shut down before
+switching to the new executable.
 
 For macOS, [build the native service from source](building.md#macos-service).
 The prebuilt downloads are unsigned extensions for iPhone, iPad and the
 ARM64 iOS Simulator. The [experimental visionOS adapter](embedding.md#native-visionos)
 builds from source and runs in the host process.
 
-| Property | Release v1.0.1 | What it identifies |
+| Property | Release v1.0.2 | What it identifies |
 | --- | --- | --- |
-| Project release | 1.0.1 | Versioned source and documented client contract |
+| Project release | 1.0.2 | Versioned source and documented client contract |
 | Upstream Linux | 6.18.68 | Guest kernel baseline, independently upgraded |
 | [Kotux Machine ABI](machine-interface.md) | 1.0 | Interface for virtual CPUs, guest memory and virtual devices |
 | Checkpoint format | 7 | Record layout. Publication marker format is 3 |
@@ -28,8 +33,8 @@ builds from source and runs in the host process.
 
 ## Extension identity
 
-The 1.0.1 extension packages preserve the executables built from
-[9b142fc](https://github.com/jojule/kotux/commit/9b142fc5363308458e9db7e9351055f070e74038).
+The 1.0.2 extension packages preserve the executables built from
+[82af6f6](https://github.com/jojule/kotux/commit/82af6f64aecb13bc720f9c8e3276756810a4e6f4).
 Only release metadata and documentation changed between that commit and
 the tag. In `Kotux.json`, `commit` identifies the release source and
 `build_commit` identifies the checkout used to link the executable.
@@ -37,8 +42,8 @@ Keep each executable with its matching manifest.
 
 | Platform | Mach-O UUID |
 | --- | --- |
-| iPhone and iPad | `CB5DFF7C-3F34-3311-85C6-B2D30210332F` |
-| ARM64 iOS Simulator | `52EAFC98-C650-30D5-8724-B3051C262C11` |
+| iPhone and iPad | `4171B5C2-B8BE-34A7-935B-DC8F02BBCB54` |
+| ARM64 iOS Simulator | `44FB0658-A057-3862-9922-90C8001A544B` |
 
 ## Change policy
 

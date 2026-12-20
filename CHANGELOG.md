@@ -1,5 +1,11 @@
 # Changes
 
+## [1.0.2](https://github.com/jojule/kotux/releases/tag/v1.0.2) · 2026-12-19
+
+- Fix a guest freeze when UDP socket teardown overlaps TCP traffic.
+  The network driver now defers local interrupts until it releases
+  the shared socket table lock. Machine ABI 1.0 remains unchanged.
+
 ## [1.0.1](https://github.com/jojule/kotux/releases/tag/v1.0.1) · 2026-12-19
 
 - Fix guest CPU accounting so Linux reports user and system time separately.
