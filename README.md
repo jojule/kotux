@@ -79,7 +79,9 @@ drivers follow the same GPLv2 terms and Linux syscall exception as both
 upstream kernels. We preserve upstream file licenses and exceptions.
 
 The service, checkpoint engine and Swift extension entry point use
-GPL-2.0-only. The Kotux Machine ABI headers, IPC helpers, client library,
+GPL-2.0-only. The [local supervisor](kernel/local-init) is available under
+GPL-2.0-only or MIT, including [the copy in 1.0.3](LICENSES/Local-supervisor.txt).
+The Kotux Machine ABI headers, IPC helpers, client library,
 examples and original documentation use MIT. See [LICENSE](LICENSE) for
 the component licenses and our clarification on interoperability with
 independently written clients.

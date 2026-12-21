@@ -12,13 +12,17 @@ Linux kernel with our modifications and drivers        GPL-2.0 WITH
                                                        Linux-syscall-note
 Kernel service and checkpoint engine                   GPL-2.0-only
 Swift extension entry point                            GPL-2.0-only
+Local supervisor (kernel/local-init)                   GPL-2.0-only OR MIT
 Public Kotux Machine ABI headers                       MIT
 IPC and synchronization helpers                         MIT
 Client integration library                             MIT
 Example clients                                        MIT
 Original documentation and protocol specification      MIT
 
-The service, Apple entry points, local supervisor and kernel build and
+See LICENSES/Local-supervisor.txt for the separate MIT grant covering
+the supervisor, including the exact copy shipped in Kotux 1.0.3.
+
+The service, Apple entry points and kernel build and
 packaging scripts use GPL-2.0-only. The MIT scope includes
 include/kotux/, client/, examples/, the README, original documentation
 and original Website/ code and artwork. Third-party fonts and build
