@@ -1,4 +1,5 @@
-# SPDX-License-Identifier: GPL-2.0-only
+# SPDX-License-Identifier: GPL-2.0-only OR MIT
+# Copyright (c) 2026 Joonas Lehtinen
 # Read from the kernel on each local boot, including on pre-terminal disks.
 export PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin HOME=/root TERM=linux
 mount -t proc proc /proc
