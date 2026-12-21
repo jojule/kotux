@@ -67,8 +67,17 @@ successful publication. Cold starts, restarts and failed saves cannot defer
 the next eligible attempt for typing. The service allows one post-sync veto
 before parking. Requests, pressure, manual mode, duplex scheduling and retry
 backoff retain priority. This bounds input deferral only. It cannot bound
-publication latency. Optional asynchronous RAM preflush is experimental and
-leaves the synchronous durability boundary intact.
+publication latency.
+
+For an ordinary automatic save, the service asks the OS to begin writing
+back guest RAM before parking the vCPUs. This is the default under
+`KOTUX_LEGACY`. With `KOTUX_CLASSIFIED` or `KOTUX_FEEDBACK`, set
+`control->interaction.preflush` to a nonzero value to enable it. Explicit
+requests, pressure saves and duplex cuts bypass this step.
+
+`KOTUX_PREFLUSH` records an attempt. If the asynchronous hint fails, the
+save continues. With the vCPUs stopped, the service still synchronizes
+RAM and disk and takes both clones before it can publish the checkpoint.
 
 The optional trace in the shared mapping records CLOCK_UPTIME_RAW,
 generation or interaction token, phase and reason. Read only under the

@@ -1117,10 +1117,17 @@ int kotux_requested(void) {
         record_phase(KOTUX_DEFERRED, delay);
         return 0;
     }
-    if (server_machine && interaction_enabled(&server_machine->interaction)) {
-        can_recheck = !skipped_sync;
-        // Trial only. Never replace the stopped, synchronous flush and paired clones.
-        if (!pressure && !request && atomic_load(&server_machine->interaction.preflush)) {
+    if (server_machine) {
+        // Keep the client's input policy. Classified clients can still
+        // disable preflush while comparing interaction policies.
+        bool classified = interaction_enabled(&server_machine->interaction);
+        if (classified) can_recheck = !skipped_sync;
+
+        // Request writeback before parking the CPUs on ordinary autosaves.
+        // This hint can fail. capture_ram still does the mandatory sync
+        // and both clones are taken with the CPUs stopped.
+        if (!pressure && !request &&
+            (!classified || atomic_load(&server_machine->interaction.preflush))) {
             record_phase(KOTUX_PREFLUSH, 0);
             (void)msync(kotux_ram, kotux_ram_bytes(), MS_ASYNC);
         }
