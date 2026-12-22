@@ -224,3 +224,32 @@ containers. Halt the guest cleanly after the check. The older kernel crashed
 during fresh-process resume with three or more containers, even without a
 large memory workload. Run this test alongside the regular interface tests
 when changing checkpoint relocation or per-CPU allocation.
+
+## Check page tables with more than 4 GiB of guest memory
+
+The released service caps Linux at 4 GiB. This test requires a disposable
+experimental service build and test client configured for an 8 GiB guest.
+The 8 GiB trial raised the matching limits in `service/resources.h` and
+`include/kotux/Machine.h`, allowed the 8 GiB profile in `service/resources.c`,
+and used 64-bit byte offsets when scanning guest RAM in `service/checkpoint.c`.
+Keep those trial changes out of the released resource profile.
+
+Copy [high-ram-resume.py](../tests/high-ram-resume.py) into that guest. With
+Python 3 installed, start one process that touches every page of a 5 GiB
+private anonymous mapping:
+
+```sh
+python3 high-ram-resume.py start
+```
+
+Wait for its `PASS` line, then save and suspend the guest. Quit the host client
+and resume the checkpoint in a fresh host process with the same experimental
+kernel. In the resumed guest, run:
+
+```sh
+python3 high-ram-resume.py check
+```
+
+The original process verifies a distinct value on every page and reports its
+resident memory before and after resume. The test keeps its log under
+`/tmp/kotux-high-ram-resume`. Halt the guest cleanly after the check.

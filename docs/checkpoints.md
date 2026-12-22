@@ -98,3 +98,12 @@ checkpoint made by an older build with that build's executable, then halt the
 guest before starting it with this change. Halted disks boot normally with the
 new kernel. Clients without Docker or other dynamic per-CPU users require no
 special handling.
+
+### Page tables with more than 4 GiB of guest RAM
+
+The relocation scan omits Linux pages typed as page tables. Their entries
+encode guest physical frame numbers, never native image pointers. At more than
+4 GiB of guest RAM, some valid entries have numeric values inside the Mach-O
+image address range. Adjusting those entries would redirect mappings after
+resume. Other kernel pages still retain pointer relocation, including
+unaligned pointers into image data.

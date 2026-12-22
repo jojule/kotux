@@ -43,6 +43,11 @@ void kotux_kernel_pages(unsigned char *bits)
 
 	for (i = 0; i < (ish_phys_size >> PAGE_SHIFT); i++) {
 		struct page *p = pfn_to_page(i);
+		/* Page-table entries contain guest physical addresses, not native
+		 * pointers. Above 4 GiB, their values can overlap the host image.
+		 */
+		if (PageTable(p))
+			continue;
 		if (PageSlab(p) || PageReserved(p) ||
 		    (!compound_head(p)->mapping))
 			bits[i >> 3] |= 1 << (i & 7);
