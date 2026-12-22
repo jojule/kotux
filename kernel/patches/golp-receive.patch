@@ -1,0 +1,99 @@
+Kotux changes on 2026-12-21
+Keep GOLP receive data intact until it has been copied to the guest packet.
+
+--- a/arch/ish/net/golp.c
++++ b/arch/ish/net/golp.c
+@@ -121,7 +121,21 @@
+ 	return NULL;
+ }
+ 
+-char __golp_irq_buf[65536];
++/* TCP can also pull data while processing an ACK on another CPU.
++ * Per-socket locks do not serialize different sockets. Both the IRQ
++ * and ACK paths keep local interrupts off until the last copy.
++ */
++struct user_iovec golp_rx_iov(void)
++{
++	static char buffers[NR_CPUS][65536] ____cacheline_aligned;
++
++	lockdep_assert_irqs_disabled();
++	return (struct user_iovec) {
++		.base = buffers[smp_processor_id()],
++		.len = sizeof(buffers[0]),
++	};
++}
++
+ static irqreturn_t golp_irq(int irq, void *dev_id)
+ {
+ 	struct net_device *dev = dev_id;
+--- a/arch/ish/net/golp.h
++++ b/arch/ish/net/golp.h
+@@ -54,7 +54,7 @@
+ };
+ 
+ void golp_rx(struct sk_buff *skb);
+-extern char __golp_irq_buf[65536];
++struct user_iovec golp_rx_iov(void);
+ 
+ struct golp_socket *golp_socket_alloc(struct net_device *dev, int proto);
+ void __golp_socket_destroy(struct golp_socket *sock);
+--- a/arch/ish/net/golp_ping.c
++++ b/arch/ish/net/golp_ping.c
+@@ -83,10 +83,7 @@
+ void golp_ping4_rx(struct golp_socket *sock, struct net_device *dev)
+ {
+ 	struct sockaddr_storage addr;
+-	struct user_iovec iov = {
+-		.base = __golp_irq_buf,
+-		.len = sizeof(__golp_irq_buf),
+-	};
++	struct user_iovec iov = golp_rx_iov();
+ 	
+ 	for (;;) {
+ 		struct sk_buff *skb;
+@@ -120,7 +117,7 @@
+ 			golp_drop_rx(dev, "no memory for skb");
+ 			continue;
+ 		}
+-		memcpy(skb_put(skb, rcv_len), __golp_irq_buf, rcv_len);
++		memcpy(skb_put(skb, rcv_len), iov.base, rcv_len);
+ 
+ 		skb_reset_network_header(skb);
+ 		ip = ip_hdr(skb);
+--- a/arch/ish/net/golp_tcp.c
++++ b/arch/ish/net/golp_tcp.c
+@@ -420,10 +420,7 @@
+ static void golp_tcp_conn_rx(struct golp_socket *sock, struct net_device *dev)
+ {
+ 	struct sk_buff *skb;
+-	struct user_iovec buf = {
+-		.base = __golp_irq_buf,
+-		.len = sizeof(__golp_irq_buf),
+-	};
++	struct user_iovec buf = golp_rx_iov();
+ 	char *buf_ptr;
+ 	ssize_t data_len;
+ 	u32 seq = sock->remote_unacked;
+--- a/arch/ish/net/golp_udp.c
++++ b/arch/ish/net/golp_udp.c
+@@ -193,10 +193,7 @@
+ 
+ void golp_udp4_rx(struct golp_socket *sock, struct net_device *dev)
+ {
+-	struct user_iovec iov = {
+-		.base = __golp_irq_buf,
+-		.len = sizeof(__golp_irq_buf),
+-	};
++	struct user_iovec iov = golp_rx_iov();
+ 	for (;;) {
+ 		struct sk_buff *skb;
+ 		struct sockaddr_storage addr;
+@@ -243,7 +240,7 @@
+ 		if (ip->daddr == INADDR_ANY) {
+ 			ip->daddr = inet_select_addr(dev, ip->saddr, RT_SCOPE_HOST);
+ 		}
+-		memcpy(skb_put(skb, rcv_len), __golp_irq_buf, rcv_len);
++		memcpy(skb_put(skb, rcv_len), iov.base, rcv_len);
+ 		golp_rx(skb);
+ 	}
+ }
