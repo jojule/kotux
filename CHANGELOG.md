@@ -1,5 +1,18 @@
 # Changes
 
+## 1.1.0-dev · Unreleased
+
+- Begin RAM writeback before pausing guest CPUs for ordinary automatic
+  checkpoints. The final synchronous RAM and disk flushes still run with
+  the CPUs stopped.
+- Preserve dynamic per-CPU allocations when resuming in a new host process,
+  including guests running multiple Docker containers.
+- Skip page tables during checkpoint pointer relocation so guest physical
+  addresses above 4 GiB remain intact.
+
+Machine ABI 1.0 and checkpoint format 7 are unchanged. Restoring a suspended
+guest still requires the executable that saved it.
+
 ## [1.0.4](https://github.com/jojule/kotux/releases/tag/v1.0.4) · 2026-12-21
 
 - Fix intermittent data corruption during concurrent network receives.
