@@ -199,3 +199,28 @@ needs the same lock. Masking only softirqs leaves a second lock ordering
 problem between the table and a TCP socket. Both protocols now save
 the local interrupt state before taking the table lock and restore it
 after releasing the lock.
+
+## Check dynamic per-CPU state after resume
+
+Use a disposable ARM64 disk with Docker and a locally available BusyBox image.
+Give Linux 4 GiB and six CPUs. Copy [percpu-resume.sh](../tests/percpu-resume.sh)
+into the guest, then run it as root:
+
+```sh
+sh percpu-resume.sh start BUSYBOX_IMAGE
+```
+
+The script starts four independent containers, checks their HTTP responses,
+and records their Linux process IDs. Save and suspend the machine, quit the
+host client, and resume the checkpoint in a fresh host process with the same
+kernel executable. In the resumed guest run:
+
+```sh
+sh percpu-resume.sh check
+```
+
+This checks the original process IDs and HTTP responses, then removes the
+containers. Halt the guest cleanly after the check. The older kernel crashed
+during fresh-process resume with three or more containers, even without a
+large memory workload. Run this test alongside the regular interface tests
+when changing checkpoint relocation or per-CPU allocation.

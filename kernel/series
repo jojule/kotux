@@ -19,3 +19,4 @@ bio.patch
 cputime.patch
 socket-events.patch
 golp-receive.patch
+percpu-resume.patch

@@ -83,3 +83,18 @@ Linux bio vector counts and reference counts are individually zero-extended
 in the pinned kernel. The previous packed word for 256 vectors and one
 reference could be mistaken for an image address during restore. The
 general pointer heuristic remains in use.
+
+### Dynamic per-CPU state on process replacement
+
+Linux allocates more per-CPU data as services and cgroups are created. The
+allocation handles now retain addresses in fixed guest RAM. Static per-CPU
+symbols continue to use the kernel image offset, which is adjusted when the
+image moves in a new host process. This keeps saved allocation handles valid
+across a save, suspend and resume, including when Docker has created several
+cgroups.
+
+A suspended checkpoint is tied to the exact kernel executable UUID. Restore a
+checkpoint made by an older build with that build's executable, then halt the
+guest before starting it with this change. Halted disks boot normally with the
+new kernel. Clients without Docker or other dynamic per-CPU users require no
+special handling.

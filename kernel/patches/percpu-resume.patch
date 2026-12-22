@@ -1,0 +1,50 @@
+Kotux changes on 2026-12-21
+Keep dynamically allocated per-CPU pointers valid after checkpoint restore.
+
+--- a/include/linux/percpu-defs.h
++++ b/include/linux/percpu-defs.h
+@@ -241,8 +241,27 @@
+  * Add an offset to a pointer.  Use RELOC_HIDE() to prevent the compiler
+  * from making incorrect assumptions about the pointer value.
+  */
++#ifdef CONFIG_ISH_LINK_OBJECT
++extern char __per_cpu_start[];
++extern void *pcpu_base_addr;
++extern unsigned long ish_phys_base, ish_phys_size;
++
++/* A dynamic per-CPU pointer lives in fixed guest RAM. Its value must not
++ * depend on the host image address, which changes after a checkpoint.
++ */
++#define SHIFT_PERCPU_PTR(__p, __offset)					\
++({									\
++	typeof(PERCPU_PTR(__p)) __pcpu_pointer = PERCPU_PTR(__p);		\
++	unsigned long __shift = (__offset);				\
++	if ((unsigned long)__pcpu_pointer - ish_phys_base < ish_phys_size)	\
++		__shift += (unsigned long)__per_cpu_start -		\
++			   (unsigned long)pcpu_base_addr;		\
++	RELOC_HIDE(__pcpu_pointer, __shift);					\
++})
++#else
+ #define SHIFT_PERCPU_PTR(__p, __offset)					\
+ 	RELOC_HIDE(PERCPU_PTR(__p), (__offset))
++#endif
+ 
+ #define per_cpu_ptr(ptr, cpu)						\
+ ({									\
+--- a/mm/percpu.c
++++ b/mm/percpu.c
+@@ -110,6 +110,14 @@
+ #define PCPU_EMPTY_POP_PAGES_HIGH	4
+ 
+ #ifdef CONFIG_SMP
++#ifdef CONFIG_ISH_LINK_OBJECT
++/* Guest RAM remains at the same address across a host process restart.
++ * Keep dynamic per-CPU pointers in that address space so a new image slide
++ * cannot invalidate pointers saved in the checkpoint.
++ */
++#define __addr_to_pcpu_ptr(addr)	(void __percpu *)(addr)
++#define __pcpu_ptr_to_addr(ptr)	(void __force *)(ptr)
++#endif
+ /* default addr <-> pcpu_ptr mapping, override in asm/percpu.h if necessary */
+ #ifndef __addr_to_pcpu_ptr
+ #define __addr_to_pcpu_ptr(addr)					\
