@@ -8,7 +8,7 @@ DEVELOPER_DIR when multiple installations are present.
 ```sh
 git clone https://github.com/jojule/kotux.git
 cd kotux
-git switch --detach v1.0.3
+git switch --detach v1.0.4
 export LLVM_BIN=/opt/homebrew/opt/llvm/bin
 export GMAKE=gmake
 export JOBS=8
@@ -136,6 +136,31 @@ spin loop’s CPU time should be user time, repeated `getpid` calls should
 consume measurable system time, and a one-second sleep should use less
 than 100 ms of CPU. Repeat for each execution engine. Compare the split
 over several runs because individual ticks can vary.
+
+## Check concurrent receive integrity
+
+Use Node.js on the Mac and in a disposable guest with at least two vCPUs.
+On a trusted network, start the responder on the Mac's own IPv4 address.
+It accepts connections only from that address and serves synthetic data.
+
+```sh
+node tests/receive.cjs serve "$(ipconfig getifaddr en0)"
+```
+
+Copy the same file to the guest. Use the printed address and port to
+exercise the GOLP driver. A connection to guest loopback bypasses it.
+
+```sh
+node receive.cjs check ADDRESS PORT
+taskset -c 1 node receive.cjs check ADDRESS PORT
+```
+
+The second command pins the client to guest CPU 1 to increase overlap
+between TCP acknowledgement processing and network interrupts on CPU 0.
+Each run checks 64 TCP streams in eight batches, mixing paced and fast
+senders. Require all 256 MiB to match and check the kernel console for
+warnings. Repeat on fresh boots because the race depends on timing.
+Stop the responder with Control-C.
 
 ## Check concurrent socket activity
 

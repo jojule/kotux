@@ -4,7 +4,7 @@
 
 ## What is Kotux?
 
-Kotux is an open source port of the Linux kernel to Apple silicon. Kotux 1.0.3 supports iOS, iPadOS and macOS. Native visionOS support is experimental. All four platforms use the same kernel port and Kotux Machine ABI 1.0.
+Kotux is an open source port of the Linux kernel to Apple silicon. Kotux 1.0.4 supports iOS, iPadOS and macOS. Native visionOS support is experimental. All four platforms use the same kernel port and Kotux Machine ABI 1.0.
 
 Linux runs as native code inside a Darwin process. The Apple operating system continues to run the device. Inside the guest, Linux schedules tasks, manages memory, mounts filesystems, drives virtual devices and handles Linux system calls. The embedding application supplies a virtual CPU (vCPU) to execute ARM64 userspace instructions and a disk containing the guest programs.
 
@@ -46,11 +46,11 @@ Each service hosts one Linux machine. Native visionOS shares the host's address 
 
 ### Which version does this guide describe?
 
-This guide covers [Kotux 1.0.3](https://github.com/jojule/kotux/releases/tag/v1.0.3). Check the version and commit of the checkout you are using when comparing behavior.
+This guide covers [Kotux 1.0.4](https://github.com/jojule/kotux/releases/tag/v1.0.4). Check the version and commit of the checkout you are using when comparing behavior.
 
 | Identifier | Value in this revision |
 | --- | --- |
-| Kotux project version | `1.0.3` (stable) |
+| Kotux project version | `1.0.4` (stable) |
 | Linux kernel | `6.18.68` |
 | Kotux Machine ABI | `1.0` |
 | Wire identifier | `0x54580105` |
@@ -59,11 +59,11 @@ This guide covers [Kotux 1.0.3](https://github.com/jojule/kotux/releases/tag/v1.
 
 The project version, Linux version and ABI have independent meanings. A matching version number alone cannot identify the executable required to resume a saved machine. See [releases and compatibility](https://kotux.org/docs/releases/).
 
-### What changed in Kotux 1.0.3?
+### What changed in Kotux 1.0.4?
 
-Kotux 1.0.3 fixes intermittent TCP timeouts and socket reference-count warnings during concurrent TCP and UDP traffic. It retains the UDP teardown freeze fix from 1.0.2. The [socket regression test](https://kotux.org/docs/building/#check-concurrent-socket-activity) passed six times each on iPhone and iPad, including checkpoint resume and clean shutdown.
+Kotux 1.0.4 fixes intermittent data corruption when different guest CPUs receive network traffic concurrently. This could cause incorrect download contents or TLS errors. The GOLP driver now gives each CPU its own receive buffer. The [receive integrity test](https://kotux.org/docs/building/#check-concurrent-receive-integrity) checks each byte across parallel TCP streams.
 
-Existing Machine ABI 1.0 clients can use 1.0.3 without changes. A halted disk can boot directly on the new version. A suspended guest needs its original kernel executable until it shuts down.
+Existing Machine ABI 1.0 clients can use 1.0.4 without changes. A halted disk can boot directly on the new version. A suspended guest needs its original kernel executable until it shuts down.
 
 ### Why did `time` report almost all CPU time as system time?
 
@@ -73,7 +73,7 @@ Kotux 1.0.0 classified guest userspace execution as kernel work when accounting 
 
 Yes. The standalone macOS service is a supported way to embed Kotux in an application on a Mac with Apple silicon. Build it from source with `scripts/build.sh native` and [launch it as a separate process](https://kotux.org/docs/embedding/#macos). The executable is `.build/native/kotux`. The example client is `.build/native/boot`.
 
-The [1.0.3 release](https://github.com/jojule/kotux/releases/tag/v1.0.3) provides the [complete source archive](https://github.com/jojule/kotux/releases/download/v1.0.3/kotux-1.0.3-source.tar.gz) with Linux and iSH for offline builds. There is no prebuilt macOS service in this release. The unsigned extension downloads target iPhone, iPad and the ARM64 iOS Simulator. They are not Mac executables.
+The [1.0.4 release](https://github.com/jojule/kotux/releases/tag/v1.0.4) provides the [complete source archive](https://github.com/jojule/kotux/releases/download/v1.0.4/kotux-1.0.4-source.tar.gz) with Linux and iSH for offline builds. There is no prebuilt macOS service in this release. The unsigned extension downloads target iPhone, iPad and the ARM64 iOS Simulator. They are not Mac executables.
 
 ## Getting started on a Mac
 
@@ -84,7 +84,7 @@ Use a Mac with Apple silicon, Xcode, its command line tools, Git, Python 3, LLVM
 ```sh
 git clone https://github.com/jojule/kotux.git
 cd kotux
-git switch --detach v1.0.3
+git switch --detach v1.0.4
 scripts/build.sh native
 scripts/test.sh
 ```
@@ -138,7 +138,7 @@ If the SDK cannot be located, check that the selected Xcode includes the target 
 
 Kotux overlays the pinned iSH `arch/ish` port on Linux, applies patches and adds its drivers and supervisor. [AUTHORS](https://github.com/jojule/kotux/blob/main/AUTHORS) describes additional adapted code and its origins. The build verifies both upstream archives by SHA-256 on every build.
 
-For offline use, extract the [complete 1.0.3 source archive](https://github.com/jojule/kotux/releases/download/v1.0.3/kotux-1.0.3-source.tar.gz). It includes both matching archives in `.build/downloads/`. The exact filenames and checksums are in [linux.sha256](https://github.com/jojule/kotux/blob/main/kernel/linux.sha256) and [ish.sha256](https://github.com/jojule/kotux/blob/main/kernel/ish.sha256). The iSH input is a Git archive of `arch/ish`, `COPYING` and `LICENSES` at the pinned revision, created with `tar.umask=0002`. A generic repository download can have different contents or metadata. If verification fails, obtain the matching input and check it again. Keep the pinned checksums intact.
+For offline use, extract the [complete 1.0.4 source archive](https://github.com/jojule/kotux/releases/download/v1.0.4/kotux-1.0.4-source.tar.gz). It includes both matching archives in `.build/downloads/`. The exact filenames and checksums are in [linux.sha256](https://github.com/jojule/kotux/blob/main/kernel/linux.sha256) and [ish.sha256](https://github.com/jojule/kotux/blob/main/kernel/ish.sha256). The iSH input is a Git archive of `arch/ish`, `COPYING` and `LICENSES` at the pinned revision, created with `tar.umask=0002`. A generic repository download can have different contents or metadata. If verification fails, obtain the matching input and check it again. Keep the pinned checksums intact.
 
 ## Guest disks, startup and consoles
 

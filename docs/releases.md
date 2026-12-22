@@ -2,24 +2,22 @@
 
 Kotux uses semantic versioning independently of Linux. [VERSION](../VERSION)
 is the project version. The current stable release is
-[Kotux 1.0.3](https://github.com/jojule/kotux/releases/tag/v1.0.3).
-Use the [complete source archive](https://github.com/jojule/kotux/releases/download/v1.0.3/kotux-1.0.3-source.tar.gz)
+[Kotux 1.0.4](https://github.com/jojule/kotux/releases/tag/v1.0.4).
+Use the [complete source archive](https://github.com/jojule/kotux/releases/download/v1.0.4/kotux-1.0.4-source.tar.gz)
 for an offline build. It includes the pinned Linux and iSH archives.
 
-Kotux 1.0.3 fixes intermittent TCP connection timeouts and socket
-reference-count warnings during concurrent TCP and UDP traffic.
-The driver now finishes connection setup before handling the first
-readiness event. It looks up queued events by socket ID and discards
-events for sockets that have closed.
+Kotux 1.0.4 fixes a race that could corrupt incoming data during parallel
+transfers. One guest CPU could process a TCP acknowledgement while another
+handled a network interrupt. The two paths could overwrite each other's
+data even when they held locks for different sockets. The GOLP driver
+now uses a separate 64 KiB receive buffer per guest CPU for TCP, UDP and
+ICMP. With six configured CPUs this adds 320 KiB of static storage.
 
-The [socket regression test](building.md#check-concurrent-socket-activity)
-passed on six fresh boots each on iPhone and iPad. Each run verified
-5,000 TCP replies while opening and closing 15,000 UDP listeners.
-The guest shell stayed responsive, checkpoints resumed and all twelve
-runs shut down cleanly without kernel warnings.
+See [the receive integrity test](building.md#check-concurrent-receive-integrity)
+for a local reproduction using concurrent streams with distinct contents.
 
 Existing Machine ABI 1.0 clients work unchanged. The fix does not depend
-on optional providers. Halted disks can boot on 1.0.3. Resume a suspended
+on optional providers. Halted disks can boot on 1.0.4. Resume a suspended
 machine with its original executable, save work and shut down before
 switching to the new executable.
 
@@ -28,9 +26,9 @@ The prebuilt downloads are unsigned extensions for iPhone, iPad and the
 ARM64 iOS Simulator. The [experimental visionOS adapter](embedding.md#native-visionos)
 builds from source and runs in the host process.
 
-| Property | Release v1.0.3 | What it identifies |
+| Property | Release v1.0.4 | What it identifies |
 | --- | --- | --- |
-| Project release | 1.0.3 | Versioned source and documented client contract |
+| Project release | 1.0.4 | Versioned source and documented client contract |
 | Upstream Linux | 6.18.68 | Guest kernel baseline, independently upgraded |
 | [Kotux Machine ABI](machine-interface.md) | 1.0 | Interface for virtual CPUs, guest memory and virtual devices |
 | Checkpoint format | 7 | Record layout. Publication marker format is 3 |
@@ -39,17 +37,10 @@ builds from source and runs in the host process.
 
 ## Extension identity
 
-The 1.0.3 extension packages preserve the executables built from
-[dc25b17](https://github.com/jojule/kotux/commit/dc25b175d3aa03d26ce6a3cd4637a0be38156961).
-Only release metadata and documentation changed between that commit and
-the tag. In `Kotux.json`, `commit` identifies the release source and
-`build_commit` identifies the checkout used to link the executable.
-Keep each executable with its matching manifest.
-
-| Platform | Mach-O UUID |
-| --- | --- |
-| iPhone and iPad | `06676E69-65F8-3145-9BBE-A076B61AC769` |
-| ARM64 iOS Simulator | `3CADD560-B44F-3E92-A44D-8DA685B45DEA` |
+Keep each unsigned `LinuxKernel` executable with its matching `Kotux.json`.
+The manifest records the source commit, target platform, executable SHA-256
+and Mach-O UUID. The [release notes](https://github.com/jojule/kotux/releases/tag/v1.0.4)
+list the UUID for each download.
 
 ## Change policy
 

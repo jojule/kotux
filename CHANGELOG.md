@@ -1,5 +1,12 @@
 # Changes
 
+## [1.0.4](https://github.com/jojule/kotux/releases/tag/v1.0.4) · 2026-12-21
+
+- Fix intermittent data corruption during concurrent network receives.
+  The GOLP driver now uses a separate receive buffer for each guest CPU
+  so another CPU cannot overwrite bytes while a packet is being copied.
+  Machine ABI 1.0 and checkpoint format 7 are unchanged.
+
 ## [1.0.3](https://github.com/jojule/kotux/releases/tag/v1.0.3) · 2026-12-19
 
 - Fix intermittent TCP timeouts and socket reference-count warnings.
