@@ -212,7 +212,8 @@ python3 -B tests/udp-listeners.py serve "$(ipconfig getifaddr en0)"
 ```
 
 Copy [udp-listeners.py](../tests/udp-listeners.py) to the guest. Pass the
-address and port printed by the responder. No special rights are needed.
+address and port printed by the responder. Run it as an ordinary user, then
+as root. Root also takes the network interface down and up.
 
 ```sh
 python3 udp-listeners.py check ADDRESS PORT
@@ -225,7 +226,10 @@ while the guest still runs. Stop the responder with Control-C.
 Linux looks for conflicts in another way when a port hash slot holds more
 than ten UDP sockets. The check for the host port was inverted there. The
 twelfth socket had no port on the Mac, and closing it stopped the older
-kernel with `BUG: failure at arch/ish/net/golp_udp.c`.
+kernel with `BUG: failure at arch/ish/net/golp_udp.c`. The same happened
+when two sockets shared a port, one of them connected and the other closed.
+The driver had moved the shared listener to the address of the connected
+socket. It now finds each listener by the address it was bound to.
 
 ## Check dynamic per-CPU state after resume
 

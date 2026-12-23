@@ -5,12 +5,14 @@
 Run serve on the Mac and check in a disposable guest. See docs/building.md.
 """
 
+import ctypes
 import errno
 import os
 import socket
+import subprocess
 import sys
 
-GUEST, LOOPBACK = '10.0.0.1', '127.0.0.1'
+ANY, GUEST, LOOPBACK = '0.0.0.0', '10.0.0.1', '127.0.0.1'
 PORT = 3123
 
 
@@ -52,6 +54,12 @@ def ask(udp, mac):
     raise RuntimeError(f'No answer for {udp.getsockname()}')
 
 
+def disconnect(udp):
+    unspecified = bytes(16)
+    if ctypes.CDLL(None).connect(udp.fileno(), unspecified, len(unspecified)):
+        raise RuntimeError('Cannot disconnect')
+
+
 def crowded_slot(mac):
     """Linux looks for conflicts in another way when a hash slot has more than
     ten sockets. Ports 4096 apart share a slot in guests of up to 8 GiB."""
@@ -72,9 +80,45 @@ def crowded_slot(mac):
         udp.close()
 
 
+def connected(mac):
+    """A socket that connects leaves the port to those that share it."""
+    for target, user in ((LOOPBACK, 9), 1), (mac, 0):
+        pair = bind(ANY), bind(ANY)
+        pair[0].connect(target)
+        assert ask(pair[user], mac) == PORT
+        pair[1 - user].close()
+        assert ask(pair[user], mac) == PORT
+        pair[user].close()
+
+    first = bind(ANY)
+    first.connect((LOOPBACK, 9))
+    second = bind(LOOPBACK)
+    disconnect(first)
+    second.close()
+    assert ask(first, mac) == PORT
+    first.connect(mac)
+    assert ask(first, mac) == PORT
+    first.close()
+
+
+def interface_down(mac):
+    """A socket keeps its port while the network interface is down."""
+    udp = bind(ANY)
+    for command in ('link set golp down', 'link set golp up',
+                    'route add default dev golp scope link'):
+        subprocess.run(['ip', *command.split()], check=True)
+    assert ask(udp, mac) == PORT
+    udp.close()
+
+
 def check(mac):
-    crowded_slot(mac)
-    print('PASS UDP listeners in a crowded hash slot')
+    steps = [crowded_slot, connected]
+    if os.geteuid() == 0:
+        steps.append(interface_down)
+    for step in steps:
+        step(mac)
+        print('ok', step.__name__, flush=True)
+    print('PASS', len(steps), 'UDP listener checks')
 
 
 if __name__ == '__main__':

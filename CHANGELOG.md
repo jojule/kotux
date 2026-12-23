@@ -6,6 +6,10 @@
   one port hash slot, such as sockets that share a port. The host never
   opened a port for the last of them, so it had no network access, and
   closing it stopped the kernel. A refused bind left its host port open.
+- Fix the same panic with two UDP sockets that share a port on every address,
+  when one connects and the other closes. Servers with a connected socket for
+  each client do this. Closing a UDP socket after the network interface went
+  down also stopped the kernel.
 - Begin RAM writeback before pausing guest CPUs for ordinary automatic
   checkpoints. The final synchronous RAM and disk flushes still run with
   the CPUs stopped.
