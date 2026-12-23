@@ -81,6 +81,28 @@ int main(void) {
     for (unsigned i = 0; i < KOTUX_TRACE_COUNT + 1; i++)
         kotux_record(&hints, i, 1, KOTUX_CAPTURE, 0);
     assert(hints.dropped == 1 && hints.head == KOTUX_TRACE_COUNT);
+    // Poll every 100 ms, as Linux does.
+    const uint64_t tick = 100000000, second = 1000000000, idle = 5 * second;
+    struct burst burst = {.work = 1000, .cut = true};
+    uint64_t work = 1000;
+    assert(!burst_save_deferred(&burst, second + tick, second, work, false));
+    // A command after idle runs for 300 ms. Save once it has finished.
+    for (int i = 0; i < 3; ++i)
+        assert(burst_save_deferred(&burst, idle + i * tick, second, work += BURST_WORK, true));
+    assert(!burst_save_deferred(&burst, idle + 3 * tick, second, work + BURST_WORK - 1, true));
+    // Work that goes on delays the save by a second and no more.
+    burst = (struct burst){.work = work};
+    for (int i = 0; i < 10; ++i)
+        assert(burst_save_deferred(&burst, idle + i * tick, second, work += BURST_WORK, true));
+    assert(!burst_save_deferred(&burst, idle + second, second, work += BURST_WORK, true));
+    // Under steady load the next save is due one second after the last cut,
+    // even if that save kept the first poll waiting.
+    burst = (struct burst){.work = work, .cut = true};
+    assert(burst_save_deferred(&burst, idle + 7 * tick, idle, work += BURST_WORK, true));
+    assert(!burst_save_deferred(&burst, idle + second, idle, work += BURST_WORK, true));
+    // Input without work does not defer a save.
+    burst = (struct burst){.work = work};
+    assert(!burst_save_deferred(&burst, idle, second, work, true));
     const uint64_t cut = 1234567890, limit = cut + 30000000000ULL;
     assert(duplex_save_deferred(limit - 1, cut, true));
     assert(!duplex_save_deferred(limit, cut, true));

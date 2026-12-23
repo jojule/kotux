@@ -149,12 +149,14 @@ void machine_input(void) { atomic_store(&input_pending, true); }
 // Use instructions as well as terminal / network input so builds keep
 // getting one-second saves. Ignore small amounts of housekeeping.
 static bool cpu_active(void) {
-    return machine_instructions() - store.activity >= 65536;
+    return machine_instructions() - store.activity >= BURST_WORK;
 }
+static struct burst burst;
 static void reset_schedule(void) {
     atomic_store(&desktop_input, 0);
     skipped_sync = can_recheck = false;
     store.activity = machine_instructions();
+    burst = (struct burst){.work = store.activity, .cut = true};
     duplex_since_cut = false;
     store.last_cut = RAW_NOW();
     store.deadline = store.last_cut + SECOND;
@@ -1228,7 +1230,7 @@ static void keep_flushed(uint64_t now) {
     else pthread_detach(thread);
 }
 
-static int save_due(uint64_t now) {
+static int save_due(uint64_t now, bool active, bool deferred) {
     if (kotux_state == 3) return 0;
     can_recheck = false;
     attempt = committed + 1;
@@ -1247,7 +1249,8 @@ static int save_due(uint64_t now) {
         if (duplex_save_deferred(now, store.last_cut, duplex)) return 0;
         goto sync; // The post-call cut has its own deadline.
     }
-    if (!input_pending && !cpu_active() && now < store.last_cut + store.idle * SECOND) return 0;
+    if (!active && now < store.last_cut + store.idle * SECOND) return 0;
+    if (deferred && !pressure) return 0;
     unsigned delay = interaction_wait(now);
     if (delay) {
         record_phase(KOTUX_DEFERRED, delay);
@@ -1277,8 +1280,11 @@ int kotux_requested(void) {
     const uint64_t now = RAW_NOW();
     last_poll = now;
     kotux_expire_session();
+    // Look at the work of every poll, also of those that can't start a save.
+    const bool active = input_pending || cpu_active();
+    const bool deferred = burst_save_deferred(&burst, now, store.last_cut, machine_instructions(), active);
     // A periodic save waits for a flush, which would slow down its pause.
-    if ((request || !atomic_load(&flushing)) && save_due(now)) return 1;
+    if ((request || !atomic_load(&flushing)) && save_due(now, active, deferred)) return 1;
     keep_flushed(now);
     return 0;
 }
@@ -1319,6 +1325,8 @@ int kotux_capture(void) {
     bool busy = atomic_exchange(&input_pending, false) || cpu_active();
     store.activity = machine_instructions();
     store.last_cut = start;
+    burst.start = 0;
+    burst.cut = true;
     if (busy || operation) store.idle = 4;
     else if (store.idle < 10) store.idle += 2;
     pthread_mutex_lock(&irq);

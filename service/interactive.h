@@ -18,6 +18,30 @@ static inline bool desktop_save_deferred(uint64_t now, uint64_t cut, uint64_t in
         (input > now || now - input < 650000000ULL);
 }
 
+// A save in the first moments of a burst of work protects almost nothing, as
+// the last cut holds everything from before it, and it stalls the command
+// that the user is waiting for. Wait until the work pauses, for at most one
+// second. A burst that was going on at the last cut started there, so saves
+// under steady load keep their minimum spacing.
+#define BURST_WORK 65536 // Instructions. Less is housekeeping.
+struct burst {
+    uint64_t start, work;
+    bool cut; // No poll since the last cut
+};
+
+// Call on every poll. Active means input or work since the last cut.
+static inline bool burst_save_deferred(struct burst *b, uint64_t now, uint64_t cut,
+                                       uint64_t work, bool active) {
+    bool moving = work - b->work >= BURST_WORK;
+    // The save can keep the first poll after it waiting. Work seen by that
+    // poll has been running since the cut.
+    if (!active) b->start = 0;
+    else if (!b->start) b->start = b->cut ? cut : now;
+    b->work = work;
+    b->cut = false;
+    return active && moving && now - b->start < 1000000000ULL;
+}
+
 static inline bool interaction_enabled(const struct kotux_interaction *s) {
     unsigned policy = atomic_load(&s->policy);
     return policy == KOTUX_CLASSIFIED || policy == KOTUX_FEEDBACK;

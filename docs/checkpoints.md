@@ -127,6 +127,19 @@ outputs into guest RAM must be marked before a syscall writes to them.
 Use a verification build when introducing new device or memory paths.
 See [release compatibility](releases.md) for upgrades.
 
+### Bursts of guest work
+
+Automatic saves are at least one second apart. The guest polls ten times per
+second. If work starts after a pause, the last cut already holds everything
+from before it, so the save waits for the first poll that finds the guest
+quiet, or for one second. A short command finishes without being stopped. A
+flush of guest RAM that is running by then can delay the save a little more.
+Under steady load the second counts from the last cut and the interval
+between saves does not change. The work that a crash can lose is bounded as
+under steady load.
+
+Explicit requests, memory pressure and audio scheduling do not wait.
+
 ### Interaction-aware scheduling
 
 The default is `KOTUX_LEGACY`. When `ATTACH` offers `KOTUX_FEATURE_INTERACTION`,
