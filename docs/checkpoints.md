@@ -70,6 +70,12 @@ flushes RAM up to ten times a second, also with automatic saves off. Each flush
 only writes pages that were first written to since the last cut or flush. A
 periodic save waits for a running flush to finish.
 
+Outgoing TCP connections do not outlive the kernel process. After a restore
+in a new process, the next packet that the guest sends on an old connection
+gets a reset, so programs fail at once and can connect again. If the process
+lives on but the host has revoked a socket, GOLP resets that connection.
+UDP sockets and listeners are opened again.
+
 During continuous two-way audio, automatic saves resume after 30 seconds
 since the last cut. Stop or expiry allows a save on the next eligible poll.
 Manual-only mode, writer backoff and minimum spacing still apply. An

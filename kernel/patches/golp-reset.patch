@@ -1,0 +1,132 @@
+Kotux changes on 2026-12-23
+Reset a connection that the host has lost instead of stopping the kernel.
+
+--- a/arch/ish/net/golp_tcp.c
++++ b/arch/ish/net/golp_tcp.c
+@@ -11,12 +11,14 @@
+ 
+ /* TODO: handle URG bit */
+ 
++/* The host can revoke a socket while the guest is suspended. Offer no room
++ * then. The next read or write finds the error and resets the connection. */
+ static u32 get_send_window(struct golp_socket *sock)
+ {
+ 	uint32_t nwrite;
+-	int err = host_get_so_nwrite(sock->fd, &nwrite);
+-	if (err < 0)
+-		panic("can't calculate send window: %pe", ERR_PTR(err));
++
++	if (host_get_so_nwrite(sock->fd, &nwrite) < 0)
++		return 0;
+ 	return sock->send_bufsize - nwrite;
+ }
+ 
+@@ -144,6 +146,28 @@
+ 		golp_socket_put(sock);
+ }
+ 
++/* Drop bytes that the guest has acknowledged. The host has already shown
++ * them to a MSG_PEEK read. If they are gone, so is the connection. */
++static bool golp_tcp_pop(struct golp_socket *sock, size_t bytes)
++{
++	static char bit_bucket[65536];
++
++	while (bytes > 0) {
++		struct user_iovec iov = {
++			.base = bit_bucket,
++			.len = min(bytes, sizeof(bit_bucket)),
++		};
++		ssize_t len = host_recvmsg(sock->fd, &iov, 1, NULL, NULL, NULL, 0);
++
++		if (len == -EINTR)
++			continue;
++		if (len <= 0)
++			return false;
++		bytes -= len;
++	}
++	return true;
++}
++
+ static void golp_tcp_conn_rx(struct golp_socket *sock, struct net_device *dev);
+ 
+ static void golp_tcp_tx_conn(struct golp_socket *sock, struct sk_buff *skb,
+@@ -234,23 +258,9 @@
+ 		return __tcp_socket_remove(dev, sock);
+ 
+ 	/* Commit the ack: pop the socket, then update remote_unacked */
+-	if (pop_bytes != 0) {
+-		static char bit_bucket[65536];
+-		struct user_iovec pop_iov = {
+-			.base = bit_bucket,
+-			.len = pop_bytes,
+-		};
+-		ssize_t pop_res;
+-		pop_res = host_recvmsg(sock->fd, &pop_iov, 1, NULL, NULL, NULL,
+-				       0);
+-		if (pop_res != pop_iov.len) {
+-			if (pop_res < 0)
+-				panic("golp: failed pop! %pe",
+-				      ERR_PTR(pop_res));
+-			else
+-				panic("golp: short pop! %lu < %lu",
+-				      pop_res, pop_iov.len);
+-		}
++	if (!golp_tcp_pop(sock, pop_bytes)) {
++		pr_notice("golp: lost acknowledged data, resetting\n");
++		return golp_tcp_reset(sock, dev);
+ 	}
+ 	sock->remote_unacked = ack_seq;
+ 	sock->local_window = ntohs(tcp->window);
+@@ -325,7 +335,8 @@
+ 		ip_hdr(reply)->daddr = ip->saddr;
+ 		tcp_hdr(reply)->source = tcp->dest;
+ 		tcp_hdr(reply)->dest = tcp->source;
+-		tcp_hdr(reply)->seq = tcp->ack;
++		/* The guest ignores a reset outside its receive window. */
++		tcp_hdr(reply)->seq = tcp->ack_seq;
+ 		tcp_hdr(reply)->rst = 1;
+ 		return golp_rx(reply);
+ 	}
+@@ -362,8 +373,11 @@
+ 		secure_tcp_seq(ip->daddr, ip->saddr, tcp->dest, tcp->source);
+ 	sock->remote_unacked = sock->remote_next;
+ 	err = host_get_so_sndbuf(sock->fd, &sock->send_bufsize);
+-	if (err < 0)
+-		panic("failed to get SO_SNDBUF: %pe", ERR_PTR(err));
++	if (err < 0) {
++		golp_socket_put(sock);
++		return golp_drop_tx(dev, skb, "failed to get SO_SNDBUF: %pe",
++				    ERR_PTR(err));
++	}
+ 	sock->local_window = U32_MAX;
+ 	sock->local_syn = FL_INFLIGHT;
+ 	sock->remote_syn = FL_OFF;
+@@ -464,6 +478,8 @@
+ 	data_len = host_recvmsg(sock->fd, &buf, 1, NULL, NULL, NULL, MSG_PEEK);
+ 	if (data_len == -EAGAIN)
+ 		return;
++	if (data_len == -EINTR)
++		return golp_tcp_retry_later(sock);
+ 
+ 	if (data_len == 0) {
+ 		/* FIN */
+@@ -476,14 +492,13 @@
+ 		sock->remote_fin = FL_INFLIGHT;
+ 		return;
+ 	}
+-	if (data_len == -ECONNRESET) {
+-		/* RST */
++	if (data_len < 0) {
++		/* RST, or a socket that the host has revoked */
++		if (data_len != -ECONNRESET)
++			pr_notice("golp: recv failed, resetting: %pe\n",
++				  ERR_PTR(data_len));
+ 		return golp_tcp_reset(sock, dev);
+ 	}
+-	if (data_len < 0) {
+-		pr_err("golp: recv failed! %pe\n", ERR_PTR(data_len));
+-		return;
+-	}
+ 
+ 	buf_ptr = buf.base;
+ 	while (data_len > 0) {

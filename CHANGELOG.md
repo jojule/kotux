@@ -29,6 +29,12 @@
 - Fix a crash while receiving TCP data when the guest's memory is too
   fragmented for a large segment. The GOLP driver now sends smaller ones, and
   tries again shortly if none fits. The data waits in the host socket.
+- Reset a TCP connection when the host has lost or revoked its socket, for
+  example while an app was suspended. The kernel stopped, or the connection
+  hung.
+- Send resets with the sequence number that the guest expects. A connection
+  from before a restore now fails on the next packet. It used to hang until
+  the guest gave up.
 
 Machine ABI 1.0 and checkpoint format 7 are unchanged. Restoring a suspended
 guest still requires the executable that saved it.
