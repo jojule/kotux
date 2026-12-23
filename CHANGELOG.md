@@ -1,5 +1,13 @@
 # Changes
 
+## 1.1.0-dev · Unreleased
+
+- Deliver pending interrupts in `cond_resched()` too, so that a long loop in
+  the kernel does not delay timers and other CPUs.
+
+Machine ABI 1.0 and checkpoint format 7 are unchanged. Restoring a suspended
+guest still requires the executable that saved it.
+
 ## [1.0.5](https://github.com/jojule/kotux/releases/tag/v1.0.5) · 2026-12-23
 
 - Fix crashes and stuck timers after restoring a guest in a new process. The

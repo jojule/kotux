@@ -1,0 +1,26 @@
+Kotux changes on 2026-12-23
+Deliver pending interrupts in cond_resched().
+
+--- a/arch/ish/include/asm/irq.h
++++ b/arch/ish/include/asm/irq.h
+@@ -10,4 +10,8 @@
+ #define CALL_BLOCK_IRQ 10
+ #define NR_IRQS 16
+ 
++#ifndef __ASSEMBLY__
++int check_irqs(void);
+ #endif
++
++#endif
+--- a/kernel/sched/core.c
++++ b/kernel/sched/core.c
+@@ -7465,6 +7465,9 @@
+ #if !defined(CONFIG_PREEMPTION) || defined(CONFIG_PREEMPT_DYNAMIC)
+ int __sched __cond_resched(void)
+ {
++	/* Interrupts wait until the kernel asks for them. Long loops do so
++	 * here, or a timer and other CPUs would wait for the whole loop. */
++	check_irqs();
+ 	if (should_resched(0) && !irqs_disabled()) {
+ 		preempt_schedule_common();
+ 		return 1;

@@ -61,10 +61,10 @@ See [embedding](embedding.md) and the [trust model](../SECURITY.md).
 
 A host thread that has an interrupt for a guest CPU sets a bit in that CPU's
 pending word, then wakes the CPU if it is idle or pokes its vCPU. Linux
-handles pending interrupts when it enables them, in `cpu_relax()` and after
-each vCPU slice. Kernel code is never interrupted at any other point and is
-never preempted. Most checks find an empty word and return without walking
-the interrupt sources.
+handles pending interrupts when it enables them, in `cpu_relax()`, in
+`cond_resched()` and after each vCPU slice. Kernel code is never interrupted
+at any other point and is never preempted. Most checks find an empty word and
+return without walking the interrupt sources.
 
 ## Guest CPU time
 

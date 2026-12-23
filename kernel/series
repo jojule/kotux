@@ -28,3 +28,4 @@ golp-memory.patch
 golp-reset.patch
 image.patch
 relocation.patch
+resched.patch

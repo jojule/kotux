@@ -149,6 +149,21 @@ consume measurable system time, and a one-second sleep should use less
 than 100 ms of CPU. Repeat for each execution engine. Compare the split
 over several runs because individual ticks can vary.
 
+## Check interrupt delivery
+
+This port polls for interrupts, so a long loop in the kernel can delay
+other tasks. Copy `tests/latency.py` to a directory on the root disk of an
+otherwise idle guest with Python and 400 MB of free memory. Run it as root.
+
+```sh
+python3 latency.py
+```
+
+A real-time task sleeps for one millisecond at a time while another task on
+the same CPU overwrites 160 MB of cached file data with each write. The test
+fails if more than 1% of the wakeups are over 5 ms late. A busy Mac delays
+wakeups too, so repeat a failure when it is idle.
+
 ## Check concurrent receive integrity
 
 Use Node.js on the Mac and in a disposable guest with at least two vCPUs.
