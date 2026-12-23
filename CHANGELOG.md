@@ -15,6 +15,9 @@
   source each time Linux enables interrupts.
 - Leave out four clock reads for each vCPU slice. Two of them only served a
   debug message about slices longer than 50 ms, which is gone.
+- Advance the writes epoch only for files that a client has identified as
+  code. Creating or writing any other file no longer makes clients check
+  their code again.
 
 Machine ABI 1.0 and checkpoint format 7 are unchanged. Restoring a suspended
 guest still requires the executable that saved it.

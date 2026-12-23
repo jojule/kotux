@@ -1215,16 +1215,21 @@ See AUTHORS for the Mach-O, linker and IPv4 listener adaptations.
  
 --- a/include/linux/fs.h
 +++ b/include/linux/fs.h
-@@ -3299,7 +3299,16 @@
+@@ -3299,7 +3299,21 @@
   */
++/* Set by kotux_code_page in address_space.flags, above every AS_ value. */
++#define KOTUX_CODE_MAPPING 40
  static inline int get_write_access(struct inode *inode)
  {
 -	return atomic_inc_unless_negative(&inode->i_writecount) ? 0 : -ETXTBSY;
 +	if (!atomic_inc_unless_negative(&inode->i_writecount))
 +		return -ETXTBSY;
 +#ifdef CONFIG_ISH
-+	/* Invalidate Kotux's shared-object bindings before granting a writer. */
-+	if (S_ISREG(inode->i_mode)) {
++	/* Invalidate Kotux's bindings to this file before granting a writer.
++	 * The increment is a full barrier. Either this sees the bit or
++	 * kotux_code_page sees the writer. */
++	if (S_ISREG(inode->i_mode) &&
++	    test_bit(KOTUX_CODE_MAPPING, &inode->i_mapping->flags)) {
 +		extern void machine_code_write(void);
 +		machine_code_write();
 +	}

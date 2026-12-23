@@ -14,7 +14,7 @@ extern pte_t *virt_to_pte(struct mm_struct *, unsigned long);
  * and first instruction as the original. Name is diagnostic only.
  *
  * 2 = main executable held under Linux's deny_write_access for this mm.
- * 1 = local ext4 file, cache until the next regular file writer.
+ * 1 = local ext4 file, cache until a writer opens a file identified here.
  * 3 = other clean file page, must compare again at each entry.
  */
 int kotux_code_page(unsigned long addr, const void *host, unsigned long *offset, char *name)
@@ -36,7 +36,15 @@ int kotux_code_page(unsigned long addr, const void *host, unsigned long *offset,
 	if (!file)
 		return 0;
 	inode = file_inode(file);
-	if (!S_ISREG(inode->i_mode) || inode_is_open_for_write(inode))
+	if (!S_ISREG(inode->i_mode))
+		return 0;
+	/* From here on a new writer of this file invalidates bindings. The bit
+	 * lasts as long as the inode, which the mapping holds. Pairs with
+	 * get_write_access. */
+	if (!test_bit(KOTUX_CODE_MAPPING, &inode->i_mapping->flags))
+		set_bit(KOTUX_CODE_MAPPING, &inode->i_mapping->flags);
+	smp_mb();
+	if (inode_is_open_for_write(inode))
 		return 0;
 	entry = virt_to_pte(mm, addr);
 	if (!entry)

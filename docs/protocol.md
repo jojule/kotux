@@ -170,7 +170,10 @@ Read `kind` before using the result. Zero means unavailable, 1 a clean
 ext4 page, 2 the protected main executable, and 3 another clean file page
 that must be checked again before reuse. A name is never proof of file
 identity. Observe the global writes epoch as well as the per-vCPU
-translation epoch.
+translation epoch. Linux advances the writes epoch before it lets a task
+write to a regular file from which `IDENTIFY` has inspected a page. Writers
+of other files leave it alone. Read the epoch before sending `IDENTIFY` and
+compare it again after checking the page contents.
 
 ## Guest buffers
 
