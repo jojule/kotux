@@ -4,15 +4,19 @@ A disk is a writable ext4 file with a sibling .machine directory. Treat
 the pair as a unit. Store both on a local filesystem that supports file
 cloning, durable synchronization, locking and atomic replacement.
 
-1. The service parks virtual CPUs (vCPUs), synchronizes RAM and disk and takes
-   immutable clones. Ordinary saves can release the vCPUs after the cut.
-   A final suspend waits for durable publication.
-2. The first save scans RAM. Later cuts track writes from vCPU translations
-   and native first-write faults. At the barrier Linux advances translation
-   epochs. Workers must discard writable grants. A failed cut merges the
-   frozen write map back into the live map.
+1. With the virtual CPUs (vCPUs) still running, the service synchronizes the
+   disk and prepares the copy of the changed RAM pages. It then parks the
+   vCPUs, copies those pages and synchronizes and clones the disk. Ordinary
+   saves can release the vCPUs after the cut. A final suspend also
+   synchronizes and clones RAM and waits for durable publication.
+2. The first save after a boot scans all of RAM. Later cuts track writes
+   from vCPU translations and native first-write faults. At the barrier Linux
+   advances translation epochs. Workers must discard writable grants. A failed
+   cut merges the frozen write map back into the live map.
 3. The service hashes the cut, writes the journal and state and publishes
-   the authenticated current marker last. Never infer publication from
+   the authenticated current marker last. It then deletes the slot that the
+   marker no longer names. Two generations remain: the current one and its
+   fallback. A third exists only while a save runs. Never infer publication from
    filenames. Restoration verifies the marker, records, RAM, disk and
    kernel executable identity before using saved state.
 4. After a successful suspend, STATUS returns 4. A failed final checkpoint
@@ -23,6 +27,49 @@ cloning, durable synchronization, locking and atomic replacement.
    since that cut can be lost. Never start a cold boot over an ambiguous
    or unverified checkpoint. Preserve the original and work on a copy.
 
+Both processes map `working.ram`, but nothing restores it. A clone of it shares
+its extents, so each page that the guest writes later moves to a new one. When
+every save made a clone, the file was in tens of thousands of pieces after a
+few hundred saves. Flushing it and releasing old clones made each pause longer,
+and restoring cloned the pieces too, so only a real boot helped.
+
+An ordinary save therefore copies the changed pages. If they fit, they go to the
+journal. Otherwise the service builds a new base from the previous generation
+and those pages. A pause copies at most a quarter of guest RAM. It clones
+`working.ram` only
+
+- for the first save after a boot, which has no write map yet, or after a
+  restore, which has to check every kernel page because the kernel moved
+- if more has changed, or the volume lacks room for the copy
+- for a suspend or under memory pressure, which synchronize RAM in any case
+
+Once 20 seconds have passed without another clone, the next base built from
+changed pages is written out in full. The guest then overwrites its file in
+place again. This happens at most once a minute and only if at least 1 GiB
+stays free. A restore whose base averages less than 128 KiB per extent writes a
+new `working.ram` instead of a clone.
+
+Nothing in the pause should wait for storage or for memory. Before parking the
+vCPUs, the service reads back changed pages that the OS has dropped and claims
+the pages of the copy. If that takes more than half a second, it clones RAM. It
+synchronizes RAM once before the pause if it is going to clone it. This work
+holds up one vCPU. While the guest is busy, a sixteenth of guest RAM stays
+claimed for the next copy.
+
+The copy is written through a mapping and emptied before the file is closed, so
+it stays in the page cache. An ordinary write would send it to storage during
+the pause. Process memory is no alternative, since iPadOS ends the kernel
+process at about 35 MiB.
+
+For each mapped file, the OS lists the 256 KiB areas that were written to. Once
+the list is full, a write to another area waits until older ones are in storage.
+In Apple's public source the list has 2039 entries on devices with less than
+8 GB, so 510 MiB of new or changed guest RAM could stop the guest for seconds.
+Only `fsync` empties the list. While the guest is busy, a host thread therefore
+flushes RAM up to ten times a second, also with automatic saves off. Each flush
+only writes pages that were first written to since the last cut or flush. A
+periodic save waits for a running flush to finish.
+
 During continuous two-way audio, automatic saves resume after 30 seconds
 since the last cut. Stop or expiry allows a save on the next eligible poll.
 Manual-only mode, writer backoff and minimum spacing still apply. An
@@ -31,7 +78,8 @@ not time to publication. A busy CPU can still delay the barrier.
 
 For each completed attempt, CAPTURE_WAIT_MS measures the time from the
 first explicit request or the automatic decision to the capture barrier.
-It includes time queued behind a writer, filesystem sync and CPU rendezvous.
+It includes time queued behind a writer, filesystem sync, the preparation
+described above and CPU rendezvous.
 PAUSE_MS and DURATION both start at the barrier. Add CAPTURE_WAIT_MS to
 DURATION for request-to-finish latency. Check LAST_ERROR before treating
 the generation as durable.
@@ -69,15 +117,15 @@ before parking. Requests, pressure, manual mode, duplex scheduling and retry
 backoff retain priority. This bounds input deferral only. It cannot bound
 publication latency.
 
-For an ordinary automatic save, the service asks the OS to begin writing
-back guest RAM before parking the vCPUs. This is the default under
+Before an automatic save that will clone RAM, the service also asks the OS to
+begin writing it back. Saves that copy do not need this. It is the default under
 `KOTUX_LEGACY`. With `KOTUX_CLASSIFIED` or `KOTUX_FEEDBACK`, set
 `control->interaction.preflush` to a nonzero value to enable it. Explicit
 requests, pressure saves and duplex cuts bypass this step.
 
 `KOTUX_PREFLUSH` records an attempt. If the asynchronous hint fails, the
-save continues. With the vCPUs stopped, the service still synchronizes
-RAM and disk and takes both clones before it can publish the checkpoint.
+save continues. `KOTUX_ROTATE` comes first in the pause. `KOTUX_RAM_CLONE` marks
+the start of the copy or, after `KOTUX_RAM_SYNC`, of the clone.
 
 The optional trace in the shared mapping records CLOCK_UPTIME_RAW,
 generation or interaction token, phase and reason. Read only under the

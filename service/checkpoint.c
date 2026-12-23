@@ -82,7 +82,10 @@ static struct {
     struct record *last;
     atomic_uchar blocks[BLOCKS];
     unsigned char frozen[BLOCKS];
-    bool force_full;
+    bool force_full, shared; // the newest base shares extents with working.ram
+    uint64_t rewrite;        // when a base may next be written out in full
+    int sync_error; // from flushing files before the pause
+    uint64_t cpu_time; // of this process at the last look
     uint64_t last_cut, deadline, activity;
     unsigned idle;
 } store = { .lock = -1, .ram = -1 };
@@ -110,6 +113,7 @@ static pthread_mutex_t sleeping = PTHREAD_MUTEX_INITIALIZER;
 static atomic_uint_fast64_t committed, saved_at, changed, duration, pause_ms, clock_offset;
 static atomic_uint_fast64_t last_poll, last_wake;
 static atomic_bool pressure, ready, input_pending;
+static atomic_bool flushing;
 #define SECOND 1000000000ULL
 
 #include "interactive.h"
@@ -559,13 +563,15 @@ static int scan_hash(int fd, struct record *r, struct digest_table *table, bool 
 
 #include "dirty.inc"
 
+static bool tracked_cut(void) { return store.last && tracker.mode != SCAN; }
+
 static int file_hash(int slot, struct record *r, bool ram, bool check) {
     char file[PATH_MAX];
     if (ram && check) path(file, -1, "working.ram");
     else path(file, slot, ram ? "ram" : "ext4");
     int fd = exact(file, ram ? ram_bytes(r) : r->disk_bytes);
     if (fd < 0) return -1;
-    int rc = ram ? snapshot_hash(fd, r, check) : disk_hash(fd, r, check);
+    int rc = ram ? scan_hash(fd, r, &pending_hashes, check) : disk_hash(fd, r, check);
     if (!rc && !check) rc = durable(fd);
     close(fd);
     return rc;
@@ -573,9 +579,10 @@ static int file_hash(int slot, struct record *r, bool ram, bool check) {
 
 // Split verification evenly between RAM and disk. Leave room for staging
 // and final publication or resume. Only the machine state signals success.
-static int verify_pair(int slot, struct record *r, bool check) {
+static int verify_pair(int slot, struct record *r, bool check, const struct cut *cut) {
     machine_progress = 0.1;
-    if (file_hash(slot, r, true, check) || file_hash(slot, r, false, check)) return -1;
+    if (cut && cut->tracked ? tracked_hash(cut, r) : file_hash(slot, r, true, check)) return -1;
+    if (file_hash(slot, r, false, check)) return -1;
     machine_progress = 0.9;
     return 0;
 }
@@ -612,18 +619,34 @@ static void unfreeze(void) {
 int machine_ram_fd(void) { return store.ram; }
 #include "journal.inc"
 
+// Neither published recovery point uses this slot.
+static int spare_slot(const struct marker *m) {
+    int slot = 1;
+    while (slot == (int)m->current || slot == (int)m->fallback) slot++;
+    return slot;
+}
+
+// Best effort. The next save replaces anything that remains.
+static void discard_slot(int slot) {
+    static const char *files[] = {"state", "journal", "ram", "ext4"};
+    char file[PATH_MAX];
+    for (unsigned i = 0; i < sizeof files / sizeof *files; i++) {
+        path(file, slot, files[i]);
+        unlink(file);
+    }
+}
+
 static int commit(bool background) {
     if (store.disk_error) return fail(store.disk_error);
+    // A flush in the pause may not report this again.
+    if (store.sync_error) return fail(store.sync_error);
     struct statfs stats;
     if (fstatfs(store.ram, &stats)) return -1;
     if ((uint64_t)stats.f_bavail * stats.f_bsize < store.fixed_size + MAX_BATCH * sizeof(struct entry))
         return fail(ENOSPC);
-    int slot = 1;
     struct marker m = {0};
-    if (store.last) {
-        if (marker(&m, false)) return -1;
-        while (slot == (int)m.current || slot == (int)m.fallback) slot++;
-    }
+    if (store.last && marker(&m, false)) return -1;
+    int slot = spare_slot(&m);
     struct record *r = calloc(1, store.fixed_size);
     if (!r) return -1;
     r->format = RECORD_FORMAT;
@@ -640,19 +663,21 @@ static int commit(bool background) {
     kotux_kernel_pages(r->kernel);
     globals(r, false);
     char file[PATH_MAX];
-    struct batch batch = {0};
-    if (capture_ram(slot, r, &batch) || inject("ram")) goto done;
-    record_phase(KOTUX_DISK_SYNC, 0);
-    if (fsync(kotux_disk_fd)) goto done;
-    path(file, slot, "ext4");
-    record_phase(KOTUX_DISK_CLONE, 0);
-    if (clone_fd(kotux_disk_fd, file) || inject("disk")) goto done;
+    struct batch batch = {.background = background, .cut = {.fd = -1, .audit = -1}};
+    batch.cut.tracked = tracked_cut();
     record_phase(KOTUX_ROTATE, 0);
     if (tracker_cut()) goto done;
-    // No guest writes are possible before unfreeze. From here on the
-    // writer uses only frozen pages, immutable files, globals and this map.
+    // No guest writes are possible before unfreeze. After that the writer
+    // uses only frozen pages, immutable files, globals and these maps.
     for (unsigned i = 0; i < BLOCKS; ++i)
         store.frozen[i] = atomic_exchange_explicit(&store.blocks[i], 0, memory_order_relaxed);
+    if (batch.cut.tracked) choose_candidates(r);
+    if (capture_ram(slot, r, &batch) || inject("ram")) goto retry;
+    record_phase(KOTUX_DISK_SYNC, 0);
+    if (fsync(kotux_disk_fd)) goto retry;
+    path(file, slot, "ext4");
+    record_phase(KOTUX_DISK_CLONE, 0);
+    if (clone_fd(kotux_disk_fd, file) || inject("disk")) goto retry;
     if (background) unfreeze();
 #ifdef KOTUX_TESTING
     if (background) {
@@ -666,21 +691,24 @@ static int commit(bool background) {
     }
 #endif
     if (inject("full")) goto retry;
-    if (verify_pair(slot, r, false)) goto retry;
+    if (verify_pair(slot, r, false, &batch.cut)) goto retry;
     batch.count = atomic_load(&changed);
+    bool shared = store.shared;
     if (batch.incremental && batch.count <= MAX_BATCH &&
         batch.count <= MAX_ENTRIES - store.last->entries) {
-        // Keep the immutable cut open while its slot name is replaced
-        // with a clone of the previous base for the new journal.
+        // Keep a full cut open while its slot name is replaced with
+        // a clone of the previous base for the new journal.
         path(file, slot, "ram");
-        int source = exact(file, ram_bytes(r));
-        if (source < 0) goto retry;
-        int rc = append_frame(slot, r, source, batch.count);
-        close(source);
-        if (rc) goto retry;
+        if (batch.cut.fd < 0 && (batch.cut.fd = exact(file, ram_bytes(r))) < 0) goto retry;
+        if (append_frame(slot, r, &batch.cut, batch.count)) goto retry;
+    } else if (!batch.cut.cloned) {
+        if (write_base(slot, r, &batch.cut, &shared)) goto retry;
     } else {
         path(file, slot, "journal");
         if (unlink(file) && errno != ENOENT) goto retry;
+        shared = true;
+        const uint64_t settled = RAW_NOW() + 20 * SECOND;
+        if (store.rewrite < settled) store.rewrite = settled;
     }
 #ifdef KOTUX_TESTING
     if (audit_ram(slot, r, &batch)) goto retry;
@@ -698,7 +726,12 @@ static int commit(bool background) {
     store.last = r;
     store.slot = slot;
     store.force_full = false;
+    store.shared = shared;
+    close_cut(&batch);
     if (published > 0) return fail(EIO);
+    // Keep two generations: this one and its fallback. The older one goes
+    // now, while the CPUs run. clone_fd would do it inside the next pause.
+    discard_slot(spare_slot(&m));
     return 0;
 retry:
     tracker_retry();
@@ -707,6 +740,7 @@ retry:
     for (unsigned i = 0; i < BLOCKS; ++i)
         if (store.frozen[i]) store.blocks[i] = 1;
 done:
+    close_cut(&batch);
     free(r);
     return -1;
 }
@@ -746,7 +780,12 @@ static int load(int slot, struct record **out, bool check_key) {
     if (read_record(file, &r)) return -1;
     if (check_key && memcmp(r->identity, store.identity, sizeof(Digest))) { errno = EACCES; goto bad; }
     path(file, -1, "working.ram");
-    if (materialize(slot, r, file) || verify_pair(slot, r, true)) goto bad;
+    // Give the guest a contiguous file if this base is in many pieces. The
+    // check below reads it all anyway. Nothing depends on it being durable.
+    bool copy = worn_slot(slot, ram_bytes(r)) && room_for_copy(slot) &&
+        !replay(slot, r, file, true);
+    if ((!copy && replay(slot, r, file, false)) || verify_pair(slot, r, true, NULL)) goto bad;
+    store.shared = !copy;
     publish_hashes();
     *out = r;
     return 0;
@@ -849,6 +888,8 @@ static int prepare_files(const char *disk, const char *key) {
     path(file, -1, "working.ram");
     // Never truncate a file that a paused predecessor may still have mapped.
     if (!store.last && unlink(file) && errno != ENOENT) return -1;
+    if (!store.last) store.shared = false;
+    store.rewrite = 0;
     store.ram = open(file, O_RDWR | O_NOFOLLOW | (store.last ? 0 : O_CREAT | O_EXCL), 0600);
     if (store.ram < 0 || (!store.last && ftruncate(store.ram, kotux_ram_bytes()))) return -1;
     void *hint = store.last ? (void *)store.last->ram : RAM_HINT;
@@ -934,6 +975,8 @@ int machine_prepare(const char *disk, const char *key, bool *resume, long *delta
     return tracker_start(r, r && *delta);
 }
 void machine_release(void) {
+    // Linux has stopped, so no other flush will start. Let the last one finish.
+    for (unsigned i = 0; i < 2000 && atomic_load(&flushing); i++) usleep(1000);
     tracker_stop();
     if (kotux_ram && kotux_ram != MAP_FAILED) munmap(kotux_ram, kotux_ram_bytes());
     kotux_ram = NULL;
@@ -1005,6 +1048,10 @@ struct save_job {
 static void *save_worker(void *arg) {
     // Copy the arguments before releasing the guest stack.
     const struct save_job job = *(struct save_job *)arg;
+    // The CPU that started this save writes to its guest stack until it
+    // sleeps. It holds this lock until then.
+    pthread_mutex_lock(&staging);
+    pthread_mutex_unlock(&staging);
     pthread_mutex_lock(&transaction);
     int error = commit(job.background) ? errno : 0;
     uint64_t finish = RAW_NOW();
@@ -1031,6 +1078,12 @@ static void *save_worker(void *arg) {
         atomic_store(&kotux_state, 1);
     }
     pthread_mutex_unlock(&transaction);
+    if (!job.background) {
+        pthread_mutex_lock(&staging);
+        released = true;
+        pthread_cond_signal(&staged);
+        pthread_mutex_unlock(&staging);
+    }
     return NULL;
 }
 void machine_started(void) {
@@ -1092,16 +1145,39 @@ uint64_t kotux_check_guest(void) {
     }
     return (now - poll) / 1000000;
 }
-int kotux_requested(void) {
-    if (!ready) return 0;
-    uint64_t now = RAW_NOW();
-    last_poll = now;
-    kotux_expire_session();
+// For each mapped file, the OS lists the 256 KiB areas that were written to.
+// Once the list is full, a write to another area waits until older ones are in
+// storage, which can stop the guest for seconds. On an iPad with less than 8 GB
+// 510 MiB fill the list. Only fsync empties it, msync doesn't. Ordinary saves
+// don't flush RAM, and with automatic saves off nothing else does. An fsync
+// writes a page only once until the next cut, so do it all the time. A page
+// that can't be written stays in memory, and the next flush tries again.
+static void *flush_ram(void *unused) {
+    (void)unused;
+    (void)fsync(store.ram);
+    atomic_store(&flushing, false);
+    return NULL;
+}
+static void keep_flushed(void) {
+    const uint64_t cpu_time = clock_gettime_nsec_np(CLOCK_PROCESS_CPUTIME_ID);
+    const bool busy = cpu_time - store.cpu_time >= SECOND / 200;
+    store.cpu_time = cpu_time;
+    if (!busy || atomic_exchange(&flushing, true)) return;
+    // Storage can take its time. Don't let Linux wait for it.
+    pthread_t thread;
+    if (pthread_create(&thread, NULL, flush_ram, NULL)) atomic_store(&flushing, false);
+    else pthread_detach(thread);
+}
+
+static int save_due(uint64_t now) {
     if (kotux_state == 3) return 0;
     can_recheck = false;
     attempt = committed + 1;
     if (request) goto sync;
-    if (machine_manual_snapshots()) return 0;
+    if (machine_manual_snapshots()) {
+        if (pack.held) pack_reset(false);
+        return 0;
+    }
 #ifdef KOTUX_TESTING
     if (getenv("KOTUX_MANUAL_ONLY")) return 0;
 #endif
@@ -1124,10 +1200,10 @@ int kotux_requested(void) {
         bool classified = interaction_enabled(&server_machine->interaction);
         if (classified) can_recheck = !skipped_sync;
 
-        // Request writeback before parking the CPUs on ordinary autosaves.
-        // This hint can fail. capture_ram still does the mandatory sync
-        // and both clones are taken with the CPUs stopped.
-        if (!pressure && !request &&
+        // A save without tracked writes flushes RAM with the CPUs parked.
+        // Request writeback before that on ordinary autosaves. This hint
+        // can fail. capture_ram still does the mandatory sync.
+        if (!copies_ram() && !pressure && !request &&
             (!classified || atomic_load(&server_machine->interaction.preflush))) {
             record_phase(KOTUX_PREFLUSH, 0);
             (void)msync(kotux_ram, kotux_ram_bytes(), MS_ASYNC);
@@ -1136,6 +1212,16 @@ int kotux_requested(void) {
 sync:
     record_phase(KOTUX_SYNC, REQUEST_OP(request));
     return 1;
+}
+int kotux_requested(void) {
+    if (!ready) return 0;
+    const uint64_t now = RAW_NOW();
+    last_poll = now;
+    kotux_expire_session();
+    // A periodic save waits for a flush, which would slow down its pause.
+    if ((request || !atomic_load(&flushing)) && save_due(now)) return 1;
+    keep_flushed();
+    return 0;
 }
 
 // Still on the Linux thread, before stop_machine and before claiming a
@@ -1149,6 +1235,12 @@ int kotux_after_sync(void) {
             return 0;
         }
     }
+    // Do now, with the CPUs running, what the pause would wait for.
+    store.sync_error = fsync(kotux_disk_fd) ? errno : 0;
+    pack.ready = false;
+    if (!pressure && !(copies_ram() && prepare_ram()) && !store.sync_error &&
+        (msync(kotux_ram, kotux_ram_bytes(), MS_SYNC) || fsync(store.ram)))
+        store.sync_error = errno;
     record_phase(KOTUX_PARK, 0);
     return 1;
 }
@@ -1174,12 +1266,12 @@ int kotux_capture(void) {
     pthread_t writer;
     struct save_job job = {start, start - queued, operation, operation < SUSPEND && !pressure};
     released = false;
+    pthread_mutex_lock(&staging);
     int error = pthread_create(&writer, NULL, save_worker, &job);
+    while (!error && !released) pthread_cond_wait(&staged, &staging);
+    pthread_mutex_unlock(&staging);
     if (!error && job.background) {
         pthread_detach(writer);
-        pthread_mutex_lock(&staging);
-        while (!released) pthread_cond_wait(&staged, &staging);
-        pthread_mutex_unlock(&staging);
         pthread_mutex_unlock(&irq);
         // A later suspend or session deadline requires a fresh cut: the
         // CPUs may already have run past this one by publication time.

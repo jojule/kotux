@@ -2,9 +2,17 @@
 
 ## 1.1.0-dev · Unreleased
 
-- Begin RAM writeback before pausing guest CPUs for ordinary automatic
-  checkpoints. The final synchronous RAM and disk flushes still run with
-  the CPUs stopped.
+- Copy the changed pages in a save instead of cloning live guest RAM. The
+  clones broke its file into ever smaller pieces, so pauses took longer with
+  use until the guest was booted again. Only the first save after a boot or
+  restore, suspends and very large changes still clone.
+- Flush the disk, and RAM if it will be cloned, before pausing guest CPUs. The
+  pause only waits for what changed since then.
+- Flush guest RAM in the background, also with automatic saves off. iPadOS keeps
+  a short list of changed areas for each file, and the guest had to wait for
+  storage each time it was full.
+- Keep two saved generations instead of up to three, and delete the older one
+  after each save instead of during the next pause.
 - Preserve dynamic per-CPU allocations when resuming in a new host process,
   including guests running multiple Docker containers.
 - Skip page tables during checkpoint pointer relocation so guest physical

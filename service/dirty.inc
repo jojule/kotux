@@ -94,6 +94,75 @@ void machine_cpu_stack(void) {
     if (sigaltstack(&alt, NULL)) _exit(78);
 }
 
+// The bytes of one cut, taken while every CPU is parked: either a clone of
+// working.ram, or packed, with only the candidate pages, one after another
+// in ascending order.
+struct cut {
+    int fd;
+    bool tracked; // the candidates say which pages can differ
+    bool packed;
+    bool cloned;  // the slot already holds a clone that can be the new base
+    int audit;    // a full clone for the verifying tracker, else -1
+};
+
+// Holds the pages of a packed cut. The file has no name. It is written
+// through a mapping and emptied before it is closed, so its pages stay in
+// the page cache: they don't reach storage and don't count as process
+// memory. pwrite would send them to storage at once, with the CPUs parked.
+static struct {
+    int fd;
+    size_t size; // zero if there is none, then every cut is a full one
+    char *map;
+    bool ready;  // the pages for the next cut are in memory
+    bool held;   // some of them stay there after a cut
+} pack = {.fd = -1};
+
+static void pack_close(void) {
+    if (pack.size) munmap(pack.map, pack.size);
+    if (pack.fd >= 0) {
+        (void)ftruncate(pack.fd, 0);
+        close(pack.fd);
+    }
+    pack.fd = -1;
+    pack.size = 0;
+    pack.ready = pack.held = false;
+}
+
+static void pack_open(void) {
+    char file[PATH_MAX];
+    path(file, -1, "cut.XXXXXX");
+    // Copying more than this can take longer than flushing and cloning. It also
+    // has to fit in the OS's list of changed areas, see flush_ram().
+    const size_t size = MIN(tracker.bytes / 4, (size_t)500 << 20);
+    pack.fd = mkstemp(file);
+    if (pack.fd < 0) return;
+    if (!unlink(file) && !ftruncate(pack.fd, size)) {
+        void *map = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, pack.fd, 0);
+        if (map != MAP_FAILED) {
+            pack.map = map;
+            pack.size = size;
+            return;
+        }
+    }
+    pack_close();
+}
+
+// Finding memory can be slow while the OS is short of it. Keep some between
+// the automatic saves of a busy guest. Otherwise give all of it back.
+static void pack_reset(bool hold) {
+    pack.ready = false;
+    pack.held = hold;
+    if (ftruncate(pack.fd, hold ? pack.size / 4 : 0) || ftruncate(pack.fd, pack.size)) pack_close();
+}
+
+// Mapped writes can't report a full volume. The OS may page the copy out,
+// and a new base needs the same space again.
+static bool pack_fits(size_t size) {
+    struct statfs fs;
+    return pack.size && size <= pack.size && !fstatfs(pack.fd, &fs) &&
+        (uint64_t)fs.f_bavail * fs.f_bsize / 2 > size;
+}
+
 // The extension link guard must match its app variant. Only the Mac
 // benchmark and fault-test executables allow runtime mode selection.
 #ifdef KOTUX_VERIFY_DIRTY
@@ -126,6 +195,7 @@ static int tracker_start(struct record *restored, bool rebased) {
     if (tracker.previous.sa_handler != SIG_DFL) return fail(EBUSY);
     if (sigaction(SIGBUS, &act, NULL)) return -1;
     tracker.mode = selected;
+    pack_open();
     memset(&tracker.live, 0, sizeof tracker.live);
     if (restored) {
         // Restore already verified every byte. Only pointer fixups written
@@ -141,6 +211,7 @@ static int tracker_start(struct record *restored, bool rebased) {
 static void tracker_stop(void) {
     if (tracker.mode != SCAN) {
         tracker.armed = false;
+        pack_close();
         sigaction(SIGBUS, &tracker.previous, NULL);
         tracker.mode = SCAN;
     }
@@ -162,32 +233,23 @@ static int tracker_cut(void) {
     return 0;
 }
 
-static void tracker_retry(void) {
-    if (!tracker.armed) return;
-    for (unsigned i = 0; i < tracker.bytes/PAGE/64; i++) {
-        uint64_t bits;
-        memcpy(&bits, tracker.frozen + i*sizeof bits, sizeof bits);
-        // Do not signal that a currently read-only kernel page is writable.
-        atomic_fetch_or(&tracker.live.user[i], bits);
-    }
+// The first save after a restore usually finds the kernel at a new address.
+// Then every kernel page is a candidate, and most were not read back yet.
+static bool kernel_moved(void) {
+    return store.base != store.last->base || store.extent != store.last->extent;
 }
 
-// Reuse page digests only from the preceding authenticated generation.
+// Kernel pages can need another look although nobody wrote to them.
 // Changes in kernel ownership may invalidate relocation metadata even if
-// the bytes compare equal. Coalesce adjacent candidates for the snapshot.
-static int tracked_hash(int fd, struct record *r) {
-    struct record *last = store.last;
+// the bytes compare equal.
+static void choose_candidates(const struct record *r) {
+    const struct record *last = store.last;
     const unsigned pages = ram_bytes(r) / PAGE;
-    if (open_table(&pending_hashes)) return -1;
-    memcpy(r->relocated, last->relocated, pages/8);
-    unsigned char *buf = malloc(BLOCK);
-    if (!buf) return -1;
-    unsigned dirty = 0;
     // The relocation heuristic depends on the kernel image's current
     // address range. ASLR can make an unchanged word a new match. On
     // the first publication after rebasing, re-evaluate every nonzero
     // kernel page. A zero page cannot contain an image address.
-    bool rebased = r->base != last->base || r->extent != last->extent;
+    const bool rebased = kernel_moved();
     Digest zero;
     static const unsigned char empty[PAGE];
     if (rebased) CC_SHA256(empty, PAGE, zero);
@@ -199,7 +261,6 @@ static int tracked_hash(int fd, struct record *r) {
     }
 #endif
     for (unsigned i = 0; i < pages/8; ++i) {
-        r->relocated[i] &= r->kernel[i];
         tracker.candidates[i] = tracker.frozen[i];
         unsigned recheck = r->kernel[i] & (rebased ? 0xff : ~last->kernel[i]);
         while (recheck) {
@@ -209,6 +270,87 @@ static int tracked_hash(int fd, struct record *r) {
             recheck &= recheck - 1;
         }
     }
+}
+
+// Copy the candidates out of guest RAM. Cloning working.ram instead would
+// give every page that the guest writes later a new extent. Flushing and
+// releasing the file then takes longer with each save.
+static size_t candidate_bytes(const struct record *r) {
+    size_t pages = 0;
+    for (unsigned i = 0; i < ram_bytes(r)/PAGE/8; ++i) pages += __builtin_popcount(tracker.candidates[i]);
+    return pages * PAGE;
+}
+static void pack_ram(const struct record *r, struct cut *cut) {
+    const unsigned pages = ram_bytes(r) / PAGE;
+    char *to = pack.map;
+    cut->packed = true;
+    cut->fd = pack.fd;
+    for (unsigned i = 0; i < pages;) {
+        if (!tracker.candidates[i/8]) { i = (i/8+1)*8; continue; }
+        if (!TEST(tracker.candidates, i)) { i++; continue; }
+        unsigned start = i;
+        do { i++; } while (i < pages && TEST(tracker.candidates, i));
+        size_t n = (size_t)(i - start) * PAGE;
+        memcpy(to, (char *)kotux_ram + (size_t)start * PAGE, n);
+        to += n;
+    }
+}
+
+static uint64_t changed_word(unsigned i) {
+    return atomic_load_explicit(&tracker.live.user[i], memory_order_relaxed) |
+        atomic_load_explicit(&tracker.live.native[i], memory_order_relaxed);
+}
+static size_t changed_ram(void) {
+    size_t pages = 0;
+    for (unsigned i = 0; i < tracker.bytes/PAGE/64; i++) pages += __builtin_popcountll(changed_word(i));
+    return pages * PAGE;
+}
+
+// Will the next ordinary save copy the changed pages, or clone RAM?
+static bool copies_ram(void) {
+    return store.last && tracker.mode != SCAN && !kernel_moved() && pack_fits(changed_ram());
+}
+
+// The copy in the pause must not wait for memory or storage. Claim its
+// pages and read back changed pages that the OS has dropped while the CPUs
+// still run. Only this one waits. If that takes too long, clone instead.
+static bool prepare_ram(void) {
+    const uint64_t limit = RAW_NOW() + SECOND/2, page = (UINT64_C(1) << (tracker.stride/PAGE)) - 1;
+    const size_t size = changed_ram() / 8 * 9; // the guest goes on writing until it is parked
+    for (size_t at = 0; at < size && at < pack.size; at += tracker.stride) {
+        ((volatile char *)pack.map)[at] = 0;
+        if (at % BLOCK == 0 && RAW_NOW() > limit) return false;
+    }
+    for (unsigned i = 0; i < tracker.bytes/PAGE/64; i++) {
+        const uint64_t bits = changed_word(i);
+        if (!bits) continue;
+        for (unsigned p = 0; p < 64; p += tracker.stride/PAGE)
+            if (bits >> p & page) (void)*((volatile char *)kotux_ram + ((size_t)i*64 + p)*PAGE);
+        if (RAW_NOW() > limit) return false;
+    }
+    return pack.ready = true;
+}
+
+static void tracker_retry(void) {
+    if (!tracker.armed) return;
+    for (unsigned i = 0; i < tracker.bytes/PAGE/64; i++) {
+        uint64_t bits;
+        memcpy(&bits, tracker.frozen + i*sizeof bits, sizeof bits);
+        // Do not signal that a currently read-only kernel page is writable.
+        atomic_fetch_or(&tracker.live.user[i], bits);
+    }
+}
+
+// Reuse page digests only from the preceding authenticated generation.
+static int tracked_hash(const struct cut *cut, struct record *r) {
+    struct record *last = store.last;
+    const unsigned pages = ram_bytes(r) / PAGE;
+    if (open_table(&pending_hashes)) return -1;
+    memcpy(r->relocated, last->relocated, pages/8);
+    unsigned char *buf = malloc(BLOCK);
+    if (!buf) return -1;
+    unsigned dirty = 0, packed = 0;
+    for (unsigned i = 0; i < pages/8; ++i) r->relocated[i] &= r->kernel[i];
     for (unsigned base = 0; base < pages; base += BLOCK/PAGE) {
         Digest sums[BLOCK/PAGE];
         memcpy(sums, previous_hashes.pages + base, sizeof sums);
@@ -218,10 +360,11 @@ static int tracked_hash(int fd, struct record *r) {
             if (!TEST(tracker.candidates, i)) { i++; continue; }
             unsigned start = i;
             do { i++; } while (i < limit && TEST(tracker.candidates, i));
-            if (full_io(fd, buf, (i-start)*PAGE, (off_t)start*PAGE, false)) {
+            if (full_io(cut->fd, buf, (i-start)*PAGE, (off_t)(cut->packed ? packed : start)*PAGE, false)) {
                 free(buf);
                 return -1;
             }
+            packed += i - start;
             for (unsigned p = start; p < i; ++p) {
                 unsigned char *data = buf + (p-start)*PAGE;
                 CC_SHA256(data, PAGE, sums[p-base]);
@@ -247,7 +390,7 @@ static int tracked_hash(int fd, struct record *r) {
     memcpy(scan, r, r->bytes);
     memset(scan->dirty, 0, sizeof scan->dirty);
     memset(scan->relocated, 0, sizeof scan->relocated);
-    int rc = scan_hash(fd, scan, &audit_hashes, false);
+    int rc = scan_hash(cut->audit, scan, &audit_hashes, false);
     if (!rc) {
         unsigned missing = 0, bad = 0, count = 0;
         for (unsigned i = 0; i < pages; ++i) {
@@ -258,7 +401,7 @@ static int tracked_hash(int fd, struct record *r) {
                 memcmp(audit_hashes.pages[i], pending_hashes.pages[i], sizeof(Digest))) {
                 if (!bad) fprintf(stderr, "dirty mismatch page=%u candidate=%d kernel=%d relocation=%d/%d rebased=%d\n",
                                   i, !!TEST(tracker.candidates, i), !!TEST(r->kernel, i),
-                                  !!TEST(r->relocated, i), !!TEST(scan->relocated, i), rebased);
+                                  !!TEST(r->relocated, i), !!TEST(scan->relocated, i), r->base != last->base);
                 bad++;
             }
         }
@@ -276,9 +419,4 @@ static int tracked_hash(int fd, struct record *r) {
 #else
     return ram_root(r, &pending_hashes, false);
 #endif
-}
-
-static int snapshot_hash(int fd, struct record *r, bool checking) {
-    if (!checking && tracker.armed && store.last) return tracked_hash(fd, r);
-    return scan_hash(fd, r, &pending_hashes, checking);
 }
