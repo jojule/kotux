@@ -1,0 +1,76 @@
+Kotux changes on 2026-12-23
+Check for a pending interrupt before walking all interrupt sources.
+
+--- a/arch/ish/kernel/irq.c
++++ b/arch/ish/kernel/irq.c
+@@ -9,19 +9,27 @@
+ 
+ static DEFINE_PER_CPU(int, irqs_enabled) = ARCH_IRQ_DISABLED;
+ 
++/* This is used to send messages to other CPUs, so accesses should use
++ * appropriate SMP barriers. */
++static DEFINE_PER_CPU(unsigned long, irq_pending);
++
++/* This port never preempts kernel code, so a task cannot change CPU between
++ * reading its CPU number and using it. Look up the task once. */
+ unsigned long arch_local_save_flags(void)
+ {
+-	int enabled;
+-	if (!in_kernel())
++	struct task_struct *task = current;
++
++	if (!task)
+ 		return 0;
+-	enabled = get_cpu_var(irqs_enabled);
+-	put_cpu_var(irqs_enabled);
+-	return enabled;
++	return per_cpu(irqs_enabled, task_thread_info(task)->cpu);
+ }
+ 
+ void arch_local_irq_restore(unsigned long enabled)
+ {
+-	if (!in_kernel())
++	struct task_struct *task = current;
++	int cpu;
++
++	if (!task)
+ 		return;
+ 
+ 	/* When this check was added, enabling interrupts would unmask SIGUSR1
+@@ -30,17 +38,15 @@
+ 	 * is still necessary to check. But it's not breaking anything, so I
+ 	 * see no harm in keeping it. Enabling IRQs while in an IRQ is a
+ 	 * strange thing to do anyway. */
+-	BUG_ON(enabled && in_irq());
++	BUG_ON(enabled && (task_thread_info(task)->preempt_count & HARDIRQ_MASK));
+ 
+-	get_cpu_var(irqs_enabled) = enabled;
+-	put_cpu_var(irqs_enabled);
+-	if (enabled)
++	cpu = task_thread_info(task)->cpu;
++	WRITE_ONCE(per_cpu(irqs_enabled, cpu), enabled);
++	/* An interrupt that arrives after this load also pokes the CPU. That
++	 * stays set until the CPU next leaves user mode or tries to idle. */
++	if (enabled && smp_load_acquire(&per_cpu(irq_pending, cpu)))
+ 		check_irqs();
+ }
+-
+-/* This is used to send messages to other CPUs, so accesses should use
+- * appropriate SMP barriers. */
+-static DEFINE_PER_CPU(unsigned long, irq_pending);
+ 
+ /* Timer delivery is deferred until the CPU returns to the kernel.
+  * Keep the first interrupted mode with the pending bit, even if another
+@@ -98,6 +104,12 @@
+ 	}
+ 
+ 	pending = get_cpu_ptr(&irq_pending);
++	/* Almost every call finds nothing to do. Do not walk all sources. */
++	if (likely(!smp_load_acquire(pending))) {
++		put_cpu_ptr(&irq_pending);
++		put_cpu_ptr(&irqs_enabled);
++		return 0;
++	}
+ 	do {
+ 		loop_got_irq = 0;
+ 		for (irq = 0; irq < NR_IRQS; irq++) {

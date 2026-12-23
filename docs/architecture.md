@@ -57,6 +57,15 @@ inside the host process. It shares the host’s address space, permissions
 and signal handlers. A service failure can terminate the host.
 See [embedding](embedding.md) and the [trust model](../SECURITY.md).
 
+## Interrupt delivery
+
+A host thread that has an interrupt for a guest CPU sets a bit in that CPU's
+pending word, then wakes the CPU if it is idle or pokes its vCPU. Linux
+handles pending interrupts when it enables them, in `cpu_relax()` and after
+each vCPU slice. Kernel code is never interrupted at any other point and is
+never preempted. Most checks find an empty word and return without walking
+the interrupt sources.
+
 ## Guest CPU time
 
 Linux accounts for guest CPU time on scheduler ticks. In 1.0.0 every

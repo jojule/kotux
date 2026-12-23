@@ -11,6 +11,8 @@
   addresses above 4 GiB remain intact.
 - Compute CRC32C with the host CPU's instructions instead of a byte table.
   ext4 checksums several blocks for every file it creates or changes.
+- Return at once when no interrupt is pending instead of walking every
+  source each time Linux enables interrupts.
 
 Machine ABI 1.0 and checkpoint format 7 are unchanged. Restoring a suspended
 guest still requires the executable that saved it.
