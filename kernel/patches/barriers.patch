@@ -1,0 +1,87 @@
+Kotux changes on 2026-12-23
+Use the ARM64 acquire and release instructions. Add the full barriers that
+the previous locks and bit operations included.
+
+--- a/arch/ish/include/asm/barrier.h
++++ b/arch/ish/include/asm/barrier.h
+@@ -3,6 +3,44 @@
+ 
+ #define mb() __atomic_thread_fence(__ATOMIC_SEQ_CST)
+ 
++#if defined(__aarch64__)
++#define rmb() __asm__ __volatile__("dmb ishld" : : : "memory")
++#define wmb() __asm__ __volatile__("dmb ishst" : : : "memory")
++
++/*
++ * The compiler emits STLR and LDAPR, or LDAR for a CPU without LDAPR. The
++ * generic versions use a full barrier. As on arm64, go through a union
++ * because *p may be const, or itself a small union or structure.
++ */
++#define __smp_store_release(p, v)					\
++do {									\
++	typeof(p) __p = (p);						\
++	union { __unqual_scalar_typeof(*p) __val; char __c[1]; } __u =	\
++		{ .__val = (__force __unqual_scalar_typeof(*p)) (v) };	\
++	compiletime_assert_atomic_type(*p);				\
++	switch (sizeof(*p)) {						\
++	case 1: __atomic_store_n((volatile __u8 *)__p, *(__u8 *)__u.__c, __ATOMIC_RELEASE); break;	\
++	case 2: __atomic_store_n((volatile __u16 *)__p, *(__u16 *)__u.__c, __ATOMIC_RELEASE); break;	\
++	case 4: __atomic_store_n((volatile __u32 *)__p, *(__u32 *)__u.__c, __ATOMIC_RELEASE); break;	\
++	case 8: __atomic_store_n((volatile __u64 *)__p, *(__u64 *)__u.__c, __ATOMIC_RELEASE); break;	\
++	}								\
++} while (0)
++
++#define __smp_load_acquire(p)						\
++({									\
++	union { __unqual_scalar_typeof(*p) __val; char __c[1]; } __u;	\
++	typeof(p) __p = (p);						\
++	compiletime_assert_atomic_type(*p);				\
++	switch (sizeof(*p)) {						\
++	case 1: *(__u8 *)__u.__c = __atomic_load_n((const volatile __u8 *)__p, __ATOMIC_ACQUIRE); break;	\
++	case 2: *(__u16 *)__u.__c = __atomic_load_n((const volatile __u16 *)__p, __ATOMIC_ACQUIRE); break;	\
++	case 4: *(__u32 *)__u.__c = __atomic_load_n((const volatile __u32 *)__p, __ATOMIC_ACQUIRE); break;	\
++	case 8: *(__u64 *)__u.__c = __atomic_load_n((const volatile __u64 *)__p, __ATOMIC_ACQUIRE); break;	\
++	}								\
++	(typeof(*p))__u.__val;						\
++})
++#endif
++
+ #include <asm-generic/barrier.h>
+ 
+ #endif
+--- a/arch/ish/include/asm/spinlock.h
++++ b/arch/ish/include/asm/spinlock.h
+@@ -4,4 +4,7 @@
+ #include <asm/qspinlock.h>
+ #include <asm/qrwlock.h>
+ 
++/* Taking a lock does not order an earlier store with a later load. */
++#define smp_mb__after_spinlock() smp_mb()
++
+ #endif
+--- a/arch/ish/include/asm/mmu_context.h
++++ b/arch/ish/include/asm/mmu_context.h
+@@ -42,6 +42,10 @@
+ 	}
+ 	cpumask_clear_cpu(cpu, mm_cpumask(prev));
+ 	cpumask_set_cpu(cpu, mm_cpumask(next));
++	/* Add this CPU to the mask before it reads a page table of next. Pairs
++	 * with flush_tlb_mm_range(). membarrier also needs a full barrier
++	 * between the update of rq->curr and user code. */
++	smp_mb();
+ }
+ 
+ static inline void activate_mm(struct mm_struct *prev_mm,
+--- a/arch/ish/mm/tlb.c
++++ b/arch/ish/mm/tlb.c
+@@ -16,6 +16,10 @@
+ static void flush_tlb_mm_range(struct mm_struct *mm, unsigned long start, unsigned long end)
+ {
+ 	struct flush_tlb_args args = {&mm->context.emu_mm, start, end};
++
++	/* Change the page table before reading the mask. A CPU that is not in
++	 * the mask yet then sees the change. Pairs with switch_mm(). */
++	smp_mb();
+ 	on_each_cpu_mask(mm_cpumask(mm), __call_emu_flush_tlb, &args, true);
+ }
+ 

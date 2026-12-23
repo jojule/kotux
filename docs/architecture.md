@@ -66,6 +66,21 @@ handles pending interrupts when it enables them, in `cpu_relax()`, in
 at any other point and is never preempted. Most checks find an empty word and
 return without walking the interrupt sources.
 
+## Atomic operations and memory ordering
+
+Kernel code runs natively. Atomic operations, acquire and release are
+single instructions of the host CPU, as in Linux's arm64 port. Taking or
+releasing a lock is therefore not a full memory barrier, and neither is an
+atomic operation that returns no value. Code in `arch/ish` that needs a full
+barrier must add one. `switch_mm()` and the TLB flush do so to agree on
+which CPUs may use a page table. A terminal launch does so before it
+publishes its slot.
+
+Per-CPU operations are plain memory accesses. That is safe only while
+[interrupts are delivered](#interrupt-delivery) as described above. Restore
+the generic operations before adding asynchronous delivery or kernel
+preemption.
+
 ## Guest CPU time
 
 Linux accounts for guest CPU time on scheduler ticks. In 1.0.0 every

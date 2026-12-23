@@ -85,6 +85,9 @@ static void pump(struct work_struct *work)
 			lengths[i] = kotux_launch_arguments(i, arguments[i]);
 			assign_bit(i, &root_sessions, flags & ROOT);
 			set_bit(i, &sessions);
+			/* Everything above must be visible to read_launch() when it
+			 * finds the bit. */
+			smp_mb__before_atomic();
 			set_bit(i, &launches);
 			wake_up_interruptible(&launch_wait);
 		}

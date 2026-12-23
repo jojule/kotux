@@ -120,6 +120,14 @@ fault to Linux and retry. It prints the first instruction and closes the
 connection. Running guest commands, suspending and resuming require a
 virtual CPU. Do not use the probe on valuable data.
 
+## Check atomic operations
+
+Linux can test its own atomic operations while it boots. Add
+`CONFIG_ATOMIC64_SELFTEST=y` to [kernel/config](../kernel/config), rebuild
+and boot a disposable disk. Require `atomic64_test: passed` in the kernel
+log, then remove the line. The test compares the results of 32-bit and
+64-bit operations on one CPU. It does not test memory ordering.
+
 ## Check guest CPU time
 
 Use the same ARM64 guest, client and CPU settings with each kernel.

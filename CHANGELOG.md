@@ -4,6 +4,11 @@
 
 - Deliver pending interrupts in `cond_resched()` too, so that a long loop in
   the kernel does not delay timers and other CPUs.
+- Use single host instructions for Linux's atomic operations, acquire and
+  release, and plain accesses for per-CPU data. The generic versions took a
+  spinlock or masked interrupts for each one.
+- Order the scheduler's lock, TLB flushes and terminal launches with explicit
+  full barriers instead of relying on those of the slower operations.
 
 Machine ABI 1.0 and checkpoint format 7 are unchanged. Restoring a suspended
 guest still requires the executable that saved it.

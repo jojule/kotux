@@ -29,3 +29,4 @@ golp-reset.patch
 image.patch
 relocation.patch
 resched.patch
+barriers.patch

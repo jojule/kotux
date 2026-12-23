@@ -31,13 +31,13 @@ See AUTHORS for the Mach-O, linker and IPv4 listener adaptations.
 +obj-y += kernel/ mm/ drivers/ net/
 --- a/arch/ish/Kconfig
 +++ b/arch/ish/Kconfig
-@@ -1,12 +1,13 @@
+@@ -1,12 +1,12 @@
 +config HOST_DARWIN
 +	def_bool y
 +
  config ISH
  	def_bool y
- 	select GENERIC_ATOMIC64
+-	select GENERIC_ATOMIC64
  	select GENERIC_IRQ_SHOW
  	select THREAD_INFO_IN_TASK
 -	select HAVE_FUTEX_CMPXCHG
@@ -48,7 +48,7 @@ See AUTHORS for the Mach-O, linker and IPv4 listener adaptations.
  	select SYSCTL_EXCEPTION_TRACE
  	select GENERIC_SCHED_CLOCK
  	select GENERIC_CPU_DEVICES
-@@ -14,7 +15,7 @@
+@@ -14,7 +14,7 @@
  	select GENERIC_SMP_IDLE_THREAD
  	select ARCH_USE_QUEUED_RWLOCKS
  	select ARCH_USE_QUEUED_SPINLOCKS
@@ -57,7 +57,7 @@ See AUTHORS for the Mach-O, linker and IPv4 listener adaptations.
  
  choice
  	prompt "Link type"
-@@ -80,10 +81,18 @@
+@@ -80,10 +80,18 @@
  	int
  	default 3
  
@@ -1046,20 +1046,6 @@ See AUTHORS for the Mach-O, linker and IPv4 listener adaptations.
  	}
  
  	case FITRIM:
---- a/include/asm-generic/atomic64.h
-+++ b/include/asm-generic/atomic64.h
-@@ -9,9 +9,11 @@
- #define _ASM_GENERIC_ATOMIC64_H
- #include <linux/types.h>
- 
-+#ifndef CONFIG_64BIT
- typedef struct {
- 	s64 counter;
- } atomic64_t;
-+#endif
- 
- #define ATOMIC64_INIT(i)	{ (i) }
- 
 --- a/include/asm-generic/cmpxchg-local.h
 +++ b/include/asm-generic/cmpxchg-local.h
 @@ -59,7 +59,7 @@
