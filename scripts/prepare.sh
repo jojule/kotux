@@ -42,6 +42,8 @@ prepare() {
             cp "$root"/kernel/{persist.c,terminal.c,display.inc,display_frame.h,code.c,resources.c,ports.c,iosfs.c} arch/ish/kernel/
             cp "$root/include/kotux/Display.h" arch/ish/kernel/display_size.h
             cp "$root/include/kotux/Files.h" arch/ish/kernel/
+            mkdir -p lib/crc/ish
+            cp "$root/kernel/crc32c.h" lib/crc/ish/crc32.h
             xxd -i < "$root/kernel/local-init" > arch/ish/kernel/local_init.h
             patch -f -F 0 -p1 < "$root/kernel/patches/lts.patch"
             python3 "$root/scripts/mark-changes.py"

@@ -13,6 +13,8 @@ cc=(clang -std=gnu11 -Wall -Wextra -Werror -Iinclude -Iinclude/kotux -Iservice)
 "${cc[@]}" -include kotux/Services.h -fsyntax-only tests/abi.c
 "${cc[@]}" tests/invalidation.c -o "$work/invalidation"
 "$work/invalidation"
+"${cc[@]}" tests/crc32c.c -o "$work/crc32c"
+"$work/crc32c"
 "${cc[@]}" tests/test-profiles.c service/resources.c -o "$work/profiles"
 "${cc[@]}" tests/services.c -o "$work/services"
 "${cc[@]}" tests/cpu.c client/Client.c -o "$work/cpu"

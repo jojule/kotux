@@ -80,7 +80,7 @@ for an offline build. See [releases](releases.md).
 
 [scripts/prepare.sh](../scripts/prepare.sh) extracts a fresh kernel,
 applies the architecture patches in [series](../kernel/series), copies the
-drivers and guest supervisor, then applies lts.patch.
+drivers, host-specific headers and guest supervisor, then applies lts.patch.
 [mark-changes.py](../scripts/mark-changes.py) adds the patch dates to
 the affected files while preserving upstream notices. [AUTHORS](../AUTHORS)
 identifies the additional iSH sources carried in the patches. The cache

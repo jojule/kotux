@@ -1,0 +1,13 @@
+Kotux changes on 2026-12-23
+Select Kotux's CRC32C for the ARM64 host.
+
+--- a/lib/crc/Kconfig
++++ b/lib/crc/Kconfig
+@@ -65,6 +65,7 @@
+ 	depends on CRC32 && CRC_OPTIMIZATIONS
+ 	default y if ARM && KERNEL_MODE_NEON
+ 	default y if ARM64
++	default y if ISH
+ 	default y if LOONGARCH
+ 	default y if MIPS && CPU_MIPSR6
+ 	default y if PPC64 && ALTIVEC

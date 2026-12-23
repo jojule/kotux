@@ -9,6 +9,8 @@
   including guests running multiple Docker containers.
 - Skip page tables during checkpoint pointer relocation so guest physical
   addresses above 4 GiB remain intact.
+- Compute CRC32C with the host CPU's instructions instead of a byte table.
+  ext4 checksums several blocks for every file it creates or changes.
 
 Machine ABI 1.0 and checkpoint format 7 are unchanged. Restoring a suspended
 guest still requires the executable that saved it.

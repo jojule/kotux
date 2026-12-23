@@ -20,3 +20,4 @@ cputime.patch
 socket-events.patch
 golp-receive.patch
 percpu-resume.patch
+crc32c.patch
