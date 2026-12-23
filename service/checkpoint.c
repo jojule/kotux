@@ -162,7 +162,8 @@ static void schedule_after(uint64_t start, uint64_t finish, int error) {
 
 void kotux_irq_lock(void) { pthread_mutex_lock(&irq); }
 void kotux_irq_unlock(void) { pthread_mutex_unlock(&irq); }
-uint64_t kotux_monotonic(void) { return RAW_NOW() + atomic_load(&clock_offset); }
+uint64_t kotux_clock_bias(void) { return atomic_load(&clock_offset); }
+uint64_t kotux_monotonic(void) { return RAW_NOW() + kotux_clock_bias(); }
 void kotux_clock_resume(unsigned long then) { atomic_store(&clock_offset, then - RAW_NOW()); }
 
 static int fail(int error) { errno = error; return -1; }

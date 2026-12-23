@@ -1,4 +1,4 @@
-Kotux changes on 2026-12-14, 2026-12-15, 2026-12-16
+Kotux changes on 2026-12-14, 2026-12-15, 2026-12-16, 2026-12-23
 Adapt the iSH port and Darwin build to Linux 6.18.68.
 
 The iSH imports below use the revision in kernel/ish-revision.
@@ -273,7 +273,7 @@ See AUTHORS for the Mach-O, linker and IPv4 listener adaptations.
  #endif
 --- a/arch/ish/include/asm/processor.h
 +++ b/arch/ish/include/asm/processor.h
-@@ -25,7 +25,7 @@
+@@ -25,10 +25,9 @@
  	struct pt_regs regs;
  	kjmp_buf kernel_regs;
  	struct {
@@ -281,7 +281,10 @@ See AUTHORS for the Mach-O, linker and IPv4 listener adaptations.
 +		int (*func)(void *);
  		void *arg;
  	} request;
- 	ktime_t last_trap_time;
+-	ktime_t last_trap_time;
+ };
+ #define INIT_THREAD \
+ { \
 --- a/arch/ish/include/asm/thread_info.h
 +++ b/arch/ish/include/asm/thread_info.h
 @@ -13,18 +13,15 @@

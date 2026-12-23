@@ -1,0 +1,26 @@
+Kotux changes on 2026-12-23
+Leave out two clock reads and a debug message on each return to the kernel.
+
+--- a/arch/ish/kernel/process.c
++++ b/arch/ish/kernel/process.c
+@@ -56,11 +56,6 @@
+ void handle_cpu_trap(struct emu *emu)
+ {
+ 	struct pt_regs *regs = emu_pt_regs(emu);
+-	unsigned long run_time_us;
+-
+-	run_time_us = ktime_to_us(ktime_sub(ktime_get(), current->thread.last_trap_time));
+-	if (current->thread.last_trap_time && run_time_us > 50000)
+-		pr_warn("emulator ran for %luus!", run_time_us);
+ 
+ 	check_irqs();
+ 
+@@ -118,8 +113,6 @@
+ 	if (need_resched())
+ 		schedule();
+ 	do_signal(regs);
+-
+-	current->thread.last_trap_time = ktime_get();
+ }
+ 
+ static void __user_thread(void)

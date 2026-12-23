@@ -6,7 +6,6 @@
 #include <stdlib.h>
 #include <unistd.h>
 #include <string.h>
-#include <time.h>
 #include "checkpoint.h"
 #include "Channel.h"
 #include "invalidation.h"
@@ -68,7 +67,7 @@ static __attribute__((noinline)) void run_user(int id, struct pt_regs *r) {
     g->fpcr = r->fpcr;
     g->fpsr = r->fpsr;
     p->command = RUN_USER;
-    p->clock_bias = kotux_monotonic() - clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    p->clock_bias = kotux_clock_bias();
     for (;;) {
         handoff(p, 1);
         if (!acquire_turn(m, p, 1)) _exit(74);

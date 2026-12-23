@@ -13,6 +13,8 @@
   ext4 checksums several blocks for every file it creates or changes.
 - Return at once when no interrupt is pending instead of walking every
   source each time Linux enables interrupts.
+- Leave out four clock reads for each vCPU slice. Two of them only served a
+  debug message about slices longer than 50 ms, which is gone.
 
 Machine ABI 1.0 and checkpoint format 7 are unchanged. Restoring a suspended
 guest still requires the executable that saved it.
