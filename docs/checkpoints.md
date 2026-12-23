@@ -165,6 +165,26 @@ Use `KOTUX_TRACE_INPUT` (event 1) for an input timestamp. The
 `KOTUX_INPUT` service mask belongs to the virtual device interface.
 Do not reconstruct exact intervals from a trace with drops.
 
+### Disk images
+
+The disk image of a cut is a clone that shares its blocks with the live
+disk. APFS copies the block map of a cloned file when that file is next
+written. For a large or fragmented disk this takes tens to hundreds of
+milliseconds, and the write waits. Kotux keeps that wait out of the guest.
+
+- If the guest has not written to its disk since the last published cut, the
+  new image is a clone of the previous one. The live disk stays as it is, so
+  an idle guest causes none of this work. The save after a failed one always
+  clones the live disk.
+- Otherwise the writer rewrites the first 512 bytes of the live disk with
+  their own contents once the vCPUs run again. APFS then copies the map on
+  the writer thread. Guest writes to those bytes wait meanwhile, and so does
+  a suspend request, as for the rest of the save.
+
+With `KOTUX_AUDIT` set, the fault test executable compares the live disk
+with the recorded hashes before it reuses an image, and then prints
+`audit unchanged disk`.
+
 ### Restoring block I/O state
 
 Linux bio vector counts and reference counts are individually zero-extended

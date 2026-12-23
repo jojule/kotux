@@ -647,6 +647,44 @@ static void discard_slot(int slot) {
     }
 }
 
+// APFS copies the block map of a cloned file when that file is next written.
+// For a large or fragmented disk this takes tens to hundreds of milliseconds
+// and the write waits. Keep that wait out of the guest.
+//
+// If the guest has not written to its disk since the last cut, the image of
+// that cut has the same contents. Clone it and leave the live disk alone,
+// unless a save has failed since. That image could be the reason.
+static int clone_disk(const char *file, bool *live) {
+    *live = !store.last || store.failed;
+    for (unsigned i = 0; i < BLOCKS && !*live; ++i) *live = store.frozen[i];
+    if (!*live) {
+#ifdef KOTUX_TESTING
+        if (getenv("KOTUX_AUDIT")) {
+            if (disk_hash(kotux_disk_fd, store.last, true)) return -1;
+            fprintf(stderr, "audit unchanged disk\n");
+        }
+#endif
+        if (!clone_slot(store.slot, "ext4", file, store.disk_bytes)) return 0;
+        *live = true;
+    }
+    return clone_fd(kotux_disk_fd, file);
+}
+
+// Otherwise make APFS copy the map now, on the writer thread, by rewriting
+// the first sector with its own contents. Keep guest writes to it out.
+static pthread_mutex_t boot_sector = PTHREAD_MUTEX_INITIALIZER;
+void machine_boot_sector(bool hold) {
+    if (hold) pthread_mutex_lock(&boot_sector);
+    else pthread_mutex_unlock(&boot_sector);
+}
+static void unshare_disk(void) {
+    char sector[512];
+    machine_boot_sector(true);
+    if (pread(kotux_disk_fd, sector, sizeof sector, 0) == sizeof sector)
+        (void)pwrite(kotux_disk_fd, sector, sizeof sector, 0);
+    machine_boot_sector(false);
+}
+
 static int commit(bool background) {
     if (store.disk_error) return fail(store.disk_error);
     // A flush in the pause may not report this again.
@@ -688,8 +726,12 @@ static int commit(bool background) {
     if (fsync(kotux_disk_fd)) goto retry;
     path(file, slot, "ext4");
     record_phase(KOTUX_DISK_CLONE, 0);
-    if (clone_fd(kotux_disk_fd, file) || inject("disk")) goto retry;
-    if (background) unfreeze();
+    bool live;
+    if (clone_disk(file, &live) || inject("disk")) goto retry;
+    if (background) {
+        unfreeze();
+        if (live) unshare_disk();
+    }
 #ifdef KOTUX_TESTING
     if (background) {
         path(file, -1, "test-hold");

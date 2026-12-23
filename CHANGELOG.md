@@ -9,6 +9,9 @@
   spinlock or masked interrupts for each one.
 - Order the scheduler's lock, TLB flushes and terminal launches with explicit
   full barriers instead of relying on those of the slower operations.
+- Keep the first disk write after an automatic save from waiting while APFS
+  copies the block map of the disk. The writer thread now causes that copy.
+  A save of an unchanged disk clones the previous image and causes none.
 
 Machine ABI 1.0 and checkpoint format 7 are unchanged. Restoring a suspended
 guest still requires the executable that saved it.
