@@ -1,0 +1,147 @@
+Kotux changes on 2026-12-23
+Keep receiving TCP data when an atomic allocation fails.
+
+--- a/arch/ish/net/golp.h
++++ b/arch/ish/net/golp.h
+@@ -3,6 +3,7 @@
+ #include <linux/spinlock.h>
+ #include <linux/hashtable.h>
+ #include <linux/refcount.h>
++#include <linux/timer.h>
+ #include <user/fs.h>
+ 
+ struct sk_buff;
+@@ -43,6 +44,8 @@
+ 	u32 remote_unacked;
+ 	unsigned local_syn:2, remote_syn:2;
+ 	unsigned local_fin:2, remote_fin:2;
++	struct net_device *dev;
++	struct timer_list retry;
+ };
+ 
+ struct golp_priv {
+--- a/arch/ish/net/golp_tcp.c
++++ b/arch/ish/net/golp_tcp.c
+@@ -77,9 +77,12 @@
+ 	struct tcphdr *tcp;
+ 	struct iphdr *ip;
+ 
+-	skb = netdev_alloc_skb(dev, MAX_TCP_HEADER + size);
++	skb = __netdev_alloc_skb(dev, MAX_TCP_HEADER + size,
++				 GFP_ATOMIC | __GFP_NOWARN);
+ 	if (skb == NULL) {
+-		golp_drop_rx(dev, "no memory for skb");
++		/* Data stays in the host socket. See golp_tcp_conn_rx. */
++		if (size == 0)
++			golp_drop_rx(dev, "no memory for skb");
+ 		return NULL;
+ 	}
+ 	skb_reserve(skb, MAX_TCP_HEADER);
+@@ -122,14 +125,25 @@
+ static void golp_tcp_reset(struct golp_socket *sock, struct net_device *dev)
+ {
+ 	struct sk_buff *skb = golp_tcp_make_recv(sock, 0, dev);
+-	if (skb == NULL)
+-		return;
+-	tcp_hdr(skb)->ack = 0;
+-	tcp_hdr(skb)->rst = 1;
+-	golp_rx(skb);
++
++	/* Without memory for it, the guest's next packet gets a reset. */
++	if (skb != NULL) {
++		tcp_hdr(skb)->ack = 0;
++		tcp_hdr(skb)->rst = 1;
++		golp_rx(skb);
++	}
+ 	return __tcp_socket_remove(dev, sock);
+ }
+ 
++/* The host reports an event once. Come back for input that found no memory.
++ * The timer owns a reference while it is pending. */
++static void golp_tcp_retry_later(struct golp_socket *sock)
++{
++	golp_socket_hold(sock);
++	if (mod_timer(&sock->retry, jiffies + msecs_to_jiffies(20)))
++		golp_socket_put(sock);
++}
++
+ static void golp_tcp_conn_rx(struct golp_socket *sock, struct net_device *dev);
+ 
+ static void golp_tcp_tx_conn(struct golp_socket *sock, struct sk_buff *skb,
+@@ -283,6 +297,8 @@
+ 	}
+ }
+ 
++static void golp_tcp_retry(struct timer_list *timer);
++
+ static void golp_tcp_tx_noconn(struct sk_buff *skb, struct net_device *dev)
+ {
+ 	struct golp_socket *sock;
+@@ -327,6 +343,8 @@
+ 	sock = golp_socket_alloc(dev, IPPROTO_TCP);
+ 	if (sock == NULL)
+ 		return golp_drop_tx(dev, skb, "failed to kmalloc connection");
++	sock->dev = dev;
++	timer_setup(&sock->retry, golp_tcp_retry, 0);
+ 	sock->fd = host_socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+ 	if (sock->fd < 0) {
+ 		golp_drop_tx(dev, skb, "failed to create client socket: %pe",
+@@ -450,6 +468,8 @@
+ 	if (data_len == 0) {
+ 		/* FIN */
+ 		skb = golp_tcp_make_recv(sock, 0, dev);
++		if (skb == NULL)
++			return golp_tcp_retry_later(sock);
+ 		tcp_hdr(skb)->fin = 1;
+ 		golp_rx(skb);
+ 		sock->remote_next++;
+@@ -472,7 +492,12 @@
+ 		len -= sizeof(struct iphdr) + sizeof(struct tcphdr);
+ 		if (len > data_len)
+ 			len = data_len;
+-		skb = golp_tcp_make_recv(sock, len, dev);
++		/* A full segment needs 128 KiB of contiguous memory. When
++		 * the guest's memory is fragmented, send smaller ones. */
++		while (!(skb = golp_tcp_make_recv(sock, len, dev)) && len > 1024)
++			len /= 2;
++		if (skb == NULL)
++			break;
+ 		tcp_hdr(skb)->seq = htonl(seq);
+ 		tcp_hdr(skb)->psh = 1;
+ 		skb_data = skb_put(skb, len);
+@@ -486,6 +511,10 @@
+ 		golp_rx(skb);
+ 	}
+ 
++	/* The acknowledgement of a partial batch fetches the rest. */
++	if (seq == sock->remote_next)
++		return golp_tcp_retry_later(sock);
++
+ 	if (seq >= sock->remote_next) {
+ 		sock->remote_next = seq;
+ 	} else {
+@@ -507,7 +536,7 @@
+ 		/* Receive syn/ack, or rst if connection failed */
+ 		skb = golp_tcp_make_recv(sock, 0, dev);
+ 		if (skb == NULL)
+-			return golp_drop_rx(dev, "no memory for skb");
++			return golp_tcp_retry_later(sock);
+ 
+ 		err = host_get_so_error(sock->fd);
+ 		if (err < 0) {
+@@ -539,3 +568,15 @@
+ 		__golp_tcp4_rx(sock, dev);
+ 	spin_unlock(&sock->lock);
+ }
++
++static void golp_tcp_retry(struct timer_list *timer)
++{
++	struct golp_socket *sock = timer_container_of(sock, timer, retry);
++	unsigned long flags;
++
++	spin_lock_irqsave(&sock->lock, flags);
++	if (hash_hashed(&sock->link))
++		__golp_tcp4_rx(sock, sock->dev);
++	spin_unlock_irqrestore(&sock->lock, flags);
++	golp_socket_put(sock);
++}

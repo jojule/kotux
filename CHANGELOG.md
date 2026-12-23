@@ -26,6 +26,9 @@
 - Advance the writes epoch only for files that a client has identified as
   code. Creating or writing any other file no longer makes clients check
   their code again.
+- Fix a crash while receiving TCP data when the guest's memory is too
+  fragmented for a large segment. The GOLP driver now sends smaller ones, and
+  tries again shortly if none fits. The data waits in the host socket.
 
 Machine ABI 1.0 and checkpoint format 7 are unchanged. Restoring a suspended
 guest still requires the executable that saved it.

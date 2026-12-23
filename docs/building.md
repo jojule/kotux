@@ -162,6 +162,26 @@ senders. Require all 256 MiB to match and check the kernel console for
 warnings. Repeat on fresh boots because the race depends on timing.
 Stop the responder with Control-C.
 
+## Check receiving with fragmented memory
+
+A TCP segment can need 128 KiB of contiguous guest memory. This test fills
+the guest's memory, frees every other page and then receives checked data.
+Run it only in a disposable guest without other work. It needs Perl on both
+sides and root in the guest. Start the responder on the Mac's own IPv4 address.
+
+```sh
+perl tests/receive-memory.pl serve "$(ipconfig getifaddr en0)"
+```
+
+Copy the file to the guest and use the printed address and port.
+
+```sh
+perl receive-memory.pl check ADDRESS PORT
+```
+
+Require `0 large blocks` before the first round and `PASS` at the end.
+Kotux 1.0.4 stops in the first round.
+
 ## Check concurrent socket activity
 
 Run this test on a disposable two-CPU ARM64 guest on the same Mac as the

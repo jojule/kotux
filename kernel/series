@@ -23,3 +23,4 @@ percpu-resume.patch
 crc32c.patch
 interrupts.patch
 slices.patch
+golp-memory.patch
