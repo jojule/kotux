@@ -1,4 +1,4 @@
-Kotux changes on 2026-12-14, 2026-12-15, 2026-12-16
+Kotux changes on 2026-12-14, 2026-12-15, 2026-12-16, 2026-12-23
 Adapt the iSH port and Darwin build to Linux 6.18.68.
 
 The iSH imports below use the revision in kernel/ish-revision.
@@ -2163,7 +2163,7 @@ See AUTHORS for the Mach-O, linker and IPv4 listener adaptations.
  							     sk);
  			}
 -			if (exist)
-+			if (exist && !ip_dev_notify_listen(sk, snum))
++			if (exist || ip_dev_notify_listen(sk, snum))
  				goto fail_unlock;
  			else
  				goto found;

@@ -2,6 +2,10 @@
 
 ## 1.1.0-dev · Unreleased
 
+- Fix a guest panic that any program could cause with twelve UDP sockets in
+  one port hash slot, such as sockets that share a port. The host never
+  opened a port for the last of them, so it had no network access, and
+  closing it stopped the kernel. A refused bind left its host port open.
 - Begin RAM writeback before pausing guest CPUs for ordinary automatic
   checkpoints. The final synchronous RAM and disk flushes still run with
   the CPUs stopped.
