@@ -1,0 +1,49 @@
+Kotux changes on 2026-12-23
+Without a fixed address, the image is at 0x100000000 plus up to 128 MB. Keep
+numbers that a restore could take for its addresses out of kernel memory.
+
+--- a/kernel/sched/fair.c
++++ b/kernel/sched/fair.c
+@@ -13808,7 +13808,12 @@
+ void init_cfs_rq(struct cfs_rq *cfs_rq)
+ {
+ 	cfs_rq->tasks_timeline = RB_ROOT_CACHED;
+-	cfs_rq->zero_vruntime = (u64)(-(1LL << 20));
++	/* Without a fixed image address, Kotux rebases aligned words in slab
++	 * and per-CPU pages. From zero, this clock and those of all queued
++	 * tasks run through the image addresses after 4.3 seconds. A restore
++	 * then moved some of them, and no task was eligible any more.
++	 */
++	cfs_rq->zero_vruntime = 1ULL << 60;
+ 	raw_spin_lock_init(&cfs_rq->removed.lock);
+ }
+ 
+--- a/mm/slab.h
++++ b/mm/slab.h
+@@ -253,12 +253,15 @@
+ 	unsigned int cpu_partial_slabs;
+ #endif
+ 	unsigned int sheaf_capacity;
+-	struct kmem_cache_order_objects oo;
+-
+-	/* Allocation and freeing of slabs */
++
++	/* Allocation and freeing of slabs. Without a fixed image address, Kotux
++	 * rebases aligned words in slab pages. An order or allocation flags
++	 * before a one could look like an image pointer, such as 0x100040000.
++	 */
+ 	struct kmem_cache_order_objects min;
+ 	gfp_t allocflags;		/* gfp flags to use on each alloc */
+ 	int refcount;			/* Refcount for slab cache destroy */
++	struct kmem_cache_order_objects oo;
+ 	void (*ctor)(void *object);	/* Object constructor */
+ 	unsigned int inuse;		/* Offset to metadata */
+ 	unsigned int align;		/* Alignment */
+@@ -294,6 +297,7 @@
+ 
+ 	struct kmem_cache_node *node[MAX_NUMNODES];
+ };
++static_assert(offsetof(struct kmem_cache, min) % 8 == 0);
+ 
+ #if defined(CONFIG_SYSFS) && !defined(CONFIG_SLUB_TINY)
+ #define SLAB_SUPPORTS_SYSFS 1

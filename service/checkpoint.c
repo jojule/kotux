@@ -76,7 +76,7 @@ static struct {
     atomic_int disk_error;
     unsigned char key[32], uuid[16];
     Digest identity;
-    uintptr_t base, extent;
+    uintptr_t base, start, extent; // the first section follows the Mach-O header
     struct { void *ptr; size_t length; } regions[REGION_MAX];
     unsigned count;
     size_t fixed_size;
@@ -203,7 +203,10 @@ static int layout(void) {
             memcpy(store.uuid, ((const struct uuid_command *)cmd)->uuid, 16);
         if (cmd->cmd == LC_SEGMENT_64) {
             const struct segment_command_64 *seg = (const void *)cmd;
-            if (!strcmp(seg->segname, "__TEXT")) link = seg->vmaddr;
+            if (!strcmp(seg->segname, "__TEXT")) {
+                link = seg->vmaddr;
+                store.start = ((const struct section_64 *)(seg + 1))->addr - link;
+            }
             if (!strcmp(seg->segname, "__DATA")) {
                 store.extent = seg->vmaddr + seg->vmsize - link;
                 const struct section_64 *section = (const void *)(seg + 1);
@@ -220,7 +223,7 @@ static int layout(void) {
         }
         cmd = (const void *)((const char *)cmd + cmd->cmdsize);
     }
-    return store.count >= 6 && store.extent < (128ULL << 20) ? 0 : fail(ENOEXEC);
+    return store.count >= 6 && store.start < store.extent && store.extent < (128ULL << 20) ? 0 : fail(ENOEXEC);
 }
 
 static size_t record_size(unsigned mib) {
@@ -230,8 +233,10 @@ static size_t ram_bytes(const struct record *r) {
     return (size_t)r->profile.ram_mib * BLOCK;
 }
 
+// Nothing points to the Mach-O header, but it can be at 0x100000000. Then a
+// small number in front of a one, such as a reference count, looks like it.
 static bool within(uint64_t value, const struct record *r) {
-    return value - r->base < r->extent;
+    return value - r->base - store.start < r->extent - store.start;
 }
 static void adjust(void *bytes, size_t n, const struct record *r) {
     uint64_t *v = bytes;

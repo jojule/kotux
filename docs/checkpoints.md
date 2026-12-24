@@ -103,12 +103,18 @@ mapping. A restored guest finds everything where it was. `dmesg` shows the
 distance between both mappings as `Kotux image offset`.
 
 The service tries a short list of addresses in the same order each time. If
-none is free, the offset is 0 and the kernel runs where the OS loaded it. The
-native visionOS framework always does. A restore then adjusts every 8-byte
-value in kernel memory that lies within the old image range. That includes
-numbers which only look like such an address, for example a time of 4.3 seconds
-in nanoseconds. Before 1.0.5 every restore worked like this, and a guest could
-crash soon after one.
+none works, the offset is 0, `dmesg` lists every address with the failed step
+and its error, and the kernel runs where the OS loaded it. The native visionOS
+framework always does. A restore then adjusts every 8-byte value in kernel
+memory that lies within the old image range. That includes numbers which only
+look like such an address, for example a time of 4.3 seconds in nanoseconds.
+Before 1.0.5 every restore worked like this, and a guest could crash soon after
+one. The two numbers that caused these crashes now stay out of the range, but
+others still fall into it, such as the size of an open file of 4.3 GB.
+
+Code and data are the same memory in both mappings. Constant data is a copy,
+because newer devices protect it in hardware and allow no second writable
+mapping.
 
 The write tracker uses the SIGBUS disposition and per-thread signal stacks.
 A host embedding the service in-process must account for this. Darwin

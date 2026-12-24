@@ -67,12 +67,13 @@ records. See [embedding](embedding.md) for signing and installation.
 
 The kernel runs at a [fixed address](checkpoints.md), in a second mapping of its
 image. A crash report therefore shows its frames without a name. Pass the start
-of that mapping to `atos`: `0x200000000000` on a Mac and in the Simulator,
-`0x7400000000` on an iPad. Any address of it in the report tells which one.
+of that mapping to `atos`. It is the first of `0x200000000000`, `0x7400000000`
+and `0xfb0000000` that works, or else 256 MiB below the end of the address
+space. Any address of it in the report tells which one.
 
 ```sh
 atos -o .build/device/LinuxKernel.appex.dSYM/Contents/Resources/DWARF/LinuxKernel \
-  -l 0x7400000000 ADDRESS
+  -l START ADDRESS
 ```
 
 To test the installer, build both variants for the same SDK from a clean
