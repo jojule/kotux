@@ -54,12 +54,27 @@ In a busy guest they took up more of it than guest RAM. A restore whose
 base averages less than 128 KiB per extent writes a new `working.ram` instead of
 a clone.
 
-Nothing in the pause should wait for storage or for memory. Before parking the
-vCPUs, the service reads back changed pages that the OS has dropped and claims
-the pages of the copy. If that takes more than half a second, it clones RAM. It
-synchronizes RAM once before the pause if it is going to clone it. This work
-holds up one vCPU. While the guest is busy, a sixteenth of guest RAM stays
-claimed for the next copy.
+Nothing in the pause should wait for storage or for memory. Neither should a
+vCPU before it, because every program with a timer or other work on that vCPU
+would wait as well. So a host thread prepares each save while Linux goes on, and
+the save thread in Linux sleeps and asks again at every tick. The host thread
+flushes the disk image, reads back changed pages that the OS has dropped and
+claims the pages of the copy. If that takes more than half a second, or if the
+guest has changed too much for the copy by then, the save clones RAM. While the
+guest is busy, a sixteenth of guest RAM stays claimed for the next copy.
+
+A clone needs all of RAM in storage. The host thread flushes it first, so the
+pause only writes what the guest has changed since. With slow storage and a
+guest that rewrites hundreds of megabytes, that can still take many seconds. The
+service estimates it from the speed of the flush and a sample of the pages that
+have changed since. If it is more than a second plus a twentieth of the time
+since the last good cut, an automatic save gives up. The next attempt starts
+after as long as the flush took, but not before two seconds. The limit grows,
+and two minutes after the last good cut a save goes ahead in any case. Until
+then the last save stays valid. A manual save never gives up. A suspend and a
+save under memory pressure don't wait for the host thread, and they skip this
+flush. They need one in the pause in any case, and another one before only takes
+time. If such a request is cancelled, the preparation starts again.
 
 A suspend has to write out everything that has changed. Programs that go on
 changing files and memory in the meantime can make that take minutes, but iOS
@@ -178,15 +193,10 @@ before parking. Requests, pressure, manual mode, duplex scheduling and retry
 backoff retain priority. This bounds input deferral only. It cannot bound
 publication latency.
 
-Before an automatic save that will clone RAM, the service also asks the OS to
-begin writing it back. Saves that copy do not need this. It is the default under
-`KOTUX_LEGACY`. With `KOTUX_CLASSIFIED` or `KOTUX_FEEDBACK`, set
-`control->interaction.preflush` to a nonzero value to enable it. Explicit
-requests, pressure saves and duplex cuts bypass this step.
-
-`KOTUX_PREFLUSH` records an attempt. If the asynchronous hint fails, the
-save continues. `KOTUX_ROTATE` comes first in the pause. `KOTUX_RAM_CLONE` marks
-the start of the copy or, after `KOTUX_RAM_SYNC`, of the clone.
+`KOTUX_PREFLUSH` records the start of the preparation, `KOTUX_SKIPPED` a veto or a
+save that gave up. `control->interaction.preflush` has no effect any more.
+`KOTUX_ROTATE` comes first in the pause. `KOTUX_RAM_CLONE` marks the start of the
+copy or, after `KOTUX_RAM_SYNC`, of the clone.
 
 The optional trace in the shared mapping records CLOCK_UPTIME_RAW,
 generation or interaction token, phase and reason. Read only under the

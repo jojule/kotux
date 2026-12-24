@@ -106,13 +106,18 @@ bool kotux_hold_program(void)
 static int checkpoint_loop(void *unused)
 {
 	for (;;) {
-		int woke = 0;
+		int woke = 0, ready;
 
 		schedule_timeout_interruptible(HZ / 10);
 		if (!smp_load_acquire(&mounted) || !kotux_requested())
 			continue;
 		ksys_sync();
-		if (!kotux_after_sync())
+		/* The host still has to wait for storage. Sleep meanwhile, or
+		 * every task with a timer or other work on this CPU waits too.
+		 */
+		while ((ready = kotux_after_sync()) < 0)
+			schedule_timeout_interruptible(1);
+		if (!ready)
 			continue;
 		stop_machine(capture_cpu, &woke, cpu_online_mask);
 		kotux_unparked();

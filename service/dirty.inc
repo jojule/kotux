@@ -314,7 +314,7 @@ static bool copies_ram(void) {
 
 // The copy in the pause must not wait for memory or storage. Claim its
 // pages and read back changed pages that the OS has dropped while the CPUs
-// still run. Only this one waits. If that takes too long, clone instead.
+// still run. If that takes too long, clone instead.
 static bool prepare_ram(void) {
     const uint64_t limit = RAW_NOW() + SECOND/2, page = (UINT64_C(1) << (tracker.stride/PAGE)) - 1;
     const size_t size = changed_ram() / 8 * 9; // the guest goes on writing until it is parked
