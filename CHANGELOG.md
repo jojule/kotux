@@ -1,16 +1,25 @@
 # Changes
 
-## 1.0.8 · Unreleased
+## [1.0.8](https://github.com/jojule/kotux/releases/tag/v1.0.8) · 2026-12-24
 
+The first three changes fix errors that can cost work.
+
+- Publish exactly the guest RAM that a suspend has hashed. A CPU that was slow to
+  fall asleep for a save could still write to its stack after the save had copied
+  it. A suspend with more than 16 MiB of changed memory then reported success, but
+  the next start found an integrity failure and went back to the save before it.
+  This error came with 1.0.5. On a Mac under heavy load it hit 6 of 135 suspends.
+  A CPU that stops for a save also no longer wakes those that already sleep.
+- Keep memory that a program writes after `madvise(MADV_FREE)` or after a read from
+  swap. Linux did not notice such writes. When memory ran short, it dropped the
+  pages, and the program found zeros or old data. All earlier versions have this
+  error. Files on disk that a program changes through a shared mapping were not
+  affected.
 - End a stack trace whose frame pointers lead back down the stack. When a CPU
   was held or the guest's process was frozen for more than 21 seconds, Linux
   could report a stall and print the stacks of running tasks. Their frame
   pointers are out of date and could form a circle. The report then never ended,
-  and the guest hung.
-- Keep memory that a program writes after `madvise(MADV_FREE)` or after a read from
-  swap. Linux did not notice such writes. When memory ran short, it dropped the
-  pages, and the program found zeros or old data. All earlier versions have this
-  error.
+  and the guest hung for good. All earlier versions have this error.
 - Suspend faster under load. Programs now wait from the request on. They used to
   go on changing files and memory until the vCPUs stopped, so there was always
   more to write. On a Mac with storage slowed to 300 MB/s, the median of eight
@@ -19,9 +28,6 @@
 - Continue the guest's clock from where the vCPUs stopped when a suspended guest
   goes on in the same process. The time to write out the last save used to count,
   and Linux could take it for a stalled CPU.
-- Keep parked CPUs asleep while a save copies guest RAM. If one was woken again and
-  then slow to fall asleep, a suspend could report success, but the next start
-  found an integrity failure and went back to the save before it.
 
 Machine ABI 1.0 and checkpoint format 7 are unchanged. Restoring a suspended
 guest still requires the executable that saved it.
