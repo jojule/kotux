@@ -634,7 +634,7 @@ See AUTHORS for the Mach-O, linker and IPv4 listener adaptations.
  		return NULL;
  	if (writable) *writable = !!pte_write(*pte);
  	return pfn_to_virt(pte_pfn(*pte)) + (virt & ~PAGE_MASK);
-@@ -68,15 +68,8 @@
+@@ -68,24 +68,24 @@
  {
  	pte_t *pte = virt_to_pte(current->mm, virt);
  	int err, code_dummy;
@@ -652,7 +652,14 @@ See AUTHORS for the Mach-O, linker and IPv4 listener adaptations.
  
  	if ((pte == NULL) || !pte_present(*pte) ||
  	    (is_write && !pte_write(*pte))) {
-@@ -85,7 +78,8 @@
++		/*
++		 * The caller can hold a page lock that the fault would wait for. It
++		 * releases the lock and faults the page in before it copies again.
++		 */
++		if (pagefault_disabled())
++			return NULL;
+ 		err = handle_page_fault(virt, is_write, &code_dummy);
+ 		if (err)
  			return NULL;
  		pte = virt_to_pte(current->mm, virt);
  	}
@@ -662,7 +669,7 @@ See AUTHORS for the Mach-O, linker and IPv4 listener adaptations.
  		pte = NULL;
  
  	return pte;
-@@ -113,9 +107,9 @@
+@@ -113,9 +113,9 @@
  {
  	long size, remain, n;
  
@@ -674,7 +681,7 @@ See AUTHORS for the Mach-O, linker and IPv4 listener adaptations.
  	remain = len;
  
  	n = do_op_one_page(addr, size, is_write, op, arg);
-@@ -164,10 +158,6 @@
+@@ -164,10 +164,6 @@
  
  unsigned long raw_copy_from_user(void *to, const void __user *from, unsigned long n)
  {
@@ -685,7 +692,7 @@ See AUTHORS for the Mach-O, linker and IPv4 listener adaptations.
  
  	return buffer_op((unsigned long) from, n, 0, copy_chunk_from_user, &to);
  }
-@@ -184,10 +174,6 @@
+@@ -184,10 +180,6 @@
  
  unsigned long raw_copy_to_user(void __user *to, const void *from, unsigned long n)
  {
@@ -696,7 +703,7 @@ See AUTHORS for the Mach-O, linker and IPv4 listener adaptations.
  
  	return buffer_op((unsigned long) to, n, 1, copy_chunk_to_user, &from);
  }
-@@ -228,10 +214,6 @@
+@@ -228,10 +220,6 @@
  	long n;
  	char *ptr = dst;
  
@@ -707,7 +714,7 @@ See AUTHORS for the Mach-O, linker and IPv4 listener adaptations.
  
  	n = buffer_op((unsigned long) src, count, 0, strncpy_chunk_from_user,
  		      &ptr);
-@@ -249,10 +231,6 @@
+@@ -249,10 +237,6 @@
  
  unsigned long __clear_user(void __user *mem, unsigned long len)
  {
@@ -718,7 +725,7 @@ See AUTHORS for the Mach-O, linker and IPv4 listener adaptations.
  
  	return buffer_op((unsigned long) mem, len, 1, clear_chunk, NULL);
  }
-@@ -274,8 +252,6 @@
+@@ -274,8 +258,6 @@
  {
  	int count = 0, n;
  
@@ -727,7 +734,7 @@ See AUTHORS for the Mach-O, linker and IPv4 listener adaptations.
  
  	n = buffer_op((unsigned long) str, len, 0, strnlen_chunk, &count);
  	if (n == 0)
-@@ -284,11 +260,81 @@
+@@ -284,11 +266,81 @@
  }
  EXPORT_SYMBOL(__strnlen_user);
  

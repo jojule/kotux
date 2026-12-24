@@ -5,6 +5,9 @@
 - Take a contended lock with LDAR, and use it for all acquire loads. Since
   1.0.6 an unlock and a later lock on the same CPU did not order everything
   that Linux relies on, and RCU even needs a full barrier there.
+- Do not handle a page fault while Linux copies with page faults disabled. A
+  program that wrote a file from its own, not yet touched mapping of the same
+  page waited forever for a page lock that it held itself.
 
 Machine ABI 1.0 and checkpoint format 7 are unchanged. Restoring a suspended
 guest still requires the executable that saved it.

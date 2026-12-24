@@ -172,6 +172,22 @@ the same CPU overwrites 160 MB of cached file data with each write. The test
 fails if more than 1% of the wakeups are over 5 ms late. A busy Mac delays
 wakeups too, so repeat a failure when it is idle.
 
+## Check copies from and to untouched memory
+
+Linux copies file data with page faults disabled while it holds a page lock.
+If the program's memory is not mapped yet, the copy has to stop, so that Linux
+can release the lock and fault the page in first. Copy
+[untouched-pages.py](../tests/untouched-pages.py) to a directory on the root
+disk of a disposable guest with Python. Run it as an ordinary user.
+
+```sh
+python3 untouched-pages.py
+```
+
+Require the PASS line. Up to Kotux 1.0.6 the writes of a file from its own
+mapping hang. On `/dev/shm` such a process cannot be killed, so discard the
+guest after a failure.
+
 ## Check concurrent receive integrity
 
 Use Node.js on the Mac and in a disposable guest with at least two vCPUs.
