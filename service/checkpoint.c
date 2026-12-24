@@ -98,13 +98,14 @@ enum { SAVE = 1, SUSPEND, QUIESCE };
 // enqueue time. Uptime is in ns, so reserve its low two bits for priority.
 #define REQUEST_OP(value) ((int)((value) & 3))
 #define REQUEST_TIME(value) ((value) & ~UINT64_C(3))
-static atomic_uint_fast64_t request, capture_wait_ms;
+static atomic_uint_fast64_t request, suspend_requested, capture_wait_ms;
 static atomic_int lastError;
 static bool duplex_since_cut;
 
 static void queue_request(int op) {
     uint_fast64_t old = atomic_load(&request);
     while (op > REQUEST_OP(old)) {
+        if (op >= SUSPEND && REQUEST_OP(old) < SUSPEND) atomic_store(&suspend_requested, RAW_NOW());
         uint_fast64_t next = REQUEST_TIME(old ? old : RAW_NOW()) | op;
         if (atomic_compare_exchange_weak(&request, &old, next)) break;
     }
@@ -1246,7 +1247,9 @@ void kotux_quiesce(void) {
 }
 int kotux_cancel_quiesce(void) {
     uint_fast64_t pending = atomic_load(&request);
-    if (kotux_state != 1 || REQUEST_OP(pending) != QUIESCE ||
+    // It can also wait for the writer of the save before it.
+    int state = atomic_load(&kotux_state);
+    if ((state != 1 && state != 3) || REQUEST_OP(pending) != QUIESCE ||
         !atomic_compare_exchange_strong(&request, &pending, 0))
         return EBUSY;
     if (kotux_open_network()) {
@@ -1255,6 +1258,22 @@ int kotux_cancel_quiesce(void) {
         return error;
     }
     return 0;
+}
+
+// Programs wait from the request for a suspend until it is done. Otherwise they go
+// on changing files and memory, and writing all of that out can take minutes. iOS
+// gives an app that leaves the screen about 30 seconds. After that they go on, so
+// that a suspend that gets stuck can't stop them for good.
+static bool programs_wait(void) {
+    uint64_t limit = 30 * SECOND;
+#ifdef KOTUX_TESTING
+    const char *seconds = getenv("KOTUX_PROGRAMS_WAIT");
+    if (seconds) limit = atoi(seconds) * SECOND;
+#endif
+    return RAW_NOW() - atomic_load(&suspend_requested) < limit;
+}
+bool kotux_suspending(void) {
+    return REQUEST_OP(atomic_load_explicit(&request, memory_order_relaxed)) >= SUSPEND && programs_wait();
 }
 
 // The guest normally polls every 100 ms. If an idle guest missed its

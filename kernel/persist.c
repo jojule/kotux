@@ -20,6 +20,7 @@ extern char kotux_image_note[];
 extern int kotux_requested(void);
 extern int kotux_capture(void);
 extern int kotux_after_sync(void);
+extern bool kotux_suspending(void);
 extern void kotux_unparked(void);
 extern void kotux_woke(void);
 extern void kotux_console_rebind(void);
@@ -87,6 +88,19 @@ static int capture_cpu(void *arg)
 			kotux_release_secondary();
 	}
 	return 0;
+}
+
+/* Called before a program returns to user code. It holds no lock there, and no
+ * part of a save needs a program. As for a stopped process, signals wait, but
+ * SIGKILL works. If this returns true, look for signals before asking again.
+ */
+bool kotux_hold_program(void)
+{
+	bool held = kotux_suspending();
+
+	while (kotux_suspending() && !fatal_signal_pending(current))
+		schedule_timeout_killable(HZ / 20);
+	return held;
 }
 
 static int checkpoint_loop(void *unused)

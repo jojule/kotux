@@ -7,6 +7,11 @@
   could report a stall and print the stacks of running tasks. Their frame
   pointers are out of date and could form a circle. The report then never ended,
   and the guest hung.
+- Suspend faster under load. Programs now wait from the request on. They used to
+  go on changing files and memory until the vCPUs stopped, so there was always
+  more to write. On a Mac with storage slowed to 300 MB/s, the median of eight
+  suspends fell from 16 to 7 seconds. With 100 MB/s it changed little.
+- Let a client cancel a suspend while the save before it is still being published.
 
 Machine ABI 1.0 and checkpoint format 7 are unchanged. Restoring a suspended
 guest still requires the executable that saved it.

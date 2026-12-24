@@ -104,7 +104,7 @@ feature words. Only enable features that it actually offers.
 | PRESSURE | none | Zero after signaling memory pressure |
 | CHECK | none | Overdue guest polling gap in milliseconds or zero |
 | REQUEST | 0 for a save, 1 for suspension | Zero. Poll for completion. |
-| QUIESCE | none | Zero. Pause networking and request background suspension. |
+| QUIESCE | none | Zero. Pause networking and request background suspension. As with a suspension by REQUEST, programs wait until it is done, for at most 30 seconds. |
 | CANCEL / CONTINUE | none | Errno from canceling an unclaimed quiesce or continuing a parked machine |
 | GENERATION / SAVED / CHANGED | none | Generation, Unix capture time in seconds, or number of changed 4 KiB RAM pages |
 | CAPTURE_WAIT_MS | Requires the KOTUX_FEATURE_CAPTURE_WAIT offer | Last save’s wait in ms from request to all CPUs parked, including scheduling and sync |

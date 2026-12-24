@@ -12,6 +12,7 @@
 
 extern void *kotux_translate(unsigned long, unsigned);
 extern int get_smp_processor_id(void);
+extern bool kotux_hold_program(void);
 extern int kotux_slice_begin(void);
 extern void kotux_slice_end(void);
 extern int kotux_code_page(unsigned long, const void *, unsigned long *, char *);
@@ -105,7 +106,7 @@ static __attribute__((noinline)) void run_user(int id, struct pt_regs *r) {
 void emu_run(struct emu *emu) {
     struct pt_regs *r = emu_pt_regs(emu);
     for (;;) {
-        int cpu = kotux_slice_begin();
+        int cpu = kotux_hold_program() ? -1 : kotux_slice_begin();
         if (cpu < 0) r->trap_nr = 0x20;
         else {
             run_user(cpu, r);

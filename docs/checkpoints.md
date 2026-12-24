@@ -21,8 +21,9 @@ cloning, durable synchronization, locking and atomic replacement.
    kernel executable identity before using saved state.
 4. After a successful suspend, STATUS returns 4. A failed final checkpoint
    leaves state 5. Keep the instance alive for retry or continuation.
-   The normal foreground path can cancel an unclaimed quiesce or continue
-   an already parked guest. A clean halt retires the live marker.
+   The normal foreground path can cancel an unclaimed quiesce, also while the
+   save before it is being published, or continue an already parked guest. A
+   clean halt retires the live marker.
 5. On process loss recover only a published generation. Work performed
    since that cut can be lost. Never start a cold boot over an ambiguous
    or unverified checkpoint. Preserve the original and work on a copy.
@@ -59,6 +60,15 @@ the pages of the copy. If that takes more than half a second, it clones RAM. It
 synchronizes RAM once before the pause if it is going to clone it. This work
 holds up one vCPU. While the guest is busy, a sixteenth of guest RAM stays
 claimed for the next copy.
+
+A suspend has to write out everything that has changed. Programs that go on
+changing files and memory in the meantime can make that take minutes, but iOS
+gives an app about 30 seconds after it has left the screen. So programs wait from
+the request on, before they return to user code. They hold no lock there, and no
+part of a save needs a program. System calls under way go on. Signals wait, as
+for a stopped process, but `SIGKILL` works. The programs go on if the suspend is
+cancelled or fails, and in any case after 30 seconds. An ordinary save never makes
+them wait.
 
 The copy is written through a mapping and emptied before the file is closed, so
 it stays in the page cache. An ordinary write would send it to storage during
