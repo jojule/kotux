@@ -69,7 +69,8 @@ The kernel runs at a [fixed address](checkpoints.md), in a second mapping of its
 image. A crash report therefore shows its frames without a name. Pass the start
 of that mapping to `atos`. It is the first of `0x200000000000`, `0x7400000000`
 and `0xfb0000000` that works, or else 256 MiB below the end of the address
-space. Any address of it in the report tells which one.
+space, which is `0x7170000000` on an iPad Pro M4. Any address of it in the report
+tells which one.
 
 ```sh
 atos -o .build/device/LinuxKernel.appex.dSYM/Contents/Resources/DWARF/LinuxKernel \

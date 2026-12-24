@@ -37,10 +37,11 @@ void *machine_image(void *function) { return function; }
 #define SEGMENTS 8
 
 // Always tried in this order, so every process on a device gets the same one.
-// The first is far above everything else. On an iPad guest RAM starts at 448
-// GiB, and the second leaves 16 GiB for it. The third is for processes that end
-// at 63 GiB. The last one, near the end of a smaller address space, keeps the
-// free part below it in one piece for guest RAM.
+// The first is far above everything else, as on a Mac and in the Simulator. The
+// second and third are for processes that end at 512 and at 63 GiB. The last one
+// is near the end of any other address space and keeps the free part below it in
+// one piece for guest RAM. An iPad Pro M4 uses that one. A process ends at 454
+// GiB there, and guest RAM starts at 448 GiB.
 static const uintptr_t places[] = {0x200000000000, 0x7400000000, 0xFB0000000, 0};
 #define BELOW_END (256ull << 20)
 
