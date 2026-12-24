@@ -76,6 +76,11 @@ barrier must add one. `switch_mm()` and the TLB flush do so to agree on
 which CPUs may use a page table. A terminal launch does so before it
 publishes its slot.
 
+An unlock and a later lock on the same CPU must still order what surrounds
+them, and RCU relies on a full barrier there. STLR followed by LDAR or CASA
+gives that. LDAPR does not, and neither does a plain load with a read barrier.
+So acquire loads use LDAR, and so do the slow paths of the queued locks.
+
 Per-CPU operations are plain memory accesses. That is safe only while
 [interrupts are delivered](#interrupt-delivery) as described above. Restore
 the generic operations before adding asynchronous delivery or kernel

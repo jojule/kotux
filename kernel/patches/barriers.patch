@@ -4,7 +4,7 @@ the previous locks and bit operations included.
 
 --- a/arch/ish/include/asm/barrier.h
 +++ b/arch/ish/include/asm/barrier.h
-@@ -3,6 +3,44 @@
+@@ -3,6 +3,74 @@
  
  #define mb() __atomic_thread_fence(__ATOMIC_SEQ_CST)
  
@@ -13,10 +13,23 @@ the previous locks and bit operations included.
 +#define wmb() __asm__ __volatile__("dmb ishst" : : : "memory")
 +
 +/*
-+ * The compiler emits STLR and LDAPR, or LDAR for a CPU without LDAPR. The
-+ * generic versions use a full barrier. As on arm64, go through a union
-+ * because *p may be const, or itself a small union or structure.
++ * STLR and LDAR. The generic versions use a full barrier. As on arm64, go
++ * through a union because *p may be const, or itself a small union or
++ * structure.
++ *
++ * Name LDAR, because the compiler picks LDAPR for an acquire. LDAPR can pass an
++ * earlier STLR. Linux relies on an unlock and a later lock on the same CPU to
++ * order all accesses around them except a store and a later load. RCU relies on
++ * a full barrier there, see smp_mb__after_unlock_lock().
 + */
++#define __ish_ldar(p, size, reg)					\
++({									\
++	unsigned long __v;						\
++	__asm__ __volatile__("ldar" size " %" reg "0, [%1]"		\
++			     : "=r" (__v) : "r" (p) : "memory");	\
++	__v;								\
++})
++
 +#define __smp_store_release(p, v)					\
 +do {									\
 +	typeof(p) __p = (p);						\
@@ -37,12 +50,29 @@ the previous locks and bit operations included.
 +	typeof(p) __p = (p);						\
 +	compiletime_assert_atomic_type(*p);				\
 +	switch (sizeof(*p)) {						\
-+	case 1: *(__u8 *)__u.__c = __atomic_load_n((const volatile __u8 *)__p, __ATOMIC_ACQUIRE); break;	\
-+	case 2: *(__u16 *)__u.__c = __atomic_load_n((const volatile __u16 *)__p, __ATOMIC_ACQUIRE); break;	\
-+	case 4: *(__u32 *)__u.__c = __atomic_load_n((const volatile __u32 *)__p, __ATOMIC_ACQUIRE); break;	\
-+	case 8: *(__u64 *)__u.__c = __atomic_load_n((const volatile __u64 *)__p, __ATOMIC_ACQUIRE); break;	\
++	case 1: *(__u8 *)__u.__c = __ish_ldar(__p, "b", "w"); break;	\
++	case 2: *(__u16 *)__u.__c = __ish_ldar(__p, "h", "w"); break;	\
++	case 4: *(__u32 *)__u.__c = __ish_ldar(__p, "", "w"); break;	\
++	case 8: *(__u64 *)__u.__c = __ish_ldar(__p, "", "x"); break;	\
 +	}								\
 +	(typeof(*p))__u.__val;						\
++})
++
++/*
++ * A contended queued lock is taken here. The generic version is a plain load
++ * and a read barrier, which orders nothing after an earlier unlock.
++ */
++#define smp_cond_load_acquire(ptr, cond_expr)				\
++({									\
++	typeof(ptr) __PTR = (ptr);					\
++	__unqual_scalar_typeof(*ptr) VAL;				\
++	for (;;) {							\
++		VAL = smp_load_acquire(__PTR);				\
++		if (cond_expr)						\
++			break;						\
++		cpu_relax();						\
++	}								\
++	(typeof(*ptr))VAL;						\
 +})
 +#endif
 +
