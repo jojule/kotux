@@ -625,7 +625,7 @@ See AUTHORS for the Mach-O, linker and IPv4 listener adaptations.
  		return NULL;
  	if (is_write && !pte_write(*pte))
  		return NULL;
-@@ -58,7 +58,7 @@
+@@ -58,54 +58,53 @@
  	BUG_ON(mm != current->mm);
  
  	pte = virt_to_pte(mm, virt);
@@ -634,42 +634,83 @@ See AUTHORS for the Mach-O, linker and IPv4 listener adaptations.
  		return NULL;
  	if (writable) *writable = !!pte_write(*pte);
  	return pfn_to_virt(pte_pfn(*pte)) + (virt & ~PAGE_MASK);
-@@ -68,24 +68,24 @@
+ }
+ 
+-static pte_t *maybe_map(unsigned long virt, int is_write)
++/*
++ * The address of user memory for one access, or NULL. Read the entry only once,
++ * because another thread can change it at any time. After a fault the entry can
++ * already be gone or write-protected again, by a fork for instance. A processor
++ * would execute the access again, so look again.
++ */
++static void *maybe_map(unsigned long virt, int is_write)
  {
- 	pte_t *pte = virt_to_pte(current->mm, virt);
- 	int err, code_dummy;
+-	pte_t *pte = virt_to_pte(current->mm, virt);
+-	int err, code_dummy;
 -	struct vm_area_struct *vma;
--
++	int err, code;
+ 
 -	if (virt >= TASK_SIZE)
--		return NULL;
++	if (!current->mm || virt >= TASK_SIZE)
+ 		return NULL;
 -	if (!is_write && pte && pte_present(*pte)) {
 -		vma = find_vma(current->mm, virt);
 -		if (!vma || vma->vm_start > virt || !(vma->vm_flags & VM_READ))
 -			return NULL;
 -	}
-+	if (!current->mm || virt >= TASK_SIZE)
-+		return NULL;
  
- 	if ((pte == NULL) || !pte_present(*pte) ||
- 	    (is_write && !pte_write(*pte))) {
+-	if ((pte == NULL) || !pte_present(*pte) ||
+-	    (is_write && !pte_write(*pte))) {
+-		err = handle_page_fault(virt, is_write, &code_dummy);
+-		if (err)
++	for (;;) {
++		pte_t *pte = virt_to_pte(current->mm, virt);
++		pte_t entry = pte ? ptep_get(pte) : __pte(0);
++
++		if (pte_present(entry) && (!is_write || pte_write(entry))) {
++			if (pte_val(entry) & _PAGE_NOACCESS)
++				return NULL;
++			return pfn_to_virt(pte_pfn(entry)) + offset_in_page(virt);
++		}
 +		/*
 +		 * The caller can hold a page lock that the fault would wait for. It
 +		 * releases the lock and faults the page in before it copies again.
 +		 */
 +		if (pagefault_disabled())
-+			return NULL;
- 		err = handle_page_fault(virt, is_write, &code_dummy);
- 		if (err)
  			return NULL;
- 		pte = virt_to_pte(current->mm, virt);
+-		pte = virt_to_pte(current->mm, virt);
++		err = handle_page_fault(virt, is_write, &code);
++		/* The code is 0 if Linux ran out of memory. */
++		if (err || code == 0 || fatal_signal_pending(current))
++			return NULL;
  	}
 -	if (!pte || !pte_present(*pte))
-+	if (!pte || !pte_present(*pte) || (pte_val(*pte) & _PAGE_NOACCESS) ||
-+	    (is_write && !pte_write(*pte)))
- 		pte = NULL;
+-		pte = NULL;
+-
+-	return pte;
+ }
  
- 	return pte;
-@@ -113,9 +113,9 @@
+ static int do_op_one_page(unsigned long addr, int len, int is_write,
+ 		 int (*op)(unsigned long addr, int len, void *arg), void *arg)
+ {
+-	pte_t *pte;
+-	int n;
++	void *page = maybe_map(addr, is_write);
+ 
+-	pte = maybe_map(addr, is_write);
+-	if (pte == NULL)
+-		return -1;
+-
+-	addr = (unsigned long) pfn_to_virt(pte_pfn(*pte)) +
+-		(addr & ~PAGE_MASK);
+-	n = (*op)(addr, len, arg);
+-
+-	return n;
++	return page ? (*op)((unsigned long) page, len, arg) : -1;
+ }
+ 
+ static long buffer_op(unsigned long addr, unsigned long len, int is_write,
+@@ -113,9 +112,9 @@
  {
  	long size, remain, n;
  
@@ -681,7 +722,7 @@ See AUTHORS for the Mach-O, linker and IPv4 listener adaptations.
  	remain = len;
  
  	n = do_op_one_page(addr, size, is_write, op, arg);
-@@ -164,10 +164,6 @@
+@@ -164,10 +163,6 @@
  
  unsigned long raw_copy_from_user(void *to, const void __user *from, unsigned long n)
  {
@@ -692,7 +733,7 @@ See AUTHORS for the Mach-O, linker and IPv4 listener adaptations.
  
  	return buffer_op((unsigned long) from, n, 0, copy_chunk_from_user, &to);
  }
-@@ -184,10 +180,6 @@
+@@ -184,10 +179,6 @@
  
  unsigned long raw_copy_to_user(void __user *to, const void *from, unsigned long n)
  {
@@ -703,7 +744,7 @@ See AUTHORS for the Mach-O, linker and IPv4 listener adaptations.
  
  	return buffer_op((unsigned long) to, n, 1, copy_chunk_to_user, &from);
  }
-@@ -228,10 +220,6 @@
+@@ -228,10 +219,6 @@
  	long n;
  	char *ptr = dst;
  
@@ -714,7 +755,7 @@ See AUTHORS for the Mach-O, linker and IPv4 listener adaptations.
  
  	n = buffer_op((unsigned long) src, count, 0, strncpy_chunk_from_user,
  		      &ptr);
-@@ -249,10 +237,6 @@
+@@ -249,10 +236,6 @@
  
  unsigned long __clear_user(void __user *mem, unsigned long len)
  {
@@ -725,7 +766,7 @@ See AUTHORS for the Mach-O, linker and IPv4 listener adaptations.
  
  	return buffer_op((unsigned long) mem, len, 1, clear_chunk, NULL);
  }
-@@ -274,8 +258,6 @@
+@@ -274,8 +257,6 @@
  {
  	int count = 0, n;
  
@@ -734,7 +775,7 @@ See AUTHORS for the Mach-O, linker and IPv4 listener adaptations.
  
  	n = buffer_op((unsigned long) str, len, 0, strnlen_chunk, &count);
  	if (n == 0)
-@@ -284,11 +266,81 @@
+@@ -284,11 +265,81 @@
  }
  EXPORT_SYMBOL(__strnlen_user);
  
@@ -749,11 +790,10 @@ See AUTHORS for the Mach-O, linker and IPv4 listener adaptations.
 -	if ((unsigned long) unsafe_src + size > ish_phys_base + ish_phys_size)
 -		return false;
 -	return true;
--}
 +	if (is_kernel_rodata(start))
 +		return !size || is_kernel_rodata(start + size - 1);
 +	return size <= ish_phys_size && start - ish_phys_base <= ish_phys_size - size;
-+}
+ }
 +
 +#include <asm/futex.h>
 +
@@ -835,16 +875,26 @@ See AUTHORS for the Mach-O, linker and IPv4 listener adaptations.
  
  good_area:
  	*code_out = SEGV_ACCERR;
-@@ -47,6 +48,9 @@
- 	/* TODO: this choice of pt_regs may not make any sense */
+@@ -48,6 +49,9 @@
  	if (fault_signal_pending(fault, task_pt_regs(current)))
  		return -EFAULT;
-+
+ 
 +	if (fault & VM_FAULT_COMPLETED)
 +		return 0;
- 
++
  	if (unlikely(fault & VM_FAULT_ERROR)) {
  		if (fault & VM_FAULT_OOM)
+ 			goto out_of_memory;
+@@ -84,7 +88,9 @@
+ 	/*
+ 	 * We ran out of memory, call the OOM killer, and return the userspace
+ 	 * (which will retry the fault, or kill us if we got oom-killed).
++	 * A system call gives up instead. The code tells it.
+ 	 */
++	*code_out = 0;
+ 	mmap_read_unlock(mm);
+ 	pagefault_out_of_memory();
+ 	return 0;
 --- a/arch/ish/net/autoconfig.c
 +++ b/arch/ish/net/autoconfig.c
 @@ -36,13 +36,15 @@

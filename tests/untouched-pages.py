@@ -12,26 +12,31 @@ import os
 import signal
 import sys
 import tempfile
+import threading
 import time
+import warnings
 
 PAGE = 4096
 READ, WRITE = mmap.PROT_READ, mmap.PROT_WRITE
 SHARED, PRIVATE, ANONYMOUS = mmap.MAP_SHARED, mmap.MAP_PRIVATE, mmap.MAP_ANONYMOUS
 DATA = bytes(i * 7 % 251 for i in range(4 * PAGE))
+RACE = 10  # seconds
 SYS_FUTEX, WAIT, WAKE_OP = 98, 128, 128 | 5  # arm64, private futexes
 
 libc = ctypes.CDLL(None, use_errno=True)
 libc.mmap.restype = ctypes.c_void_p
 libc.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_long]
-for name in ('read', 'write'):
+for name in ('read', 'write', 'pread'):
     getattr(libc, name).restype = ctypes.c_ssize_t
     getattr(libc, name).argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t]
+libc.pread.argtypes += [ctypes.c_long]
 libc.open.argtypes = [ctypes.c_void_p, ctypes.c_int]
+libc.madvise.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
 
 
-def fresh(fd=-1, flags=PRIVATE | ANONYMOUS, protection=READ | WRITE):
+def fresh(fd=-1, flags=PRIVATE | ANONYMOUS, protection=READ | WRITE, size=len(DATA)):
     """Map memory without touching it."""
-    address = libc.mmap(None, len(DATA), protection, flags, fd, 0)
+    address = libc.mmap(None, size, protection, flags, fd, 0)
     assert address != ctypes.c_void_p(-1).value, os.strerror(ctypes.get_errno())
     return address
 
@@ -112,7 +117,47 @@ def refuse(folder, flags):
     assert os.pread(fd, len(DATA) + 1, 0) == DATA
 
 
-def run(test, folder, flags):
+def race(folder, other):
+    """Copy to and from private memory while another thread takes pages away.
+
+    Read a cached file. Linux may end a read of /dev/zero early for a signal.
+    """
+    size, end, short = 4 << 20, time.monotonic() + RACE, []
+    source, keep = file(folder, bytes(size))
+    full = [size] * 2
+
+    def copy(address):
+        with tempfile.TemporaryFile(dir=folder) as f:
+            while time.monotonic() < end and not short:
+                done = [libc.pread(source, address, size, 0), libc.write(f.fileno(), address, size)]
+                if done != full:
+                    short.append((done, ctypes.get_errno()))
+                f.seek(0)
+
+    areas = [fresh(size=size) for _ in range(3)]
+    threads = [threading.Thread(target=copy, args=(a,)) for a in areas]
+    for t in threads:
+        t.start()
+    while time.monotonic() < end:
+        other(areas, size)
+    for t in threads:
+        t.join()
+    assert not short, short
+
+
+def fork(areas, size):
+    child = os.fork()
+    if not child:
+        os._exit(0)
+    os.waitpid(child, 0)
+
+
+def drop(areas, size):
+    for address in areas:
+        libc.madvise(address, size, mmap.MADV_DONTNEED)
+
+
+def run(test, folder, flags, limit=10):
     child = os.fork()
     if not child:
         code = 1
@@ -122,7 +167,7 @@ def run(test, folder, flags):
         except BaseException as error:
             print(repr(error), 'line', error.__traceback__.tb_next and error.__traceback__.tb_next.tb_lineno, flush=True)
         os._exit(code)
-    end = time.monotonic() + 10
+    end = time.monotonic() + limit
     while time.monotonic() < end:
         done, status = os.waitpid(child, os.WNOHANG)
         if done:
@@ -143,9 +188,15 @@ def main():
                 failed.append(test)
                 kind = {SHARED: 'shared', PRIVATE: 'private'}.get(flags, 'anonymous')
                 print('FAIL', test.__name__, folder, kind, result, flush=True)
+    warnings.simplefilter('ignore', DeprecationWarning)  # a fork with threads
+    for other in (fork, drop):
+        result = run(race, '.', other, RACE + 50)
+        if result:
+            failed.append(race)
+            print('FAIL race with', other.__name__, result, flush=True)
     if failed:
         sys.exit(1)
-    print('PASS', 2 * len(cases), 'checks of copies from and to untouched memory')
+    print('PASS', 2 * len(cases) + 2, 'checks of copies from and to untouched memory')
 
 
 main()

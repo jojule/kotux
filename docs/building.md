@@ -188,6 +188,10 @@ Require the PASS line. Up to Kotux 1.0.6 the writes of a file from its own
 mapping hang. On `/dev/shm` such a process cannot be killed, so discard the
 guest after a failure.
 
+For the last 20 seconds three threads copy to and from memory while another
+thread forks or drops the pages. Every copy has to be complete. Use at least
+four vCPUs. An overloaded Mac makes the race more likely.
+
 ## Check concurrent receive integrity
 
 Use Node.js on the Mac and in a disposable guest with at least two vCPUs.

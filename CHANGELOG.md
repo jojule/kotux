@@ -8,6 +8,9 @@
 - Do not handle a page fault while Linux copies with page faults disabled. A
   program that wrote a file from its own, not yet touched mapping of the same
   page waited forever for a page lock that it held itself.
+- Repeat the page fault when another thread takes the page away before a system
+  call has copied to or from it. A fork at that moment made the call stop
+  halfway or fail with `EFAULT`.
 
 Machine ABI 1.0 and checkpoint format 7 are unchanged. Restoring a suspended
 guest still requires the executable that saved it.
