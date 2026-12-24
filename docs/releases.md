@@ -2,33 +2,42 @@
 
 Kotux uses semantic versioning independently of Linux. [VERSION](../VERSION)
 is the project version. The current stable release is
-[Kotux 1.0.4](https://github.com/jojule/kotux/releases/tag/v1.0.4).
-Use the [complete source archive](https://github.com/jojule/kotux/releases/download/v1.0.4/kotux-1.0.4-source.tar.gz)
+[Kotux 1.0.5](https://github.com/jojule/kotux/releases/tag/v1.0.5).
+Use the [complete source archive](https://github.com/jojule/kotux/releases/download/v1.0.5/kotux-1.0.5-source.tar.gz)
 for an offline build. It includes the pinned Linux and iSH archives.
 
-Kotux 1.0.4 fixes a race that could corrupt incoming data during parallel
-transfers. One guest CPU could process a TCP acknowledgement while another
-handled a network interrupt. The two paths could overwrite each other's
-data even when they held locks for different sockets. The GOLP driver
-now uses a separate 64 KiB receive buffer per guest CPU for TCP, UDP and
-ICMP. With six configured CPUs this adds 320 KiB of static storage.
+Kotux 1.0.5 collects fixes for guests that are used for a long time, and
+makes system calls and saves cheaper.
 
-See [the receive integrity test](building.md#check-concurrent-receive-integrity)
-for a local reproduction using concurrent streams with distinct contents.
+- **Saves.** Most automatic saves copy the changed pages instead of cloning the
+  file behind guest RAM. The clones broke it into ever smaller pieces, so pauses
+  grew with each save. A restore repairs a file that is already in pieces. RAM
+  is also flushed in the background. Otherwise an iPad with less than 8 GB
+  makes the guest wait for storage once 510 MiB have changed. Two saved
+  generations remain on disk. See [checkpoints](checkpoints.md).
+- **Restores.** A guest restored in a new process could crash within seconds or
+  have timers fire at the wrong time. The kernel now runs at the same address in
+  every process. See [checkpoints](checkpoints.md).
+- **Networking.** Fragmented guest memory, a socket that the host revoked
+  during suspension or a program that closed a UDP socket could stop the kernel.
+  Connections from before a restore now fail at once. See [the test with fragmented memory](building.md#check-receiving-with-fragmented-memory).
+- **Resume.** Guests with several Docker containers resume in a new process.
+- **Speed.** ext4 checksums use the host CPU's CRC32 instructions. Linux skips
+  walking interrupt sources when none is pending, and only files with known
+  code make clients check their code again.
 
-Existing Machine ABI 1.0 clients work unchanged. The fix does not depend
-on optional providers. Halted disks can boot on 1.0.4. Resume a suspended
-machine with its original executable, save work and shut down before
-switching to the new executable.
+Existing Machine ABI 1.0 clients work unchanged. Halted disks can boot on
+1.0.5. Resume a suspended machine with its original executable, save work and
+shut down before switching to the new executable.
 
 For macOS, [build the native service from source](building.md#macos-service).
 The prebuilt downloads are unsigned extensions for iPhone, iPad and the
 ARM64 iOS Simulator. The [experimental visionOS adapter](embedding.md#native-visionos)
 builds from source and runs in the host process.
 
-| Property | Release v1.0.4 | What it identifies |
+| Property | Release v1.0.5 | What it identifies |
 | --- | --- | --- |
-| Project release | 1.0.4 | Versioned source and documented client contract |
+| Project release | 1.0.5 | Versioned source and documented client contract |
 | Upstream Linux | 6.18.68 | Guest kernel baseline, independently upgraded |
 | [Kotux Machine ABI](machine-interface.md) | 1.0 | Interface for virtual CPUs, guest memory and virtual devices |
 | Checkpoint format | 7 | Record layout. Publication marker format is 3 |
@@ -39,7 +48,7 @@ builds from source and runs in the host process.
 
 Keep each unsigned `LinuxKernel` executable with its matching `Kotux.json`.
 The manifest records the source commit, target platform, executable SHA-256
-and Mach-O UUID. The [release notes](https://github.com/jojule/kotux/releases/tag/v1.0.4)
+and Mach-O UUID. The [release notes](https://github.com/jojule/kotux/releases/tag/v1.0.5)
 list the UUID for each download.
 
 ## Change policy
