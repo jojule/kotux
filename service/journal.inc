@@ -141,6 +141,9 @@ static int capture_ram(int slot, struct record *r, struct batch *b) {
     path(file, cut->cloned ? slot : -1, cut->cloned ? "ram" : "verify.ram");
     record_phase(KOTUX_RAM_CLONE, 0);
     if (clone_fd(store.ram, file)) return -1;
+    // The hashes must describe the clone if it becomes the base. A CPU that
+    // was slow to fall asleep can have written to its stack after the copy.
+    if (cut->cloned && cut->packed && changed_ram()) cut->packed = false;
     if (!cut->packed && cut->tracked && (cut->fd = exact(file, bytes)) < 0) return -1;
     if (audit && (cut->audit = exact(file, bytes)) < 0) return -1;
     return cut->cloned ? 0 : unlink(file);

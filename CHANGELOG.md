@@ -15,6 +15,9 @@
 - Continue the guest's clock from where the vCPUs stopped when a suspended guest
   goes on in the same process. The time to write out the last save used to count,
   and Linux could take it for a stalled CPU.
+- Keep parked CPUs asleep while a save copies guest RAM. If one was woken again and
+  then slow to fall asleep, a suspend could report success, but the next start
+  found an integrity failure and went back to the save before it.
 
 Machine ABI 1.0 and checkpoint format 7 are unchanged. Restoring a suspended
 guest still requires the executable that saved it.

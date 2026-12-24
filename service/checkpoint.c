@@ -1131,11 +1131,15 @@ static void reclaim(void) {
 // a new round until every participant has returned from this one.
 static pthread_mutex_t barrier = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t rendezvous = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t arrived = PTHREAD_COND_INITIALIZER;
 static unsigned parked;
 void kotux_park_secondary(void) {
     pthread_mutex_lock(&barrier);
     parked++;
-    pthread_cond_broadcast(&rendezvous);
+    // Wake only the CPU that takes the save. One that is already parked would
+    // write to its stack in guest RAM until it sleeps again, which can be
+    // after its pages were copied.
+    pthread_cond_signal(&arrived);
     while (parked) pthread_cond_wait(&rendezvous, &barrier);
     pthread_mutex_unlock(&barrier);
 #if TARGET_OS_VISION
@@ -1144,7 +1148,7 @@ void kotux_park_secondary(void) {
 }
 void kotux_wait_secondary(unsigned expected) {
     pthread_mutex_lock(&barrier);
-    while (parked < expected) pthread_cond_wait(&rendezvous, &barrier);
+    while (parked < expected) pthread_cond_wait(&arrived, &barrier);
     pthread_mutex_unlock(&barrier);
 }
 void kotux_release_secondary(void) {
