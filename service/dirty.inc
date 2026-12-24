@@ -308,7 +308,8 @@ static size_t changed_ram(void) {
 
 // Will the next ordinary save copy the changed pages, or clone RAM?
 static bool copies_ram(void) {
-    return store.last && tracker.mode != SCAN && !kernel_moved() && pack_fits(changed_ram());
+    return store.last && !store.failed && tracker.mode != SCAN && !kernel_moved() &&
+        pack_fits(changed_ram());
 }
 
 // The copy in the pause must not wait for memory or storage. Claim its

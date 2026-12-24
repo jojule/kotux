@@ -84,6 +84,7 @@ static struct {
     atomic_uchar blocks[BLOCKS];
     unsigned char frozen[BLOCKS];
     bool force_full, shared; // the newest base shares extents with working.ram
+    bool failed;             // the last save did, so don't build on the one before
     uint64_t rewrite;        // when a base may next be written out in full
     int sync_error; // from flushing files before the pause
     uint64_t cpu_time; // of this process at the last look
@@ -731,7 +732,7 @@ static int commit(bool background) {
     free(store.last);
     store.last = r;
     store.slot = slot;
-    store.force_full = false;
+    store.force_full = store.failed = false;
     store.shared = shared;
     close_cut(&batch);
     if (published > 0) return fail(EIO);
@@ -740,6 +741,7 @@ static int commit(bool background) {
     discard_slot(spare_slot(&m));
     return 0;
 retry:
+    store.failed = true;
     tracker_retry();
     // Carry unpublished writes into the retry, including writes made by
     // the guest after the cut. Never clear a live bit on failure.
@@ -899,7 +901,7 @@ static int prepare_files(const char *disk, const char *key) {
     store.ram = open(file, O_RDWR | O_NOFOLLOW | (store.last ? 0 : O_CREAT | O_EXCL), 0600);
     if (store.ram < 0 || (!store.last && ftruncate(store.ram, kotux_ram_bytes()))) return -1;
     void *hint = store.last ? (void *)store.last->ram : RAM_HINT;
-    store.force_full = false;
+    store.force_full = store.failed = false;
     kotux_ram = mmap(hint, kotux_ram_bytes(), PROT_READ | PROT_WRITE,
                       MAP_SHARED, store.ram, 0);
     if (kotux_ram == MAP_FAILED) return -1;

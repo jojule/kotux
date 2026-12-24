@@ -41,6 +41,7 @@ and those pages. A pause copies at most a quarter of guest RAM. It clones
 - for the first save after a boot, which has no write map yet, or after a
   restore at another image address, which has to check every kernel page
 - if more has changed, or the volume lacks room for the copy
+- after a failed save, because the previous generation may be damaged
 - for a suspend or under memory pressure, which synchronize RAM in any case
 
 Once 20 seconds have passed without another clone, the next base built from
