@@ -22,6 +22,8 @@ cc=(clang -std=gnu11 -Wall -Wextra -Werror -Iinclude -Iinclude/kotux -Iservice)
 # Devices protect constant data in hardware. A Mac does it on request.
 codesign -f -s - -o runtime --entitlements tests/image.entitlements "$work/image" 2>/dev/null
 "$work/image" protected
+"${cc[@]}" tests/repair.c -o "$work/repair"
+"$work/repair" "$work"
 "${cc[@]}" tests/test-profiles.c service/resources.c -o "$work/profiles"
 "${cc[@]}" tests/services.c -o "$work/services"
 "${cc[@]}" tests/cpu.c client/Client.c -o "$work/cpu"
