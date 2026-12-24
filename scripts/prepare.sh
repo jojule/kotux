@@ -39,7 +39,7 @@ prepare() {
                 git apply --check "$root/kernel/patches/$layer"
                 git apply "$root/kernel/patches/$layer"
             done < "$root/kernel/series"
-            cp "$root"/kernel/{persist.c,terminal.c,display.inc,display_frame.h,code.c,resources.c,ports.c,iosfs.c} arch/ish/kernel/
+            cp "$root"/kernel/{persist.c,terminal.c,display.inc,display_frame.h,code.c,resources.c,ports.c,iosfs.c,kotux_inflate.c,kotux_inflate.h} arch/ish/kernel/
             cp "$root/include/kotux/Display.h" arch/ish/kernel/display_size.h
             cp "$root/include/kotux/Files.h" arch/ish/kernel/
             cp "$root"/kernel/{atomic,percpu}.h arch/ish/include/asm/

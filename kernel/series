@@ -32,3 +32,4 @@ resched.patch
 barriers.patch
 boot-sector.patch
 stack-walk.patch
+inflate.patch

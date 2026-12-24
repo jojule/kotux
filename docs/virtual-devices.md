@@ -128,6 +128,20 @@ bindings. Discard stale work on replacement, reset and restore.
   cannot end a newer stream. Explicit saves and memory pressure override
   this deferral.
 
+## Decompression
+
+Guest programs can pass complete zlib streams to `/dev/kotux-inflate`. Linux's
+own inflater decodes them at native speed and verifies their checksums. The
+client has no part in this. [kotux_inflate.h](../kernel/kotux_inflate.h)
+defines the only operation.
+
+Each call decodes one stream from memory to memory, at most 32 MiB each way,
+and leaves nothing behind. A save can happen at any time. A call that a restore
+interrupts may return `EAGAIN`. After any error, discard the output and use a
+library instead. Do the same if the device is missing or `EBUSY`. Any user can
+open it, 32 files at most in total. Each file decodes one stream at a time, so
+threads need one each. Presets, gzip and raw streams are not supported.
+
 ## Files
 
 Before `START`, use `FILE_CHANNEL` to pass one dedicated stream descriptor.
