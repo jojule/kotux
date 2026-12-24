@@ -1,0 +1,82 @@
+Kotux changes on 2026-12-23
+Find and release UDP listeners by the address they were bound to.
+
+--- a/arch/ish/net/golp.c
++++ b/arch/ish/net/golp.c
+@@ -49,10 +49,8 @@
+ 	struct golp_socket *socket;
+ 	int err;
+ 
+-	hash_for_each_safe(priv->udp_hash, bucket, tmp, socket, link) {
+-		hash_del(&socket->link);
+-		golp_socket_put(socket);
+-	}
++	/* UDP sockets stay bound while the interface is down. Each of them
++	 * releases its own listener. */
+ 	hash_for_each_safe(priv->tcp_hash, bucket, tmp, socket, link) {
+ 		hash_del(&socket->link);
+ 		golp_socket_put(socket);
+--- a/arch/ish/net/golp_udp.c
++++ b/arch/ish/net/golp_udp.c
+@@ -10,6 +10,8 @@
+ 	return ipv4_portaddr_hash(dev_net(dev), address, port);
+ }
+ 
++/* Find a listener by the address it was bound to. connect() changes only
++ * sock->addr, and other sockets can still share the listener. */
+ static struct golp_socket *__udp_socket_lookup(struct net_device *dev,
+ 					       __be32 address,
+ 					       unsigned short port)
+@@ -18,7 +20,7 @@
+ 	struct golp_socket *sock;
+ 	hash_for_each_possible(priv->udp_hash, sock, link,
+ 			       __udp_hash(dev, address, port)) {
+-		if (sock->addr == address && sock->port == port)
++		if (sock->udp_bind_addr == address && sock->port == port)
+ 			return sock;
+ 	}
+ 	return NULL;
+@@ -79,6 +81,7 @@
+ 	sock = __udp_socket_lookup(dev, address, port);
+ 	if (sock) {
+ 		sock->udp_bindings++;
++		sock->addr = address;
+ 		goto out;
+ 	}
+ 
+@@ -115,28 +118,27 @@
+ 	
+ 	spin_lock_irqsave(&priv->sockets_lock, flags);
+ 	sock = __udp_socket_lookup(dev, address, port);
+-	BUG_ON(sock == NULL);
+ 	/* A temporary TX or IRQ reference must not keep an unbound
+ 	 * socket discoverable, or leave a dead entry in udp_hash. */
+-	if (--sock->udp_bindings == 0) {
++	if (!WARN_ON_ONCE(!sock) && --sock->udp_bindings == 0) {
+ 		hash_del(&sock->link);
+ 		golp_socket_put(sock);
+ 	}
+ 	spin_unlock_irqrestore(&priv->sockets_lock, flags);
+ }
+ 
+-void golp_udp4_ip_listen_newaddr(struct net_device *dev, __be32 old_addr, __be32 new_addr, unsigned short port)
++/* Deliver to the address of a connected socket only while it has the
++ * listener to itself. Linux finds the right one of several sockets. */
++void golp_udp4_ip_listen_newaddr(struct net_device *dev, __be32 bind_addr, __be32 new_addr, unsigned short port)
+ {
+ 	struct golp_priv *priv = netdev_priv(dev);
+ 	unsigned long flags;
+ 	struct golp_socket *sock;
+ 	
+ 	spin_lock_irqsave(&priv->sockets_lock, flags);
+-	sock = __udp_socket_lookup(dev, old_addr, port);
+-	BUG_ON(sock == NULL);
+-	hash_del(&sock->link);
+-	sock->addr = new_addr;
+-	hash_add(priv->udp_hash, &sock->link, __udp_hash(dev, sock->addr, port));
++	sock = __udp_socket_lookup(dev, bind_addr, port);
++	if (!WARN_ON_ONCE(!sock))
++		sock->addr = sock->udp_bindings == 1 ? new_addr : bind_addr;
+ 	spin_unlock_irqrestore(&priv->sockets_lock, flags);
+ }
+ 
