@@ -12,6 +12,9 @@
   more to write. On a Mac with storage slowed to 300 MB/s, the median of eight
   suspends fell from 16 to 7 seconds. With 100 MB/s it changed little.
 - Let a client cancel a suspend while the save before it is still being published.
+- Continue the guest's clock from where the vCPUs stopped when a suspended guest
+  goes on in the same process. The time to write out the last save used to count,
+  and Linux could take it for a stalled CPU.
 
 Machine ABI 1.0 and checkpoint format 7 are unchanged. Restoring a suspended
 guest still requires the executable that saved it.

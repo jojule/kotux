@@ -734,14 +734,13 @@ static int commit(bool background) {
         if (live) unshare_disk();
     }
 #ifdef KOTUX_TESTING
-    if (background) {
-        path(file, -1, "test-hold");
-        if (!access(file, F_OK)) {
-            note("test staged", r->generation, 0);
-            while (!access(file, F_OK)) usleep(10000);
-            path(file, -1, "test-full");
-            if (!unlink(file)) { errno = ENOSPC; goto retry; }
-        }
+    // Hold the writer of an ordinary save or, with the vCPUs stopped, of a suspend.
+    path(file, -1, background ? "test-hold" : "test-hold-suspend");
+    if (!access(file, F_OK)) {
+        note("test staged", r->generation, 0);
+        while (!access(file, F_OK)) usleep(10000);
+        path(file, -1, "test-full");
+        if (!unlink(file)) { errno = ENOSPC; goto retry; }
     }
 #endif
     if (inject("full")) goto retry;
@@ -1418,7 +1417,10 @@ int kotux_capture(void) {
         if (!lastError && !store.last->frames && !store.force_full)
             madvise(kotux_ram, kotux_ram_bytes(), MADV_DONTNEED);
         kotux_pause_network();
-        uint64_t then = kotux_monotonic();
+        // As after a restore, the guest's clock goes on from where the vCPUs stopped.
+        // The time to write out the save doesn't count, nor does a process that was
+        // frozen meanwhile. Linux would take that for a CPU that has stalled.
+        uint64_t then = start + kotux_clock_bias();
         unlock_machine();
         atomic_store(&kotux_state, lastError ? 5 : 4);
         while (kotux_state == 4 || kotux_state == 5)
