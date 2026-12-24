@@ -4,6 +4,15 @@
 
 - Decode zlib streams for guest programs. `/dev/kotux-inflate` passes them to
   Linux's own inflater, which runs natively.
+- Prepare a save on a host thread while Linux goes on. The save thread used to
+  wait for storage on a virtual CPU, and every program with a timer or other work
+  on that CPU waited too. With slow storage that took up to two seconds at every
+  save, and far longer if more than a quarter of guest RAM had changed.
+- Put off an automatic save whose pause would take more than a second plus a
+  twentieth of the time since the last one. It goes ahead after two minutes in
+  any case. A manual save or a suspend is never put off.
+- Start a suspend sooner while an automatic save is being prepared, and leave
+  out a flush before it that only took time.
 
 ## [1.0.7](https://github.com/jojule/kotux/releases/tag/v1.0.7) · 2026-12-24
 

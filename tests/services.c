@@ -104,6 +104,14 @@ int main(void) {
     burst = (struct burst){.work = work};
     assert(!burst_save_deferred(&burst, idle, second, work, true));
     const uint64_t cut = 1234567890, limit = cut + 30000000000ULL;
+    // A stop may take a second, and longer the older the last cut is. After two
+    // minutes no estimate can hold up a save.
+    assert(!slow_save_deferred(cut, cut, second));
+    assert(slow_save_deferred(cut, cut, second + 1));
+    assert(slow_save_deferred(cut + 60 * second - 1, cut, 4 * second));
+    assert(!slow_save_deferred(cut + 60 * second, cut, 4 * second));
+    assert(slow_save_deferred(cut + 120 * second - 1, cut, UINT64_MAX));
+    assert(!slow_save_deferred(cut + 120 * second, cut, UINT64_MAX));
     assert(duplex_save_deferred(limit - 1, cut, true));
     assert(!duplex_save_deferred(limit, cut, true));
     assert(!duplex_save_deferred(limit + 1, cut, true));

@@ -87,7 +87,7 @@ static struct {
     bool failed;             // the last save did, so don't build on the one before
     uint64_t rewrite;        // when a base may next be written out in full
     int sync_error; // from flushing files before the pause
-    uint64_t last_cut, deadline, activity;
+    uint64_t last_cut, saved_cut, deadline, activity;
     unsigned idle;
 } store = { .lock = -1, .ram = -1 };
 static pthread_mutex_t irq = PTHREAD_MUTEX_INITIALIZER;
@@ -113,6 +113,7 @@ static pthread_cond_t resumed = PTHREAD_COND_INITIALIZER;
 static pthread_mutex_t sleeping = PTHREAD_MUTEX_INITIALIZER;
 static atomic_uint_fast64_t committed, saved_at, changed, duration, pause_ms, clock_offset;
 static atomic_uint_fast64_t last_poll, last_wake;
+static uint64_t decided; // when Linux found that a save is due
 static atomic_bool pressure, ready, input_pending;
 #define SECOND 1000000000ULL
 
@@ -161,6 +162,7 @@ static void reset_schedule(void) {
     store.idle = 4;
 }
 static void schedule_after(uint64_t start, uint64_t finish, int error) {
+    if (!error) store.saved_cut = start;
     // A slow save must never start a backlog of automatic checkpoints.
     uint64_t quiet = finish - start >= SECOND ? 2 * SECOND : SECOND / 10;
     store.deadline = finish + (error ? 15 * SECOND : quiet);
@@ -1089,8 +1091,8 @@ static void stop_flusher(void) {
     if (started) pthread_join(flusher.thread, NULL);
 }
 // A flush in progress would slow down the pause of a save. Let it finish, but
-// don't wait forever when storage is slow.
-static void hold_flusher(bool hold) {
+// don't wait forever when storage is slow. Return whether it has.
+static bool hold_flusher(bool hold) {
     const uint64_t limit = RAW_NOW() + 2 * SECOND;
     const struct timespec interval = {.tv_nsec = SECOND / 10};
     pthread_mutex_lock(&flusher.lock);
@@ -1098,10 +1100,119 @@ static void hold_flusher(bool hold) {
     if (!hold) pthread_cond_broadcast(&flusher.changed);
     while (hold && flusher.running && RAW_NOW() < limit)
         pthread_cond_timedwait_relative_np(&flusher.changed, &flusher.lock, &interval);
+    const bool idle = !flusher.running;
     pthread_mutex_unlock(&flusher.lock);
+    return idle;
+}
+
+// Must the guest stop as soon as possible? Then nothing but a copy of the changed
+// pages helps before the pause. It flushes RAM in any case, and doing that before
+// as well only costs time.
+static bool urgent(void) {
+    return pressure || REQUEST_OP(request) >= SUSPEND;
+}
+
+// Do now, with the CPUs running, what the pause would wait for. This has a thread
+// of its own. A vCPU that waits for storage holds up every program with a timer or
+// other work on it, and the flusher has to go on in the meantime.
+static struct {
+    enum { NOTHING, RUNNING, READY } state;
+    pthread_mutex_t lock;
+    bool clone;       // The save can't copy RAM
+    bool incomplete;  // The rest was left out for an urgent request
+    uint64_t took;    // How long all of RAM took to flush for it
+    unsigned written; // Changed pages in the sample then
+} preparation = {.lock = PTHREAD_MUTEX_INITIALIZER};
+
+// Count the pages that have changed since they were written to storage, in every
+// 32nd area of 256 KiB. For all of RAM that takes about a millisecond.
+static unsigned sampled_changes(size_t from, size_t size) {
+    enum { AREA = 256 << 10, STEP = 32 * AREA };
+    const int pages = AREA / getpagesize();
+    char state[AREA / PAGE];
+    unsigned changed = 0;
+    for (size_t at = from; at < from + size; at += STEP) {
+        if (mincore((char *)kotux_ram + at, AREA, state)) continue;
+        for (int p = 0; p < pages; p++)
+            changed += !!(state[p] & (MINCORE_MODIFIED | MINCORE_MODIFIED_OTHER));
+    }
+    return changed;
+}
+
+// Leave out the rest for an urgent request. It can still be cancelled, and then this
+// was no complete preparation.
+static bool cut_short(void) {
+    if (urgent()) preparation.incomplete = true;
+    return preparation.incomplete;
+}
+
+// A clone needs all of RAM in storage, also the pages that an fsync misses because
+// they are written to while it runs. The flusher goes on in the meantime, so this
+// can take up to twice as long as the same amount in the pause.
+static void flush_all(void) {
+    enum { PART = 64 << 20 };
+    const uint64_t start = RAW_NOW();
+    preparation.written = 0;
+    for (size_t at = 0; at < kotux_ram_bytes() && ready && !cut_short(); at += PART) {
+        const size_t size = MIN(PART, kotux_ram_bytes() - at);
+        preparation.written += sampled_changes(at, size);
+        if (msync((char *)kotux_ram + at, size, MS_SYNC)) store.sync_error = errno;
+    }
+    preparation.took = RAW_NOW() - start;
+    // A second pass only helps if the guest has not changed as much again.
+    const unsigned changed = sampled_changes(0, kotux_ram_bytes());
+    if (ready && !cut_short() && changed <= MAX(preparation.written, 64U) / 2 && fsync(store.ram))
+        store.sync_error = errno;
+}
+
+// The flusher goes on until most of the work is done, because the list of changed
+// areas can fill up again within a second. Then little is left for the time after.
+static void *prepare_save(void *unused) {
+    (void)unused;
+    store.sync_error = fsync(kotux_disk_fd) ? errno : 0;
+    pack.ready = false;
+    if (pressure || !copies_ram() || !prepare_ram()) preparation.clone = true;
+    for (;;) {
+        if (preparation.clone && !store.sync_error) flush_all();
+        if (!cut_short() && !store.sync_error && fsync(kotux_disk_fd)) store.sync_error = errno;
+        while (!hold_flusher(true) && !cut_short()) {}
+        if (preparation.clone || pressure || (copies_ram() && prepare_ram())) break;
+        hold_flusher(false);
+        preparation.clone = true;
+    }
+    // The guest may have written files while the flusher finished.
+    if (!cut_short() && !store.sync_error && fsync(kotux_disk_fd)) store.sync_error = errno;
+    pthread_mutex_lock(&preparation.lock);
+    preparation.state = READY;
+    pthread_mutex_unlock(&preparation.lock);
+    return NULL;
+}
+static bool start_preparation(bool clone) {
+    pthread_t thread;
+    preparation.state = RUNNING;
+    preparation.clone = clone;
+    preparation.incomplete = false;
+    if (pthread_create(&thread, NULL, prepare_save, NULL)) {
+        preparation.state = NOTHING;
+        return false;
+    }
+    pthread_detach(thread);
+    return true;
+}
+// A finished one counts only once.
+static int check_preparation(void) {
+    pthread_mutex_lock(&preparation.lock);
+    const int state = preparation.state;
+    if (state == READY) preparation.state = NOTHING;
+    pthread_mutex_unlock(&preparation.lock);
+    return state;
+}
+static void finish_preparation(void) {
+    while (check_preparation() == RUNNING) usleep(10000);
 }
 
 void machine_release(void) {
+    finish_preparation();
     stop_flusher();
     tracker_stop();
     if (kotux_ram && kotux_ram != MAP_FAILED) munmap(kotux_ram, kotux_ram_bytes());
@@ -1219,6 +1330,7 @@ void machine_started(void) {
     machine_progress = -1;
     last_poll = RAW_NOW();
     reset_schedule();
+    store.saved_cut = store.last_cut;
     atomic_store(&ready, true);
     start_flusher();
 }
@@ -1299,22 +1411,10 @@ static int save_due(uint64_t now, bool active, bool deferred) {
         record_phase(KOTUX_DEFERRED, delay);
         return 0;
     }
-    if (server_machine) {
-        // Keep the client's input policy. Classified clients can still
-        // disable preflush while comparing interaction policies.
-        bool classified = interaction_enabled(&server_machine->interaction);
-        if (classified) can_recheck = !skipped_sync;
-
-        // A save without tracked writes flushes RAM with the CPUs parked.
-        // Request writeback before that on ordinary autosaves. This hint
-        // can fail. capture_ram still does the mandatory sync.
-        if (!copies_ram() && !pressure && !request &&
-            (!classified || atomic_load(&server_machine->interaction.preflush))) {
-            record_phase(KOTUX_PREFLUSH, 0);
-            (void)msync(kotux_ram, kotux_ram_bytes(), MS_ASYNC);
-        }
-    }
+    if (server_machine && interaction_enabled(&server_machine->interaction))
+        can_recheck = !skipped_sync;
 sync:
+    decided = now;
     record_phase(KOTUX_SYNC, REQUEST_OP(request));
     return 1;
 }
@@ -1329,9 +1429,53 @@ int kotux_requested(void) {
     return save_due(now, active, deferred);
 }
 
+// A pause that clones RAM has to write what has changed since the flush before it.
+// Would that take too long, at the speed of that flush? This can be up to twice the
+// real time. If the flush wrote less than 32 MiB (64 pages of the sample), it says
+// little about the speed of storage.
+static bool pause_too_long(void) {
+    uint64_t pause = preparation.took * sampled_changes(0, kotux_ram_bytes()) / MAX(preparation.written, 64U);
+#ifdef KOTUX_TESTING
+    char file[PATH_MAX];
+    path(file, -1, "test-slow");
+    if (!access(file, F_OK)) pause = 2 * SECOND;
+#endif
+    return slow_save_deferred(RAW_NOW(), store.saved_cut, pause);
+}
+
+// The last save stays valid, and everything is as it was before this attempt.
+static int give_up(uint64_t wait) {
+    hold_flusher(false);
+    if (pack.size) pack_reset(pack.held);
+    store.deadline = RAW_NOW() + wait;
+    record_phase(KOTUX_SKIPPED, 0);
+#ifdef KOTUX_TESTING
+    note("test gave up, keeping", committed, 0);
+#endif
+    return 0;
+}
+
 // Still on the Linux thread, before stop_machine and before claiming a
 // request, rotating maps, changing cadence or creating a writer.
+// Return 1 to go on, 0 to give up, or -1 to call again in a moment.
 int kotux_after_sync(void) {
+    const int state = check_preparation();
+    last_poll = RAW_NOW(); // Linux still runs
+    if (state == RUNNING) return -1;
+    if (state == READY) {
+        if (urgent() || store.sync_error) goto park;
+        // The guest goes on writing until it is parked. If that doesn't fit into
+        // the copy any more, the pause would clone RAM that is not in storage. The
+        // same goes for a preparation cut short by a request that was cancelled.
+        const bool grown = !preparation.clone && !pack_fits(changed_ram() / 8 * 9);
+        if (grown || preparation.incomplete) {
+            hold_flusher(false);
+            if (start_preparation(grown)) return -1;
+            hold_flusher(true);
+        } else if (preparation.clone && !request && pause_too_long())
+            return give_up(MAX(2 * SECOND, preparation.took));
+        goto park;
+    }
     if (can_recheck && !request && !pressure) {
         unsigned delay = interaction_wait(RAW_NOW());
         if (!request && !pressure && (delay || machine_manual_snapshots())) {
@@ -1340,13 +1484,24 @@ int kotux_after_sync(void) {
             return 0;
         }
     }
-    // Do now, with the CPUs running, what the pause would wait for.
+    const bool hurry = urgent();
+    if (!hurry) {
+        record_phase(KOTUX_PREFLUSH, 0);
+        if (start_preparation(false)) return -1;
+    }
     store.sync_error = fsync(kotux_disk_fd) ? errno : 0;
     pack.ready = false;
-    if (!pressure && !(copies_ram() && prepare_ram()) && !store.sync_error &&
+    if (!pressure && !(copies_ram() && prepare_ram()) && !hurry && !store.sync_error &&
         (msync(kotux_ram, kotux_ram_bytes(), MS_SYNC) || fsync(store.ram)))
         store.sync_error = errno;
     hold_flusher(true);
+    // If the request was cancelled, this is an ordinary save again.
+    if (hurry && !urgent()) {
+        hold_flusher(false);
+        if (start_preparation(false)) return -1;
+        hold_flusher(true);
+    }
+park:
     record_phase(KOTUX_PARK, 0);
     return 1;
 }
@@ -1354,7 +1509,7 @@ void kotux_unparked(void) { record_phase(KOTUX_RUNNING, 0); }
 
 int kotux_capture(void) {
     uint64_t pending = atomic_exchange(&request, 0);
-    uint64_t start = RAW_NOW(), queued = atomic_load(&last_poll);
+    uint64_t start = RAW_NOW(), queued = decided;
     // A manual save may have arrived after the periodic decision, or while
     // a previous writer was publishing. Count from the earlier request.
     if (pending && REQUEST_TIME(pending) < queued) queued = REQUEST_TIME(pending);
@@ -1415,8 +1570,10 @@ int kotux_capture(void) {
     }
     hold_flusher(false);
     last_poll = RAW_NOW();
-    if (pause) reset_schedule();
-    else schedule_after(start, last_poll, lastError);
+    if (pause) {
+        reset_schedule();
+        if (!lastError) store.saved_cut = store.last_cut;
+    } else schedule_after(start, last_poll, lastError);
     atomic_store(&kotux_state, 1);
     return pause;
 }

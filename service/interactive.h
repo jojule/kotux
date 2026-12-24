@@ -42,6 +42,17 @@ static inline bool burst_save_deferred(struct burst *b, uint64_t now, uint64_t c
     return active && moving && now - b->start < 1000000000ULL;
 }
 
+// If too much RAM has changed to copy it, a save writes it to storage with the
+// vCPUs parked. An automatic save may stop the guest for that for a second, plus a
+// twentieth of the time since the last cut. So longer stops take about 5% of the
+// time at most. The length of the stop is an estimate, and storage can stay slow.
+// A crash costs everything since the last save, so after two minutes one goes ahead
+// in any case.
+static inline bool slow_save_deferred(uint64_t now, uint64_t cut, uint64_t pause) {
+    const uint64_t second = 1000000000ULL;
+    return now >= cut && now - cut < 120 * second && pause > second + (now - cut) / 20;
+}
+
 static inline bool interaction_enabled(const struct kotux_interaction *s) {
     unsigned policy = atomic_load(&s->policy);
     return policy == KOTUX_CLASSIFIED || policy == KOTUX_FEEDBACK;
