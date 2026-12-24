@@ -346,7 +346,7 @@ A successful `REQUEST` reply means the request was accepted. Send `REQUEST` with
 
 ### Why did a periodic save appear to pause?
 
-Keyboard and click activity can defer a periodic save until 650 ms after input, with a limit of three seconds from the last cut. Simultaneous playback and capture can also defer periodic cuts. Each direction expires after three seconds of inactivity. Explicit suspension and memory pressure take precedence.
+Keyboard and click activity can defer a periodic save until 650 ms after input. This ends three seconds after the last cut, or two seconds after the save was first due if that is later. While the guest works, periodic saves can also be more than 30 seconds apart. Simultaneous playback and capture can also defer periodic cuts. Each direction expires after three seconds of inactivity. Explicit suspension and memory pressure take precedence.
 
 Check `GENERATION` and `SAVED` for the generation and capture time. `DURATION` measures save time in milliseconds and `PAUSE_MS` measures frozen time. `CHANGED` counts changed 4 KiB RAM pages. `PROGRESS` is a fraction encoded as double bits and is negative when unmeasured. [Device activity](https://kotux.org/docs/virtual-devices/) · [Control reference](https://kotux.org/docs/machine-interface/)
 

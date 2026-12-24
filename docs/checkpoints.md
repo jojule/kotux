@@ -157,6 +157,31 @@ under steady load.
 
 Explicit requests, memory pressure and audio scheduling do not wait.
 
+### Rest between automatic saves
+
+While the guest works, automatic saves rest after each save for nine times as
+long as it took, with what Linux waited for before it, and for at most 30
+seconds. Under sustained load saving takes about a tenth of the time, or more if
+a save takes over 3.3 seconds or the rest ends early.
+
+The rest ends early in two cases:
+
+- The guest has been quiet for two seconds. Finished work is then saved within a
+  few seconds, as without the rest.
+- More than half of what the copy can hold has changed. That is an eighth of guest
+  RAM, up to 250 MiB. Beyond the whole size a save has to flush and clone all of
+  RAM in its pause.
+
+The first save after a boot, a save that wrote the whole base out again and a failed
+save cause no rest. After a failed save the next attempt waits 15 seconds as before.
+Suspends, explicit saves, memory pressure and saves around a call do not wait for
+the rest.
+
+If a guest that works is ended without a suspend, up to 30 seconds of work and the
+time of two saves with their preparation can be lost. Input can add two seconds,
+and a failed save adds its own time and 15 seconds. A client must not take the age
+of the last generation as a sign of a problem before that.
+
 ### Interaction-aware scheduling
 
 The default is `KOTUX_LEGACY`. When `ATTACH` offers `KOTUX_FEATURE_INTERACTION`,
@@ -172,11 +197,11 @@ Unclassified traffic still counts toward ordinary save eligibility. Policy
 zero keeps legacy desktop scheduling.
 
 All three windows end three seconds after the capture start of the last
-successful publication. Cold starts, restarts and failed saves cannot defer
-the next eligible attempt for typing. The service allows one post-sync veto
-before parking. Requests, pressure, manual mode, duplex scheduling and retry
-backoff retain priority. This bounds input deferral only. It cannot bound
-publication latency.
+successful publication, or two seconds after a save was first due if that is
+later. Cold starts, restarts and failed saves cannot defer the next eligible
+attempt for typing. The service allows one post-sync veto before parking.
+Requests, pressure, manual mode, duplex scheduling and retry backoff retain
+priority. This bounds input deferral only. It cannot bound publication latency.
 
 Before an automatic save that will clone RAM, the service also asks the OS to
 begin writing it back. Saves that copy do not need this. It is the default under
