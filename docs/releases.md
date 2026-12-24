@@ -2,38 +2,40 @@
 
 Kotux uses semantic versioning independently of Linux. [VERSION](../VERSION)
 is the project version. The current stable release is
-[Kotux 1.0.8](https://github.com/jojule/kotux/releases/tag/v1.0.8).
-Use the [complete source archive](https://github.com/jojule/kotux/releases/download/v1.0.8/kotux-1.0.8-source.tar.gz)
+[Kotux 1.0.9](https://github.com/jojule/kotux/releases/tag/v1.0.9).
+Use the [complete source archive](https://github.com/jojule/kotux/releases/download/v1.0.9/kotux-1.0.9-source.tar.gz)
 for an offline build. It includes the pinned Linux and iSH archives.
 
-Kotux 1.0.8 fixes three errors that can cost work. Use it instead of all earlier
-versions.
+Kotux 1.0.9 shortens the time in which programs stand still during a save, and
+Linux and the virtual CPUs work together faster:
+
+- **Saves.** A host thread waits for storage before a save, no longer a virtual
+  CPU. On slow storage, an automatic save that would stop the guest for long is
+  put off, for two minutes at most. The newest automatic save can then be two to
+  three minutes old. A client must not take new generations as the only sign of
+  life. A flush of the disk that Linux itself asks for still holds up a virtual
+  CPU, so a guest that writes many files can still stand still for seconds on
+  slow storage. See [checkpoints](checkpoints.md).
+- **Disk images.** Each save breaks the disk image into more pieces, which slows
+  the guest's disk down after every save. An image in 20,000 pieces or more is
+  written out again when the machine starts. See
+  [disk images](checkpoints.md#disk-images).
+- **Hand-overs.** Both sides of the machine channel wait longer before they
+  sleep, and page faults interrupt fewer CPUs. Rebuild a client to get the full
+  benefit. It must not cache a refused translation. See
+  [the protocol](protocol.md).
+
+Kotux 1.0.8 fixed three errors that can cost work. Don't use earlier versions:
 
 - **Suspended guests that could not be restored.** On a busy device, a suspend
-  could report success although its files did not match. The next start found an
-  integrity failure and went back to the save before, so newer work was lost. It
-  took more than 16 MiB of changed memory and a vCPU that was slow to stop. This
-  error came with 1.0.5.
-- **Guests that hung for good.** When a CPU was held or the guest's process was
-  frozen for more than 21 seconds, Linux could report a stall and print the
-  stacks of running tasks. That report could go on forever. Work since the last
-  save was lost. All earlier versions have this error.
-- **Memory that was thrown away.** Linux did not notice when a program wrote to a
-  page that it had released with `madvise(MADV_FREE)`, or that had come back from
-  swap. When memory ran short, Linux dropped the page, and the program found zeros
-  or old data. Files on disk that a program changes through a shared mapping were
-  not affected. All earlier versions have this error. See
+  could report success although its files did not match. The next start then went
+  back to the save before. This error came with 1.0.5.
+- **Guests that hung for good.** After a stall of more than 21 seconds, Linux's
+  report about it could go on forever. All earlier versions have this error.
+- **Memory that was thrown away.** When memory ran short, Linux could drop pages
+  that a program had written to after `madvise(MADV_FREE)` or a read from swap.
+  All earlier versions have this error. See
   [the test](building.md#check-writes-to-clean-pages).
-
-It also improves suspends:
-
-- **Suspend under load.** Programs wait from the request on, so they no longer
-  add work while Linux writes out its files. A client can also cancel a suspend
-  while the save before it is still being published. See
-  [checkpoints](checkpoints.md).
-- **Clock.** When a suspended guest goes on in the same process, its clock
-  continues from where the vCPUs stopped. The time to write out the last save
-  used to count, and Linux could take it for a stalled CPU.
 
 Kotux 1.0.7 fixed four errors that could make a guest or a program fail:
 
@@ -56,7 +58,7 @@ The [changelog](../CHANGELOG.md) also lists the faster work after a pause in
 1.0.6, and the fixes in 1.0.5 for crashes after a restore and for networking.
 
 Existing Machine ABI 1.0 clients work unchanged. Halted disks can boot on
-1.0.8. Resume a suspended machine with its original executable, save work and
+1.0.9. Resume a suspended machine with its original executable, save work and
 shut down before switching to the new executable.
 
 For macOS, [build the native service from source](building.md#macos-service).
@@ -64,9 +66,9 @@ The prebuilt downloads are unsigned extensions for iPhone, iPad and the
 ARM64 iOS Simulator. The [experimental visionOS adapter](embedding.md#native-visionos)
 builds from source and runs in the host process.
 
-| Property | Release v1.0.8 | What it identifies |
+| Property | Release v1.0.9 | What it identifies |
 | --- | --- | --- |
-| Project release | 1.0.8 | Versioned source and documented client contract |
+| Project release | 1.0.9 | Versioned source and documented client contract |
 | Upstream Linux | 6.18.68 | Guest kernel baseline, independently upgraded |
 | [Kotux Machine ABI](machine-interface.md) | 1.0 | Interface for virtual CPUs, guest memory and virtual devices |
 | Checkpoint format | 7 | Record layout. Publication marker format is 3 |
@@ -77,7 +79,7 @@ builds from source and runs in the host process.
 
 Keep each unsigned `LinuxKernel` executable with its matching `Kotux.json`.
 The manifest records the source commit, target platform, executable SHA-256
-and Mach-O UUID. The [release notes](https://github.com/jojule/kotux/releases/tag/v1.0.8)
+and Mach-O UUID. The [release notes](https://github.com/jojule/kotux/releases/tag/v1.0.9)
 list the UUID for each download.
 
 ## Change policy

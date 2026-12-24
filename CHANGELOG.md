@@ -1,5 +1,30 @@
 # Changes
 
+## [1.0.9](https://github.com/jojule/kotux/releases/tag/v1.0.9) · 2026-12-24
+
+- Prepare a save on a host thread while Linux goes on. The save thread used to
+  wait for storage on a virtual CPU, and every program with a timer or other work
+  on that CPU waited too. With slow storage that took up to two seconds at every
+  save, and far longer if more than a quarter of guest RAM had changed.
+- Put off an automatic save whose pause would take more than a second plus a
+  twentieth of the time since the last one. It goes ahead after two minutes in any
+  case. A manual save or a suspend is never put off.
+- Start a suspend sooner while an automatic save is being prepared, and leave out
+  a flush before it that only took time.
+- Write a disk image out again when a machine starts, if it is in 20,000 pieces or
+  more. Each save breaks it into more, and the guest's disk then stands still for
+  a moment after every save, for up to two seconds with 130,000 pieces. This needs
+  free space of four times its size. The console shows the number of pieces and
+  why an image was not written again.
+- Wait up to 250 µs in a low-power state for the other side of the machine channel
+  before sleeping. Rebuild the client to get the full benefit. Clients built with
+  an older header still work.
+- Interrupt only the CPU that took a page fault when the fault makes a page
+  present. A client must not cache a refused translation.
+
+Machine ABI 1.0 and checkpoint format 7 are unchanged. Restoring a suspended
+guest still requires the executable that saved it.
+
 ## [1.0.8](https://github.com/jojule/kotux/releases/tag/v1.0.8) · 2026-12-24
 
 The first three changes fix errors that can cost work.
