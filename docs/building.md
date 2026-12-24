@@ -231,6 +231,37 @@ problem between the table and a TCP socket. Both protocols now save
 the local interrupt state before taking the table lock and restore it
 after releasing the lock.
 
+## Check UDP listeners
+
+The Mac holds a port of its own for each UDP port that a guest program
+binds. Run this test with Python 3 on the Mac and in a disposable guest.
+On a trusted network, start the responder on the Mac's own IPv4 address.
+It answers only datagrams from that same address.
+
+```sh
+python3 -B tests/udp-listeners.py serve "$(ipconfig getifaddr en0)"
+```
+
+Copy [udp-listeners.py](../tests/udp-listeners.py) to the guest. Pass the
+address and port printed by the responder. Run it as an ordinary user, then
+as root. Root also takes the network interface down and up.
+
+```sh
+python3 udp-listeners.py check ADDRESS PORT
+```
+
+Require the PASS line and check the kernel console for warnings. The test
+closes every socket, so `lsof -nP -iUDP:3123` on the Mac must print nothing
+while the guest still runs. Stop the responder with Control-C.
+
+Linux looks for conflicts in another way when a port hash slot holds more
+than ten UDP sockets. The check for the host port was inverted there. The
+twelfth socket had no port on the Mac, and closing it stopped the older
+kernel with `BUG: failure at arch/ish/net/golp_udp.c`. The same happened
+when two sockets shared a port, one of them connected and the other closed.
+The driver had moved the shared listener to the address of the connected
+socket. It now finds each listener by the address it was bound to.
+
 ## Check dynamic per-CPU state after resume
 
 Use a disposable ARM64 disk with Docker and a locally available BusyBox image.

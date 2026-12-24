@@ -32,6 +32,11 @@
 - Advance the writes epoch only for files that a client has identified as
   code. Creating or writing any other file no longer makes clients check
   their code again.
+- Fix a guest panic that any program could cause by closing a UDP socket. Two
+  sockets that shared a port were enough when one of them connected, as
+  servers do for each client. So were twelve sockets in one port hash slot.
+  The twelfth also had no network access, and a refused bind left its host
+  port open. Taking the network interface down led to the same panic.
 - Fix a crash while receiving TCP data when the guest's memory is too
   fragmented for a large segment. The GOLP driver now sends smaller ones, and
   tries again shortly if none fits. The data waits in the host socket.

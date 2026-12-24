@@ -2152,7 +2152,7 @@ See AUTHORS for the Mach-O, linker and IPv4 listener adaptations.
 +			dev->netdev_ops->ndo_ip_listen_newaddr(dev, sk->sk_protocol, inet->inet_last_saddr, inet->inet_rcv_saddr, inet->inet_num);
 +	}
 +	rcu_read_unlock();
-+	inet->inet_last_saddr = inet->inet_rcv_saddr;
++	/* Keep inet_last_saddr. Devices find the listener by that address. */
 +}
 --- a/net/ipv4/udp.c
 +++ b/net/ipv4/udp.c
@@ -2171,7 +2171,7 @@ See AUTHORS for the Mach-O, linker and IPv4 listener adaptations.
  							     sk);
  			}
 -			if (exist)
-+			if (exist && !ip_dev_notify_listen(sk, snum))
++			if (exist || ip_dev_notify_listen(sk, snum))
  				goto fail_unlock;
  			else
  				goto found;
