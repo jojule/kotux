@@ -46,7 +46,12 @@ Each virtual CPU has its own `struct processor`. Only the current owner
 writes its non-atomic fields. Publish the slot with release ordering and
 acquire it before reading the peer's reply. Bit 0 of `turn` selects the owner
 (0 for Linux, 1 for the vCPU). Bit 1 indicates a waiting peer. The helpers in
-[Channel.h](../include/kotux/Channel.h) spin briefly before waiting on the shared address.
+[Channel.h](../include/kotux/Channel.h) wait in a low-power state for up to 250 µs
+before they sleep on the shared address. Waking a peer that sleeps takes longer
+than most traps. The waiting thread occupies a core meanwhile. If a slice takes
+less than 250 µs, a virtual CPU that computes therefore keeps two host threads
+running. Each side compiles its own wait. A client built with an older header
+still works, but it sleeps after 12 µs and Linux then has to wake it.
 
 | Operation | Sender | Receiver's action |
 | --- | --- | --- |
