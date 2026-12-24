@@ -6,10 +6,14 @@ The host application supplies a root filesystem and a virtual CPU (vCPU)
 that executes ARM64 guest programs. Those programs use the Linux ARM64
 system call ABI.
 
-**[Kotux 1.0.7](https://github.com/jojule/kotux/releases/tag/v1.0.7)** · Linux 6.18.68 · checkpoint format 7.
+**Stable release · [Kotux 1.0.7](https://github.com/jojule/kotux/releases/tag/v1.0.7)** · Linux 6.18.68 · checkpoint format 7.
 The [complete source archive](https://github.com/jojule/kotux/releases/download/v1.0.7/kotux-1.0.7-source.tar.gz)
 includes Linux and iSH. Build the macOS service from source. The release
 also provides unsigned extensions for iPhone, iPad and the ARM64 iOS Simulator.
+
+**This branch · 1.1.0-dev** has [changes](CHANGELOG.md) that are not in a
+release yet. Pin a specific commit when building from it. Keep the matching
+kernel executable for each suspended session.
 
 Created by [Joonas Lehtinen](https://jole.fi/). The [kotux.org website](Website/README.md)
 is built from the documentation in this repository.
