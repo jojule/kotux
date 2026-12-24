@@ -24,6 +24,8 @@ codesign -f -s - -o runtime --entitlements tests/image.entitlements "$work/image
 "$work/image" protected
 "${cc[@]}" tests/repair.c -o "$work/repair"
 "$work/repair" "$work"
+"${cc[@]}" tests/network.c -o "$work/network"
+"$work/network"
 "${cc[@]}" tests/test-profiles.c service/resources.c -o "$work/profiles"
 "${cc[@]}" tests/services.c -o "$work/services"
 "${cc[@]}" tests/cpu.c client/Client.c -o "$work/cpu"

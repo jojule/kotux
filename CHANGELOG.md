@@ -7,6 +7,9 @@
   busy guest writes to storage there.
 - Decode zlib streams for guest programs. `/dev/kotux-inflate` passes them to
   Linux's own inflater, which runs natively.
+- Keep connections to the SSH port that a client passes at the start when the time
+  of a session is over. The relay used to end all of them if it noticed the
+  deadline before the session was closed.
 
 ## [1.0.9](https://github.com/jojule/kotux/releases/tag/v1.0.9) · 2026-12-24
 

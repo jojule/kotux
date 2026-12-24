@@ -250,7 +250,7 @@ uint16_t kotux_destination(int fd) {
     return port;
 }
 int kotux_accept(void) {
-    if (kotux_session_expired()) return -1;
+    const bool expired = kotux_session_expired();
     pthread_mutex_lock(&network);
     int fd = -1;
     // Rotate across ports and preserve the separate SSH quota in test builds.
@@ -258,7 +258,7 @@ int kotux_accept(void) {
         int i = next_service;
         next_service = (next_service + 1) % SERVICES;
         struct service *s = &services[i];
-        if (!s->listener) continue;
+        if (!s->listener || (expired && i != SSH)) continue;
         int j = ssh_port && i != SSH ? CLIENTS / 2 : 0;
         int limit = i == SSH ? CLIENTS / 2 : CLIENTS;
         while (j < limit && clients[j].fd) j++;
@@ -285,12 +285,23 @@ static int relay_result(ssize_t n) {
     if (n >= 0) return (int)n;
     return errno == EAGAIN || errno == EINTR ? -11 : -1;
 }
+// Between the deadline and the next check of it, only stop what belongs to the
+// session. A client's own SSH connections go on, and it can open new ones.
+static bool access_ended(int fd) {
+    if (!kotux_session_expired()) return false;
+    bool ended = true;
+    pthread_mutex_lock(&network);
+    for (int i = 0; i < CLIENTS; i++)
+        if (clients[i].fd == fd + 1) ended = clients[i].owner != &services[SSH];
+    pthread_mutex_unlock(&network);
+    return ended;
+}
 int kotux_receive(int fd, void *data, size_t n) {
     machine_ram_output(data, n);
-    int count = kotux_session_expired() ? -1 : relay_result(recv(fd, data, n, 0));
+    int count = access_ended(fd) ? -1 : relay_result(recv(fd, data, n, 0));
     if (count > 0) machine_input();
     return count;
 }
 int kotux_send(int fd, const void *data, size_t n) {
-    return kotux_session_expired() ? -1 : relay_result(send(fd, data, n, 0));
+    return access_ended(fd) ? -1 : relay_result(send(fd, data, n, 0));
 }
