@@ -44,6 +44,8 @@ if [[ $platform == native ]]; then
         "${cc[@]}" -DKOTUX_TESTING -Iservice -Iinclude/kotux -c service/checkpoint.c -o "$dest/fault.o"
         "${cc[@]}" -Iservice -Iinclude/kotux service/main.c tests/test-timers.c "$dest/fault.o" "${link[@]}" -o "$dest/kotux-fault"
         "${cc[@]}" -Iservice -Iinclude/kotux service/main.c tests/test-ping.c "${link[@]}" -o "$dest/kotux-ping"
+        "${cc[@]}" -I"$kernel/arch/ish/include" -I"$kernel/include" tests/cmpxchg.c -o "$dest/cmpxchg"
+        "$dest/cmpxchg"
     fi
 elif [[ $platform == device || $platform == ios ]]; then
     python3 -B apple/ios/link.py "$variant"
