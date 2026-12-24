@@ -2,6 +2,9 @@
 
 ## 1.1.0-dev · Unreleased
 
+- Leave out the constant flush of guest RAM on Macs with more than 32 GB. Their
+  list of changed areas is long enough for any guest. This more than halves what a
+  busy guest writes to storage there.
 - Decode zlib streams for guest programs. `/dev/kotux-inflate` passes them to
   Linux's own inflater, which runs natively.
 

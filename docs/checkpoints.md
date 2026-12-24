@@ -97,6 +97,10 @@ In Apple's public source the list has 2039 entries on devices with less than
 Only `fsync` empties the list. While the guest is busy, a host thread therefore
 flushes RAM up to ten times a second, also with automatic saves off. Each flush
 only writes pages that were first written to since the last cut or flush.
+Devices with 8 GB or more have 8179 entries, room for 2 GB, and larger guests can
+still fill them. Only Macs with 32 GB of usable memory or more have 32749, which no
+guest can fill. They leave the flush to the OS, since it can more than double what
+a busy guest writes to storage.
 
 This thread must not depend on Linux. A vCPU that waits for a full list also
 holds up the Linux threads and timers on it. And before a cut Linux writes out

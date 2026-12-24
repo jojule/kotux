@@ -12,6 +12,7 @@
 #include <mach-o/loader.h>
 #include <sys/clonefile.h>
 #include <sys/file.h>
+#include <sys/sysctl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/mount.h>
@@ -1108,6 +1109,14 @@ static void *flush_ram(void *unused) {
     return NULL;
 }
 static void start_flusher(void) {
+#if TARGET_OS_OSX
+    // With 32 GB of usable RAM or more, the list has 32749 entries for 8 GB. No
+    // guest is that large, and flushing would only wear out storage. All other
+    // devices have room for 2 GB at most.
+    uint64_t memory = 0;
+    size_t size = sizeof memory;
+    if (!sysctlbyname("hw.memsize_usable", &memory, &size, NULL, 0) && memory >= 32ULL << 30) return;
+#endif
     pthread_mutex_lock(&flusher.lock);
     flusher.held = false;
     if (!flusher.started) flusher.started = !pthread_create(&flusher.thread, NULL, flush_ram, NULL);
