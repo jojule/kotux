@@ -37,6 +37,9 @@ static struct task_struct *saved_task[NR_CPUS];
 static kjmp_buf saved_regs[NR_CPUS];
 static bool mounted;
 static unsigned long clock_at_save;
+/* How often a restore has found the kernel at another address. It then corrects
+ * the old addresses in kernel memory, and data that only looks like one. */
+unsigned long kotux_moves;
 
 /* Never interpret user memory or file contents as native pointers. A bit is
  * set only for kernel storage that may contain a relocated image reference. */
@@ -178,6 +181,8 @@ int kotux_resume_kernel(long slide)
 	int cpu;
 	for (cpu = 0; cpu < NR_CPUS; cpu++)
 		__per_cpu_offset[cpu] -= slide;
+	if (slide)
+		kotux_moves++;
 	kotux_clock_resume(clock_at_save);
 	setup_current();
 	return start_cpu_thread(0, resume_cpu, NULL, NULL, 0);

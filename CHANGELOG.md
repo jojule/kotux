@@ -1,5 +1,10 @@
 # Changes
 
+## 1.1.0-dev · Unreleased
+
+- Decode zlib streams for guest programs. `/dev/kotux-inflate` passes them to
+  Linux's own inflater, which runs natively.
+
 ## [1.0.9](https://github.com/jojule/kotux/releases/tag/v1.0.9) · 2026-12-24
 
 - Prepare a save on a host thread while Linux goes on. The save thread used to
