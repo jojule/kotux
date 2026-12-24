@@ -2,12 +2,29 @@
 
 Kotux uses semantic versioning independently of Linux. [VERSION](../VERSION)
 is the project version. The current stable release is
-[Kotux 1.0.6](https://github.com/jojule/kotux/releases/tag/v1.0.6).
-Use the [complete source archive](https://github.com/jojule/kotux/releases/download/v1.0.6/kotux-1.0.6-source.tar.gz)
+[Kotux 1.0.7](https://github.com/jojule/kotux/releases/tag/v1.0.7).
+Use the [complete source archive](https://github.com/jojule/kotux/releases/download/v1.0.7/kotux-1.0.7-source.tar.gz)
 for an offline build. It includes the pinned Linux and iSH archives.
 
-Kotux 1.0.6 makes work after a pause faster and closes a gap in the background
-flush of guest RAM.
+Kotux 1.0.7 fixes four errors that could make a guest or a program fail. Use it
+instead of 1.0.6.
+
+- **Locks.** An unlock and a later lock on the same CPU no longer ordered
+  everything that Linux relies on. No failure is known from it, but the ARM
+  architecture allows rare ones. This error came with 1.0.6. See
+  [memory ordering](architecture.md#atomic-operations-and-memory-ordering).
+- **Writing a file from its own mapping.** A program that wrote a page of a file
+  from a mapping of the same page, before it had touched it, hung forever.
+- **System calls that lose a page.** A system call that copied data to or from
+  the program's memory could stop halfway or fail with `EFAULT` when another
+  thread forked or dropped the page at that moment. See
+  [the test for both](building.md#check-copies-from-and-to-untouched-memory).
+- **Signals.** A signal cleared memory on the stack that Linux leaves alone. With
+  libffi 3.4, Python could then call a C function with zeros instead of its
+  arguments, and a write to an open file failed with `EBADF`. See
+  [the signal frame test](building.md#check-the-signal-frame).
+
+These changes came with 1.0.6:
 
 - **Disk writes.** The first disk write after an automatic save no longer waits
   while APFS copies the block map of the disk image. That took longer the more
@@ -21,14 +38,13 @@ flush of guest RAM.
   [checkpoints](checkpoints.md).
 - **Atomic operations.** Locks and atomic operations use the host CPU's own
   instructions, and per-CPU data plain memory accesses. Long loops in the kernel
-  deliver interrupts. See
-  [memory ordering](architecture.md#atomic-operations-and-memory-ordering).
+  deliver interrupts.
 
 The [changelog](../CHANGELOG.md) also lists the fixes in 1.0.5 for crashes after
 a restore and for networking.
 
 Existing Machine ABI 1.0 clients work unchanged. Halted disks can boot on
-1.0.6. Resume a suspended machine with its original executable, save work and
+1.0.7. Resume a suspended machine with its original executable, save work and
 shut down before switching to the new executable.
 
 For macOS, [build the native service from source](building.md#macos-service).
@@ -36,9 +52,9 @@ The prebuilt downloads are unsigned extensions for iPhone, iPad and the
 ARM64 iOS Simulator. The [experimental visionOS adapter](embedding.md#native-visionos)
 builds from source and runs in the host process.
 
-| Property | Release v1.0.6 | What it identifies |
+| Property | Release v1.0.7 | What it identifies |
 | --- | --- | --- |
-| Project release | 1.0.6 | Versioned source and documented client contract |
+| Project release | 1.0.7 | Versioned source and documented client contract |
 | Upstream Linux | 6.18.68 | Guest kernel baseline, independently upgraded |
 | [Kotux Machine ABI](machine-interface.md) | 1.0 | Interface for virtual CPUs, guest memory and virtual devices |
 | Checkpoint format | 7 | Record layout. Publication marker format is 3 |
@@ -49,7 +65,7 @@ builds from source and runs in the host process.
 
 Keep each unsigned `LinuxKernel` executable with its matching `Kotux.json`.
 The manifest records the source commit, target platform, executable SHA-256
-and Mach-O UUID. The [release notes](https://github.com/jojule/kotux/releases/tag/v1.0.6)
+and Mach-O UUID. The [release notes](https://github.com/jojule/kotux/releases/tag/v1.0.7)
 list the UUID for each download.
 
 ## Change policy

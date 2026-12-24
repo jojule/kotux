@@ -1,6 +1,6 @@
 # Changes
 
-## 1.0.7 · Unreleased
+## [1.0.7](https://github.com/jojule/kotux/releases/tag/v1.0.7) · 2026-12-24
 
 - Take a contended lock with LDAR, and use it for all acquire loads. Since
   1.0.6 an unlock and a later lock on the same CPU did not order everything
