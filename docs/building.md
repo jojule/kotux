@@ -33,7 +33,8 @@ for an iPhone or iPad. Outputs go into separate directories such as
 `.build/device-verify/`. The extra scan can slow saves.
 
 `FAULT_TESTS=1 scripts/build.sh native` also produces separate
-fault and disconnected-socket test executables. These variants are for
+fault and disconnected-socket test executables, and tests the
+kernel's stack walk. These variants are for
 development. Build one variant of a given SDK at a time.
 
 ## macOS service

@@ -1,0 +1,35 @@
+Kotux changes on 2026-12-24
+End a stack trace whose frame pointers do not lead up the stack.
+
+--- a/arch/ish/kernel/stacktrace.c
++++ b/arch/ish/kernel/stacktrace.c
+@@ -11,7 +11,7 @@
+ 		void *ret;
+ 	};
+ 
+-	struct stackframe *frame;
++	struct stackframe *frame, *next;
+ 	void *pc;
+ 	void *stack_low, *stack_high;
+ 
+@@ -31,10 +31,17 @@
+ 	for (;;) {
+ 		if (pc)
+ 			cb(data, (unsigned long)pc, 1);
+-		if ((void *)frame < stack_low || (void *)frame >= stack_high)
++		if ((void *)frame < stack_low ||
++		    (void *)frame > stack_high - sizeof(*frame))
+ 			break;
+-		pc = frame->ret;
+-		frame = frame->fp;
++		pc = READ_ONCE(frame->ret);
++		next = READ_ONCE(frame->fp);
++		/*
++		 * Callers are always further up. If the task runs on another CPU,
++		 * these are leftovers that can point back, even in a circle. A stall
++		 * report would then never end, and it holds a lock of RCU.
++		 */
++		frame = next > frame ? next : NULL;
+ 	}
+ }
+ 

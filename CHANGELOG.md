@@ -1,5 +1,16 @@
 # Changes
 
+## 1.0.8 · Unreleased
+
+- End a stack trace whose frame pointers lead back down the stack. When a CPU
+  was held or the guest's process was frozen for more than 21 seconds, Linux
+  could report a stall and print the stacks of running tasks. Their frame
+  pointers are out of date and could form a circle. The report then never ended,
+  and the guest hung.
+
+Machine ABI 1.0 and checkpoint format 7 are unchanged. Restoring a suspended
+guest still requires the executable that saved it.
+
 ## [1.0.7](https://github.com/jojule/kotux/releases/tag/v1.0.7) · 2026-12-24
 
 - Take a contended lock with LDAR, and use it for all acquire loads. Since
