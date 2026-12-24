@@ -128,6 +128,22 @@ and boot a disposable disk. Require `atomic64_test: passed` in the kernel
 log, then remove the line. The test compares the results of 32-bit and
 64-bit operations on one CPU. It does not test memory ordering.
 
+## Check decompression
+
+Copy [inflate.py](../tests/inflate.py) to a disposable guest with Python 3 and
+at least two vCPUs. No other program may use `/dev/kotux-inflate`. Run it as an
+ordinary user.
+
+```sh
+python3 inflate.py
+```
+
+It compares the device with Python's own zlib: valid streams of many kinds with
+exact, spare and missing room, and streams with random damage for 20 seconds.
+Then it checks requests that make no sense, memory without access, the limit of
+open files and concurrent callers. Pass a number of seconds to try more
+damaged streams. Require the PASS line.
+
 ## Check guest CPU time
 
 Use the same ARM64 guest, client and CPU settings with each kernel.

@@ -1,5 +1,10 @@
 # Changes
 
+## 1.1.0-dev · Unreleased
+
+- Decode zlib streams for guest programs. `/dev/kotux-inflate` passes them to
+  Linux's own inflater, which runs natively.
+
 ## [1.0.7](https://github.com/jojule/kotux/releases/tag/v1.0.7) · 2026-12-24
 
 - Take a contended lock with LDAR, and use it for all acquire loads. Since
