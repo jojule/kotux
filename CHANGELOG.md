@@ -2,6 +2,10 @@
 
 ## 1.1.0-dev · Unreleased
 
+- Write a disk image out again when a machine starts, if it is in 20,000 pieces or
+  more. Each save breaks it into more, and the guest's disk then stands still for a
+  moment after every save, for up to two seconds with 130,000 pieces. This needs
+  free space of four times its size.
 - Decode zlib streams for guest programs. `/dev/kotux-inflate` passes them to
   Linux's own inflater, which runs natively.
 

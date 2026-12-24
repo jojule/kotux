@@ -39,37 +39,10 @@ static void audit_digest(const unsigned char *memory, size_t bytes, Digest resul
 }
 #endif
 
-// Write the file out again, so that the copy shares no extents with it.
 static int copy_slot(int from, const char *to, size_t size) {
     char src[PATH_MAX];
     path(src, from, "ram");
-    int in = exact(src, size), out = -1, rc = -1;
-    if (in < 0) return -1;
-    unsigned char *buf = malloc(BLOCK);
-    if (!buf || (unlink(to) && errno != ENOENT)) goto done;
-    out = open(to, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
-    if (out < 0 || ftruncate(out, size)) goto done;
-    uncached(out);
-    for (off_t at = 0; at < (off_t)size;) {
-        at = lseek(in, at, SEEK_DATA);
-        if (at < 0 && errno == ENXIO) break;
-        off_t end = at < 0 ? -1 : lseek(in, at, SEEK_HOLE);
-        if (end < 0) goto done;
-        while (at < end) {
-            size_t n = end - at < BLOCK ? end - at : BLOCK;
-            if (full_io(in, buf, n, at, false) || full_io(out, buf, n, at, true)) goto done;
-            at += n;
-        }
-    }
-    rc = 0;
-done: {
-    int error = errno;
-    free(buf);
-    if (out >= 0) close(out);
-    close(in);
-    errno = error;
-    return rc;
-}
+    return copy_file(src, to, size);
 }
 
 // Does a base consist of many small extents, on average below 128 KiB? A
@@ -80,22 +53,10 @@ static bool worn_slot(int slot, size_t size) {
     int fd = exact(file, size);
     if (fd < 0) return false;
     struct stat st;
-    long left = fstat(fd, &st) ? LONG_MAX : st.st_blocks / 256 + 1024;
-    off_t at = 0, next = -1;
-    while (left > 0 && at < (off_t)size) {
-        struct log2phys map = {.l2p_contigbytes = size - at, .l2p_devoffset = at};
-        if (fcntl(fd, F_LOG2PHYS_EXT, &map) || map.l2p_contigbytes <= 0) {
-            at = lseek(fd, at, SEEK_DATA); // a hole, or not supported here
-            struct log2phys retry = {.l2p_contigbytes = size - at, .l2p_devoffset = at};
-            if (at < 0 || fcntl(fd, F_LOG2PHYS_EXT, &retry) || retry.l2p_contigbytes <= 0) break;
-            map = retry;
-        }
-        if (map.l2p_devoffset != next) left--;
-        next = map.l2p_devoffset + map.l2p_contigbytes;
-        at += map.l2p_contigbytes;
-    }
+    const long limit = fstat(fd, &st) ? LONG_MAX : st.st_blocks / 256 + 1024;
+    const bool worn = file_pieces(fd, size, limit) >= limit;
     close(fd);
-    return left <= 0;
+    return worn;
 }
 
 static bool room_for_copy(int slot) {
