@@ -80,7 +80,8 @@ During continuous two-way audio, automatic saves resume after 30 seconds
 since the last cut. Stop or expiry allows a save on the next eligible poll.
 Manual-only mode, writer backoff and minimum spacing still apply. An
 explicit save or suspend bypasses audio deferral. This bounds deferral,
-not time to publication. A busy CPU can still delay the barrier.
+not time to publication. A busy CPU can still delay the barrier. The
+background flush of guest RAM pauses during two-way audio.
 
 For each completed attempt, CAPTURE_WAIT_MS measures the time from the
 first explicit request or the automatic decision to the capture barrier.

@@ -1167,7 +1167,9 @@ static void *flush_ram(void *unused) {
     atomic_store(&flushing, false);
     return NULL;
 }
-static void keep_flushed(void) {
+static void keep_flushed(uint64_t now) {
+    // Leave storage alone during a call, as automatic saves do.
+    if (machine_audio_duplex(now)) return;
     const uint64_t cpu_time = clock_gettime_nsec_np(CLOCK_PROCESS_CPUTIME_ID);
     const bool busy = cpu_time - store.cpu_time >= SECOND / 200;
     store.cpu_time = cpu_time;
@@ -1229,7 +1231,7 @@ int kotux_requested(void) {
     kotux_expire_session();
     // A periodic save waits for a flush, which would slow down its pause.
     if ((request || !atomic_load(&flushing)) && save_due(now)) return 1;
-    keep_flushed();
+    keep_flushed(now);
     return 0;
 }
 
