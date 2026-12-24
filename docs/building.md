@@ -193,6 +193,21 @@ For the last 20 seconds three threads copy to and from memory while another
 thread forks or drops the pages. Every copy has to be complete. Use at least
 four vCPUs. An overloaded Mac makes the race more likely.
 
+## Check writes to clean pages
+
+A client does not set the dirty bit of a page table entry, so the kernel must
+notice the first write to a clean page. Copy
+[clean-pages.py](../tests/clean-pages.py) to a directory on the root disk of a
+disposable guest with Python. Run it as an ordinary user, then as root in a
+directory on ext4 with 64 MB of free space, where it adds a swap file for a few
+seconds.
+
+```sh
+python3 clean-pages.py
+```
+
+Require the PASS line. Up to Kotux 1.0.7 all checks but the first fail.
+
 ## Check the signal frame
 
 Compile [signal-frame.c](../tests/signal-frame.c) in an ARM64 guest and run it

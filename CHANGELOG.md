@@ -7,6 +7,10 @@
   could report a stall and print the stacks of running tasks. Their frame
   pointers are out of date and could form a circle. The report then never ended,
   and the guest hung.
+- Keep memory that a program writes after `madvise(MADV_FREE)` or after a read from
+  swap. Linux did not notice such writes. When memory ran short, it dropped the
+  pages, and the program found zeros or old data. All earlier versions have this
+  error.
 - Suspend faster under load. Programs now wait from the request on. They used to
   go on changing files and memory until the vCPUs stopped, so there was always
   more to write. On a Mac with storage slowed to 300 MB/s, the median of eight

@@ -1,4 +1,4 @@
-Kotux changes on 2026-12-12, 2026-12-16
+Kotux changes on 2026-12-12, 2026-12-16, 2026-12-24
 Adapt CPU topology, atomic operations and boot limits.
 
 --- a/arch/ish/include/asm/cmpxchg.h
@@ -130,7 +130,7 @@ Adapt CPU topology, atomic operations and boot limits.
  
 --- a/arch/ish/kernel/process.c
 +++ b/arch/ish/kernel/process.c
-@@ -188,16 +188,37 @@
+@@ -188,16 +188,44 @@
  	return ksys_mmap_pgoff(addr, len, prot, flags, fd, off >> PAGE_SHIFT);
  }
  
@@ -169,7 +169,14 @@ Adapt CPU topology, atomic operations and boot limits.
 +	if (!entry)
 +		return NULL;
 +	pte = READ_ONCE(*entry);
-+	if (!pte_present(pte) || (access == VM_WRITE && !pte_write(pte)))
++	if (!pte_present(pte))
++		return NULL;
++	/*
++	 * Nothing sets the dirty bit when a client writes. A clean entry, as
++	 * MADV_FREE or a read from swap leaves it, needs a fault that sets it.
++	 * Otherwise reclaim drops the page with everything written since.
++	 */
++	if (access == VM_WRITE && (!pte_write(pte) || !pte_dirty(pte)))
 +		return NULL;
 +	return pfn_to_virt(pte_pfn(pte));
 +}

@@ -1,4 +1,4 @@
-Kotux changes on 2026-12-14, 2026-12-15, 2026-12-16, 2026-12-23
+Kotux changes on 2026-12-14, 2026-12-15, 2026-12-16, 2026-12-23, 2026-12-24
 Adapt the iSH port and Darwin build to Linux 6.18.68.
 
 The iSH imports below use the revision in kernel/ish-revision.
@@ -234,13 +234,17 @@ See AUTHORS for the Mach-O, linker and IPv4 listener adaptations.
  
  #define pte_page(x)	pfn_to_page(pte_pfn(x))
  #define pte_clear(mm, addr, pte)	do { pte_val(*(pte)) = 0; } while (0)
-@@ -61,12 +62,16 @@
+@@ -61,12 +62,19 @@
  #define pud_present(x)	(pud_val(x) != 0)
  #define pud_clear(pud)	do { pud_val(*(pud)) = 0; } while (0)
  
 -#define mk_pte(page, pgprot)	pfn_pte(page_to_pfn(page), (pgprot))
 +#define PFN_PTE_SHIFT PAGE_SHIFT
- #define pte_modify(pte, prot)	(__pte((pte_val(pte) & _PAGE_CHG_MASK) | pgprot_val(prot)))
+-#define pte_modify(pte, prot)	(__pte((pte_val(pte) & _PAGE_CHG_MASK) | pgprot_val(prot)))
++/* mprotect() must not forget that a page was used or written to. */
++#define pte_modify(pte, prot) \
++	(__pte((pte_val(pte) & (_PAGE_CHG_MASK | _PAGE_ACCESSED | _PAGE_DIRTY)) | \
++	       pgprot_val(prot)))
  #define pte_pfn(x)		phys_to_pfn(pte_val(x))
 -#define pfn_pte(pfn, pgprot)	__pte((pfn << PAGE_SHIFT) | pgprot_val(pgprot))
 +#define pfn_pte(pfn, pgprot)	__pte(((unsigned long)(pfn) << PAGE_SHIFT) | pgprot_val(pgprot))
@@ -254,7 +258,7 @@ See AUTHORS for the Mach-O, linker and IPv4 listener adaptations.
  
  #define pte_ERROR(e) \
  	printk("%s:%d: bad pte %08lx.\n", __FILE__, __LINE__, pte_val(e))
-@@ -75,7 +80,7 @@
+@@ -75,7 +83,7 @@
  #define pgd_ERROR(e) \
  	printk("%s:%d: bad pgd %08lx.\n", __FILE__, __LINE__, pgd_val(e))
  
@@ -263,7 +267,7 @@ See AUTHORS for the Mach-O, linker and IPv4 listener adaptations.
  #define PAGE_SHARED	__pgprot(_PAGE_PRESENT | _PAGE_WRITE)
  #define PAGE_COPY	__pgprot(_PAGE_PRESENT)
  #define PAGE_READONLY	__pgprot(_PAGE_PRESENT)
-@@ -116,7 +121,6 @@
+@@ -116,7 +124,6 @@
  #define __swp_entry_to_pte(x)		((pte_t) { .pte = (x).val })
  #define __pte_to_swp_entry(pte)		((swp_entry_t) { pte_val(pte) })
  
@@ -625,7 +629,7 @@ See AUTHORS for the Mach-O, linker and IPv4 listener adaptations.
  		return NULL;
  	if (is_write && !pte_write(*pte))
  		return NULL;
-@@ -58,54 +58,53 @@
+@@ -58,54 +58,55 @@
  	BUG_ON(mm != current->mm);
  
  	pte = virt_to_pte(mm, virt);
@@ -667,7 +671,9 @@ See AUTHORS for the Mach-O, linker and IPv4 listener adaptations.
 +		pte_t *pte = virt_to_pte(current->mm, virt);
 +		pte_t entry = pte ? ptep_get(pte) : __pte(0);
 +
-+		if (pte_present(entry) && (!is_write || pte_write(entry))) {
++		/* A write to a clean page needs a fault too. It sets the dirty bit. */
++		if (pte_present(entry) &&
++		    (!is_write || (pte_write(entry) && pte_dirty(entry)))) {
 +			if (pte_val(entry) & _PAGE_NOACCESS)
 +				return NULL;
 +			return pfn_to_virt(pte_pfn(entry)) + offset_in_page(virt);
@@ -710,7 +716,7 @@ See AUTHORS for the Mach-O, linker and IPv4 listener adaptations.
  }
  
  static long buffer_op(unsigned long addr, unsigned long len, int is_write,
-@@ -113,9 +112,9 @@
+@@ -113,9 +114,9 @@
  {
  	long size, remain, n;
  
@@ -722,7 +728,7 @@ See AUTHORS for the Mach-O, linker and IPv4 listener adaptations.
  	remain = len;
  
  	n = do_op_one_page(addr, size, is_write, op, arg);
-@@ -164,10 +163,6 @@
+@@ -164,10 +165,6 @@
  
  unsigned long raw_copy_from_user(void *to, const void __user *from, unsigned long n)
  {
@@ -733,7 +739,7 @@ See AUTHORS for the Mach-O, linker and IPv4 listener adaptations.
  
  	return buffer_op((unsigned long) from, n, 0, copy_chunk_from_user, &to);
  }
-@@ -184,10 +179,6 @@
+@@ -184,10 +181,6 @@
  
  unsigned long raw_copy_to_user(void __user *to, const void *from, unsigned long n)
  {
@@ -744,7 +750,7 @@ See AUTHORS for the Mach-O, linker and IPv4 listener adaptations.
  
  	return buffer_op((unsigned long) to, n, 1, copy_chunk_to_user, &from);
  }
-@@ -228,10 +219,6 @@
+@@ -228,10 +221,6 @@
  	long n;
  	char *ptr = dst;
  
@@ -755,7 +761,7 @@ See AUTHORS for the Mach-O, linker and IPv4 listener adaptations.
  
  	n = buffer_op((unsigned long) src, count, 0, strncpy_chunk_from_user,
  		      &ptr);
-@@ -249,10 +236,6 @@
+@@ -249,10 +238,6 @@
  
  unsigned long __clear_user(void __user *mem, unsigned long len)
  {
@@ -766,7 +772,7 @@ See AUTHORS for the Mach-O, linker and IPv4 listener adaptations.
  
  	return buffer_op((unsigned long) mem, len, 1, clear_chunk, NULL);
  }
-@@ -274,8 +257,6 @@
+@@ -274,8 +259,6 @@
  {
  	int count = 0, n;
  
@@ -775,7 +781,7 @@ See AUTHORS for the Mach-O, linker and IPv4 listener adaptations.
  
  	n = buffer_op((unsigned long) str, len, 0, strnlen_chunk, &count);
  	if (n == 0)
-@@ -284,11 +265,81 @@
+@@ -284,11 +267,82 @@
  }
  EXPORT_SYMBOL(__strnlen_user);
  
@@ -828,7 +834,8 @@ See AUTHORS for the Mach-O, linker and IPv4 listener adaptations.
 +	pte = pte_offset_map_lock(mm, pmd_off(mm, va), va, &lock);
 +	if (!pte)
 +		goto out;
-+	if (!pte_present(*pte) || !pte_write(*pte) || (pte_val(*pte) & _PAGE_NOACCESS))
++	if (!pte_present(*pte) || !pte_write(*pte) || !pte_dirty(*pte) ||
++	    (pte_val(*pte) & _PAGE_NOACCESS))
 +		goto unlock;
 +	word = pfn_to_virt(pte_pfn(*pte)) + offset_in_page(va);
 +	ret = 0;
