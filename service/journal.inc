@@ -310,8 +310,10 @@ static int write_base(int slot, struct record *r, const struct cut *cut, bool *s
     if (getenv("KOTUX_REWRITE")) copy = *shared;
 #endif
     copy = copy && room_for_copy(store.slot) && !replay(store.slot, store.last, file, true);
-    if (copy) store.rewrite = now + 60 * SECOND;
-    else if (replay(store.slot, store.last, file, false)) return -1;
+    if (copy) {
+        store.rewrite = now + 60 * SECOND;
+        store.whole = true;
+    } else if (replay(store.slot, store.last, file, false)) return -1;
     int fd = open(file, O_WRONLY | O_NOFOLLOW);
     if (fd < 0) return -1;
     uncached(fd);

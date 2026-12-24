@@ -93,8 +93,9 @@ bytes. Copy from `left` inclusive to `right` exclusive. Pointer positions
 are normalized to 0–65535.
 Desktop events include secondary button down/up and next-window.
 Focus and visibility are independent. Keyboard input and clicks can
-delay an ordinary periodic save until 650 ms after input, at most three
-seconds from the last cut. Explicit suspension and pressure take priority.
+delay an ordinary periodic save until 650 ms after input. This ends three
+seconds after the last cut, or two seconds after the save was first due if that
+is later. Explicit suspension and pressure take priority.
 
 ## Optional services
 
