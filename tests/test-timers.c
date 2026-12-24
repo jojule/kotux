@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-#include <dlfcn.h>
+#include "next.h"
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <sys/event.h>
@@ -9,7 +9,7 @@
 static atomic_bool drop_timers;
 int kevent(int fd, const struct kevent *changes, int nchanges,
            struct kevent *events, int nevents, const struct timespec *timeout) {
-    typeof(&kevent) real_wait = dlsym(RTLD_NEXT, "kevent");
+    typeof(&kevent) real_wait = next_symbol("kevent");
     return real_wait(fd, changes, nchanges, events, nevents, drop_timers ? NULL : timeout);
 }
 

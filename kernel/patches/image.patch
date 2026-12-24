@@ -1,0 +1,20 @@
+Kotux changes on 2026-12-23
+Look up symbol names by the address that the loader knows.
+
+--- a/arch/ish/kernel/kallsyms_user.c
++++ b/arch/ish/kernel/kallsyms_user.c
+@@ -6,10 +6,14 @@
+ #include <user/user.h>
+ #define KSYM_NAME_LEN 128
+ 
++/* The kernel runs in a second mapping of the image that dyld loaded. */
++extern long kotux_image_offset;
++
+ const char *kallsyms_lookup(unsigned long addr, unsigned long *symbolsize, unsigned long *offset, char **modname, char *namebuf)
+ {
+ 	const char *module;
+ 	Dl_info info;
++	addr -= kotux_image_offset;
+ 	if (dladdr((const void *) addr, &info) == 0)
+ 		return NULL;
+ 	if (info.dli_sname == NULL)

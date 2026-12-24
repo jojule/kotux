@@ -39,7 +39,7 @@ and those pages. A pause copies at most a quarter of guest RAM. It clones
 `working.ram` only
 
 - for the first save after a boot, which has no write map yet, or after a
-  restore, which has to check every kernel page because the kernel moved
+  restore at another image address, which has to check every kernel page
 - if more has changed, or the volume lacks room for the copy
 - for a suspend or under memory pressure, which synchronize RAM in any case
 
@@ -90,11 +90,25 @@ PAUSE_MS and DURATION both start at the barrier. Add CAPTURE_WAIT_MS to
 DURATION for request-to-finish latency. Check LAST_ERROR before treating
 the generation as durable.
 
-The record contains native kernel state. Its address relocation relies on
-classification of pointers in the saved image. It is not portable across
-arbitrary builds or safe to deserialize from untrusted sources. Local
-authentication protects integrity only while the key and storage are
-trusted. Neither the checkpoint nor the disk provides encryption.
+The record contains native kernel state. It is not portable across arbitrary
+builds or safe to deserialize from untrusted sources. Local authentication
+protects integrity only while the key and storage are trusted. Neither the
+checkpoint nor the disk provides encryption.
+
+Guest RAM holds many addresses of kernel functions and static objects, and the
+OS loads the executable at a random address. The service therefore maps its
+image a second time at a fixed address and runs the kernel there. It reads the
+list of the image's own pointers from the executable and points them to that
+mapping. A restored guest finds everything where it was. `dmesg` shows the
+distance between both mappings as `Kotux image offset`.
+
+The service tries a short list of addresses in the same order each time. If
+none is free, the offset is 0 and the kernel runs where the OS loaded it. The
+native visionOS framework always does. A restore then adjusts every 8-byte
+value in kernel memory that lies within the old image range. That includes
+numbers which only look like such an address, for example a time of 4.3 seconds
+in nanoseconds. Before 1.0.5 every restore worked like this, and a guest could
+crash soon after one.
 
 The write tracker uses the SIGBUS disposition and per-thread signal stacks.
 A host embedding the service in-process must account for this. Darwin
@@ -164,7 +178,8 @@ special handling.
 
 ### Page tables with more than 4 GiB of guest RAM
 
-The relocation scan omits Linux pages typed as page tables. Their entries
+Without a fixed image address, the relocation scan omits Linux pages typed as
+page tables. Their entries
 encode guest physical frame numbers, never native image pointers. At more than
 4 GiB of guest RAM, some valid entries have numeric values inside the Mach-O
 image address range. Adjusting those entries would redirect mappings after

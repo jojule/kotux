@@ -5,7 +5,7 @@
 // loses the data between the peek and the read that consumes it. The
 // second fails every read and socket option. Later ones work.
 #include <assert.h>
-#include <dlfcn.h>
+#include "next.h"
 #include <errno.h>
 #include <netinet/in.h>
 #include <stdatomic.h>
@@ -21,7 +21,7 @@ static int tcp_peer = -1, tcp_opens;
 
 int socket(int domain, int type, int protocol) {
     if (domain != AF_INET || type != SOCK_DGRAM || protocol != IPPROTO_ICMP) {
-        int (*real_socket)(int, int, int) = dlsym(RTLD_NEXT, "socket");
+        int (*real_socket)(int, int, int) = next_symbol("socket");
         int fd = real_socket(domain, type, protocol);
         if (domain == AF_INET && type == SOCK_STREAM && protocol == IPPROTO_TCP) {
             int pair[2];
@@ -52,7 +52,7 @@ int connect(int fd, const struct sockaddr *address, socklen_t length) {
         assert(write(tcp_peer, "!\n", 2) == 2);
         return 0;
     }
-    int (*real_connect)(int, const struct sockaddr *, socklen_t) = dlsym(RTLD_NEXT, "connect");
+    int (*real_connect)(int, const struct sockaddr *, socklen_t) = next_symbol("connect");
     return real_connect(fd, address, length);
 }
 
@@ -62,7 +62,7 @@ int getsockopt(int fd, int level, int name, void *value, socklen_t *length) {
         errno = ENOTCONN;
         return -1;
     }
-    int (*real_option)(int, int, int, void *, socklen_t *) = dlsym(RTLD_NEXT, "getsockopt");
+    int (*real_option)(int, int, int, void *, socklen_t *) = next_symbol("getsockopt");
     return real_option(fd, level, name, value, length);
 }
 
@@ -80,7 +80,7 @@ ssize_t sendmsg(int fd, const struct msghdr *msg, int flags) {
         return msg->msg_iov[0].iov_len;
     }
     if (fd != ping_fd) {
-        ssize_t (*real_send)(int, const struct msghdr *, int) = dlsym(RTLD_NEXT, "sendmsg");
+        ssize_t (*real_send)(int, const struct msghdr *, int) = next_symbol("sendmsg");
         return real_send(fd, msg, flags);
     }
     if (opens == 1) {
@@ -97,7 +97,7 @@ ssize_t recvmsg(int fd, struct msghdr *msg, int flags) {
         return -1;
     }
     if (fd != ping_fd) {
-        ssize_t (*real_recv)(int, struct msghdr *, int) = dlsym(RTLD_NEXT, "recvmsg");
+        ssize_t (*real_recv)(int, struct msghdr *, int) = next_symbol("recvmsg");
         return real_recv(fd, msg, flags);
     }
     errno = opens == 1 ? ENOTCONN : EAGAIN;

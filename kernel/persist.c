@@ -15,6 +15,8 @@
 #include "irq_user.h"
 #include "time_user.h"
 
+extern long kotux_image_offset;
+extern char kotux_image_note[];
 extern int kotux_requested(void);
 extern int kotux_capture(void);
 extern int kotux_after_sync(void);
@@ -110,6 +112,8 @@ static int checkpoint_loop(void *unused)
 
 static int __init start_checkpoint(void)
 {
+	/* Zero if the host had no room at the fixed address. */
+	pr_info("Kotux image offset %#lx%s\n", kotux_image_offset, kotux_image_note);
 	return PTR_ERR_OR_ZERO(kthread_run(checkpoint_loop, NULL, "checkpoint"));
 }
 late_initcall(start_checkpoint);

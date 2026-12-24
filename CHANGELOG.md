@@ -2,10 +2,14 @@
 
 ## 1.1.0-dev · Unreleased
 
+- Fix crashes and stuck timers after restoring a guest in a new process. The
+  kernel image had a different address there, and the restore also changed
+  numbers that looked like its old addresses. The kernel now runs at the same
+  address in every process, so nothing has to be changed.
 - Copy the changed pages in a save instead of cloning live guest RAM. The
   clones broke its file into ever smaller pieces, so pauses took longer with
-  use until the guest was booted again. Only the first save after a boot or
-  restore, suspends and very large changes still clone.
+  use until the guest was booted again. Only the first save after a boot,
+  suspends and very large changes still clone.
 - Flush the disk, and RAM if it will be cloned, before pausing guest CPUs. The
   pause only waits for what changed since then.
 - Flush guest RAM in the background, also with automatic saves off. iPadOS keeps

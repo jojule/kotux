@@ -65,6 +65,16 @@ editing a manifest. Local edits to a Git checkout mark the commit dirty. Keep th
 `LinuxKernel.appex.dSYM` in the parent directory with the private build
 records. See [embedding](embedding.md) for signing and installation.
 
+The kernel runs at a [fixed address](checkpoints.md), in a second mapping of its
+image. A crash report therefore shows its frames without a name. Pass the start
+of that mapping to `atos`: `0x200000000000` on a Mac and in the Simulator,
+`0x7400000000` on an iPad. Any address of it in the report tells which one.
+
+```sh
+atos -o .build/device/LinuxKernel.appex.dSYM/Contents/Resources/DWARF/LinuxKernel \
+  -l 0x7400000000 ADDRESS
+```
+
 To test the installer, build both variants for the same SDK from a clean
 checkout. Run `python3 -B tests/extension.py device` after building
 `device` and `device-verify`, or use `ios` for the simulator pair.
@@ -243,7 +253,8 @@ This checks the original process IDs and HTTP responses, then removes the
 containers. Halt the guest cleanly after the check. The older kernel crashed
 during fresh-process resume with three or more containers, even without a
 large memory workload. Run this test alongside the regular interface tests
-when changing checkpoint relocation or per-CPU allocation.
+when changing the fixed image address, checkpoint relocation or per-CPU
+allocation.
 
 ## Check page tables with more than 4 GiB of guest memory
 

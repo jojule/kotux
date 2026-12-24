@@ -29,7 +29,7 @@ cc=(clang -target "$target" -isysroot "$(xcrun --sdk "$sdk" --show-sdk-path)" -O
 "${cc[@]}" -Iinclude -c client/Client.c -o "$dest/Client.o"
 /usr/bin/libtool -static -o "$dest/libKotuxClient.a" "$dest/Client.o"
 objs=()
-for src in service/{runtime,resources,checkpoint,network,terminal,files,server,adapter}.c; do
+for src in service/{runtime,resources,checkpoint,network,terminal,files,server,adapter,image}.c; do
     obj=$dest/$(basename "$src" .c).o
     "${cc[@]}" ${tracking[@]+"${tracking[@]}"} -Iservice -Iinclude/kotux -I"$kernel/arch/ish/include" -c "$src" -o "$obj"
     objs+=("$obj")

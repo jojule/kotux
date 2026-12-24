@@ -3,6 +3,7 @@
 // loaded until its local authentication tag and all data hashes validate.
 #include "Operations.h"
 #include "checkpoint.h"
+#include "image.h"
 #include <CommonCrypto/CommonDigest.h>
 #include <CommonCrypto/CommonHMAC.h>
 #include <TargetConditionals.h>
@@ -961,6 +962,9 @@ int machine_prepare(const char *disk, const char *key, bool *resume, long *delta
     atomic_store(&lastError, 0);
     struct record *r = store.last;
     *resume = r != NULL;
+#if !TARGET_OS_VISION
+    if (!kotux_image_offset) note("no room at the fixed image address,", 0, 0);
+#endif
     if (r) {
         *delta = store.base - r->base;
         // Only kernel pages with image references need writes. All other

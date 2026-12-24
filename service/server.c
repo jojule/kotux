@@ -2,6 +2,7 @@
 #include "Protocol.h"
 #include "Service.h"
 #include "checkpoint.h"
+#include "image.h"
 #include <TargetConditionals.h>
 #include <stdlib.h>
 #include <pthread.h>
@@ -170,7 +171,7 @@ static bool dispatch(struct message *m, int fds[2]) {
     return header(connection, &reply, true, NULL) && transfer_bytes(connection, &body, bytes, true);
 }
 
-void machine_serve(int fd) {
+static void serve(int fd) {
     connection = fd;
     configure_socket(fd);
 #if !TARGET_OS_VISION
@@ -187,4 +188,10 @@ void machine_serve(int fd) {
 #else
     _exit(0);
 #endif
+}
+
+// Every thread of the kernel starts from here, so all of them run at the
+// fixed address.
+void machine_serve(int fd) {
+    ((void (*)(int))machine_image(serve))(fd);
 }
