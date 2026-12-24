@@ -628,6 +628,7 @@ static void unfreeze(void) {
 }
 
 int machine_ram_fd(void) { return store.ram; }
+#include "repair.inc"
 #include "journal.inc"
 
 // Neither published recovery point uses this slot.
@@ -916,10 +917,26 @@ static int lock_machine(const char *disk, bool create) {
     return 0;
 }
 
+// A restore reads and checks the whole disk image. Repair a fragmented one
+// before that and check the copy. Go back to the original if it fails.
+static int load_repaired(int slot, const char *spare) {
+    char file[PATH_MAX];
+    path(file, slot, "ext4");
+    const bool repaired = !repair_disk(file, spare) && !renamex_np(spare, file, RENAME_SWAP);
+    int rc = load(slot, &store.last, true);
+    if (rc && repaired) rc = renamex_np(spare, file, RENAME_SWAP) || load(slot, &store.last, true) ? -1 : 0;
+    int error = errno;
+    unlink(spare);
+    errno = error;
+    return rc;
+}
+
 static int prepare_files(const char *disk, const char *key) {
     if (lock_machine(disk, true)) return -1;
-    char file[PATH_MAX];
+    char file[PATH_MAX], spare[PATH_MAX];
     struct stat s;
+    path(spare, -1, "repair.ext4"); // an interrupted repair can leave it
+    if (unlink(spare) && errno != ENOENT) return -1;
     CC_SHA256(key, (CC_LONG)strlen(key), store.identity);
     struct marker m;
     if (marker(&m, false)) {
@@ -928,9 +945,9 @@ static int prepare_files(const char *disk, const char *key) {
     }
     if (m.current) {
         int slot = m.current;
-        if (load(slot, &store.last, true)) {
+        if (load_repaired(slot, spare)) {
             if (errno != EBADMSG && errno != ENOENT) return -1;
-            if (!m.fallback || load(m.fallback, &store.last, true)) return -1;
+            if (!m.fallback || load_repaired(m.fallback, spare)) return -1;
             slot = m.fallback;
             note("integrity failure, using previous", store.last->generation, 0);
         }
@@ -958,7 +975,16 @@ static int prepare_files(const char *disk, const char *key) {
         path(file, -1, "previous.ext4");
         if (unlink(file) && errno != ENOENT) return -1;
         if (clonefile(src, file, 0)) return -1;
-    } else strcpy(file, disk);
+    } else {
+        // Lock the image, as nobody may still use it when it is replaced.
+        int old = open(disk, O_RDWR | O_NOFOLLOW);
+        if (old < 0) return -1;
+        int error = exclusive(old) || (!repair_disk(disk, spare) && rename(spare, disk)) ? errno : 0;
+        close(old);
+        if (error) return fail(error);
+        unlink(spare);
+        strcpy(file, disk);
+    }
     kotux_disk_fd = open(file, O_RDWR | O_NOFOLLOW);
     if (kotux_disk_fd < 0 || exclusive(kotux_disk_fd)) return -1;
     if (fstat(kotux_disk_fd, &s) || !S_ISREG(s.st_mode)) return fail(EINVAL);

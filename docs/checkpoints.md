@@ -205,6 +205,23 @@ With `KOTUX_AUDIT` set, the fault test executable compares the live disk
 with the recorded hashes before it reuses an image, and then prints
 `audit unchanged disk`.
 
+Every clone makes APFS move the blocks that the guest writes next. The image
+breaks into more pieces with each save and stays that way across boots. The
+block map grows with it, and while APFS copies it, all reads and writes of the
+live disk wait: about 0.2 s with 5000 pieces and 2 s with 130000. An image with
+20000 pieces or more is therefore written out again when a machine starts, if
+free space is at least four times its size. Breaks at holes don't count, since a
+copy would keep them.
+
+A cold boot copies the disk, flushes the copy and renames it over the original.
+The copy gets the same file protection class. If that fails, the original stays.
+A restore does this with the disk image of the snapshot before it checks it. If
+the check fails, it goes back to the original and checks that. The attribute
+`org.kotux.pieces` on the image notes the number of pieces, before each attempt
+and after a successful one. After that, or after three failures, the next
+attempt waits until the number has doubled. So fragmented free space, or a
+system that ends a slow start, can't cause a copy at every start.
+
 ### Restoring block I/O state
 
 Linux bio vector counts and reference counts are individually zero-extended
