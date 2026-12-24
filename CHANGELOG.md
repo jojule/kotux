@@ -1,7 +1,10 @@
 # Changes
 
-## 1.1.0-dev · Unreleased
+## [1.0.6](https://github.com/jojule/kotux/releases/tag/v1.0.6) · 2026-12-23
 
+- Flush guest RAM from a host thread of its own. The flush used to stop while
+  Linux wrote out its files before a save. With a limit like an iPad's, a guest
+  under heavy load on a Mac could then wait for storage for over a minute.
 - Deliver pending interrupts in `cond_resched()` too, so that a long loop in
   the kernel does not delay timers and other CPUs.
 - Use single host instructions for Linux's atomic operations, acquire and
