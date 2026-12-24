@@ -71,8 +71,15 @@ In Apple's public source the list has 2039 entries on devices with less than
 8 GB, so 510 MiB of new or changed guest RAM could stop the guest for seconds.
 Only `fsync` empties the list. While the guest is busy, a host thread therefore
 flushes RAM up to ten times a second, also with automatic saves off. Each flush
-only writes pages that were first written to since the last cut or flush. A
-periodic save waits for a running flush to finish.
+only writes pages that were first written to since the last cut or flush.
+
+This thread must not depend on Linux. A vCPU that waits for a full list also
+holds up the Linux threads and timers on it. And before a cut Linux writes out
+its files, which takes much longer with a full list. Only the pause of a save
+stops the thread, after a running flush has finished or two seconds have passed.
+`fsync` can miss a page that is written to while it runs. Such a page is no
+longer in the list and reaches storage with the next `msync`, at the latest in a
+suspend.
 
 Outgoing TCP connections do not outlive the kernel process. After a restore
 in a new process, the next packet that the guest sends on an old connection

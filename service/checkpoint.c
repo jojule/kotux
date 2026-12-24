@@ -87,7 +87,6 @@ static struct {
     bool failed;             // the last save did, so don't build on the one before
     uint64_t rewrite;        // when a base may next be written out in full
     int sync_error; // from flushing files before the pause
-    uint64_t cpu_time; // of this process at the last look
     uint64_t last_cut, deadline, activity;
     unsigned idle;
 } store = { .lock = -1, .ram = -1 };
@@ -115,7 +114,6 @@ static pthread_mutex_t sleeping = PTHREAD_MUTEX_INITIALIZER;
 static atomic_uint_fast64_t committed, saved_at, changed, duration, pause_ms, clock_offset;
 static atomic_uint_fast64_t last_poll, last_wake;
 static atomic_bool pressure, ready, input_pending;
-static atomic_bool flushing;
 #define SECOND 1000000000ULL
 
 #include "interactive.h"
@@ -1033,9 +1031,78 @@ int machine_prepare(const char *disk, const char *key, bool *resume, long *delta
     }
     return tracker_start(r, r && *delta);
 }
+
+// For each mapped file, the OS lists the 256 KiB areas that were written to.
+// Once the list is full, a write to another area waits until older ones are in
+// storage, which can stop a vCPU for seconds. On an iPad with less than 8 GB
+// 510 MiB fill the list. Only fsync empties it, msync doesn't. Ordinary saves
+// don't flush RAM, and with automatic saves off nothing else does. An fsync
+// writes a page only once until the next cut, so do it all the time. A page
+// that can't be written stays in memory, and the next flush tries again.
+//
+// Linux must not be needed for this. A vCPU that waits for the list also holds
+// up the threads and timers on it. And before a cut Linux writes out its files,
+// which takes much longer with a full list.
+static struct {
+    pthread_mutex_t lock;
+    pthread_cond_t changed;
+    pthread_t thread;
+    bool started, held, running;
+    uint64_t cpu_time; // of this process at the last look
+} flusher = {.lock = PTHREAD_MUTEX_INITIALIZER, .changed = PTHREAD_COND_INITIALIZER};
+
+static void *flush_ram(void *unused) {
+    (void)unused;
+    const struct timespec interval = {.tv_nsec = SECOND / 10};
+    pthread_mutex_lock(&flusher.lock);
+    while (flusher.started) {
+        if (flusher.held) pthread_cond_wait(&flusher.changed, &flusher.lock);
+        else pthread_cond_timedwait_relative_np(&flusher.changed, &flusher.lock, &interval);
+        if (!flusher.started || flusher.held) continue;
+        const uint64_t cpu_time = clock_gettime_nsec_np(CLOCK_PROCESS_CPUTIME_ID);
+        const bool busy = cpu_time - flusher.cpu_time >= SECOND / 200;
+        flusher.cpu_time = cpu_time;
+        // Leave storage alone during a call, as automatic saves do.
+        if (!busy || machine_audio_duplex(RAW_NOW())) continue;
+        flusher.running = true;
+        pthread_mutex_unlock(&flusher.lock);
+        (void)fsync(store.ram);
+        pthread_mutex_lock(&flusher.lock);
+        flusher.running = false;
+        pthread_cond_broadcast(&flusher.changed);
+    }
+    pthread_mutex_unlock(&flusher.lock);
+    return NULL;
+}
+static void start_flusher(void) {
+    pthread_mutex_lock(&flusher.lock);
+    flusher.held = false;
+    if (!flusher.started) flusher.started = !pthread_create(&flusher.thread, NULL, flush_ram, NULL);
+    pthread_mutex_unlock(&flusher.lock);
+}
+static void stop_flusher(void) {
+    pthread_mutex_lock(&flusher.lock);
+    const bool started = flusher.started;
+    flusher.started = false;
+    pthread_cond_broadcast(&flusher.changed);
+    pthread_mutex_unlock(&flusher.lock);
+    if (started) pthread_join(flusher.thread, NULL);
+}
+// A flush in progress would slow down the pause of a save. Let it finish, but
+// don't wait forever when storage is slow.
+static void hold_flusher(bool hold) {
+    const uint64_t limit = RAW_NOW() + 2 * SECOND;
+    const struct timespec interval = {.tv_nsec = SECOND / 10};
+    pthread_mutex_lock(&flusher.lock);
+    flusher.held = hold;
+    if (!hold) pthread_cond_broadcast(&flusher.changed);
+    while (hold && flusher.running && RAW_NOW() < limit)
+        pthread_cond_timedwait_relative_np(&flusher.changed, &flusher.lock, &interval);
+    pthread_mutex_unlock(&flusher.lock);
+}
+
 void machine_release(void) {
-    // Linux has stopped, so no other flush will start. Let the last one finish.
-    for (unsigned i = 0; i < 2000 && atomic_load(&flushing); i++) usleep(1000);
+    stop_flusher();
     tracker_stop();
     if (kotux_ram && kotux_ram != MAP_FAILED) munmap(kotux_ram, kotux_ram_bytes());
     kotux_ram = NULL;
@@ -1153,9 +1220,11 @@ void machine_started(void) {
     last_poll = RAW_NOW();
     reset_schedule();
     atomic_store(&ready, true);
+    start_flusher();
 }
 int machine_halted(void) {
     atomic_store(&ready, false);
+    hold_flusher(true);
     // No writer may publish an older snapshot after we retire the marker.
     pthread_mutex_lock(&transaction);
     struct marker m = {0};
@@ -1204,32 +1273,6 @@ uint64_t kotux_check_guest(void) {
     }
     return (now - poll) / 1000000;
 }
-// For each mapped file, the OS lists the 256 KiB areas that were written to.
-// Once the list is full, a write to another area waits until older ones are in
-// storage, which can stop the guest for seconds. On an iPad with less than 8 GB
-// 510 MiB fill the list. Only fsync empties it, msync doesn't. Ordinary saves
-// don't flush RAM, and with automatic saves off nothing else does. An fsync
-// writes a page only once until the next cut, so do it all the time. A page
-// that can't be written stays in memory, and the next flush tries again.
-static void *flush_ram(void *unused) {
-    (void)unused;
-    (void)fsync(store.ram);
-    atomic_store(&flushing, false);
-    return NULL;
-}
-static void keep_flushed(uint64_t now) {
-    // Leave storage alone during a call, as automatic saves do.
-    if (machine_audio_duplex(now)) return;
-    const uint64_t cpu_time = clock_gettime_nsec_np(CLOCK_PROCESS_CPUTIME_ID);
-    const bool busy = cpu_time - store.cpu_time >= SECOND / 200;
-    store.cpu_time = cpu_time;
-    if (!busy || atomic_exchange(&flushing, true)) return;
-    // Storage can take its time. Don't let Linux wait for it.
-    pthread_t thread;
-    if (pthread_create(&thread, NULL, flush_ram, NULL)) atomic_store(&flushing, false);
-    else pthread_detach(thread);
-}
-
 static int save_due(uint64_t now, bool active, bool deferred) {
     if (kotux_state == 3) return 0;
     can_recheck = false;
@@ -1283,10 +1326,7 @@ int kotux_requested(void) {
     // Look at the work of every poll, also of those that can't start a save.
     const bool active = input_pending || cpu_active();
     const bool deferred = burst_save_deferred(&burst, now, store.last_cut, machine_instructions(), active);
-    // A periodic save waits for a flush, which would slow down its pause.
-    if ((request || !atomic_load(&flushing)) && save_due(now, active, deferred)) return 1;
-    keep_flushed(now);
-    return 0;
+    return save_due(now, active, deferred);
 }
 
 // Still on the Linux thread, before stop_machine and before claiming a
@@ -1306,6 +1346,7 @@ int kotux_after_sync(void) {
     if (!pressure && !(copies_ram() && prepare_ram()) && !store.sync_error &&
         (msync(kotux_ram, kotux_ram_bytes(), MS_SYNC) || fsync(store.ram)))
         store.sync_error = errno;
+    hold_flusher(true);
     record_phase(KOTUX_PARK, 0);
     return 1;
 }
@@ -1338,6 +1379,7 @@ int kotux_capture(void) {
     while (!error && !released) pthread_cond_wait(&staged, &staging);
     pthread_mutex_unlock(&staging);
     if (!error && job.background) {
+        hold_flusher(false);
         pthread_detach(writer);
         pthread_mutex_unlock(&irq);
         // A later suspend or session deadline requires a fresh cut: the
@@ -1371,6 +1413,7 @@ int kotux_capture(void) {
         kotux_clock_resume(then);
         pthread_mutex_unlock(&sleeping);
     }
+    hold_flusher(false);
     last_poll = RAW_NOW();
     if (pause) reset_schedule();
     else schedule_after(start, last_poll, lastError);
