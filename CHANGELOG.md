@@ -11,6 +11,10 @@
 - Repeat the page fault when another thread takes the page away before a system
   call has copied to or from it. A fork at that moment made the call stop
   halfway or fail with `EFAULT`.
+- Write only the used part of a signal frame. The kernel cleared all 4.7 KB.
+  Linux does not touch the reserved part just below the old stack pointer.
+  libffi 3.4 has the arguments of a call there for two instructions, so a
+  signal at that moment made Python call a function with zeros.
 
 Machine ABI 1.0 and checkpoint format 7 are unchanged. Restoring a suspended
 guest still requires the executable that saved it.

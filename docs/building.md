@@ -192,6 +192,19 @@ For the last 20 seconds three threads copy to and from memory while another
 thread forks or drops the pages. Every copy has to be complete. Use at least
 four vCPUs. An overloaded Mac makes the race more likely.
 
+## Check the signal frame
+
+Compile [signal-frame.c](../tests/signal-frame.c) in an ARM64 guest and run it
+as an ordinary user.
+
+```sh
+cc -O2 -Wall -Wextra -Werror signal-frame.c -o signal-frame
+./signal-frame
+```
+
+It takes a signal on a stack with a known pattern and checks which bytes the
+kernel changed. Require the PASS line. Linux on ARM64 passes too.
+
 ## Check concurrent receive integrity
 
 Use Node.js on the Mac and in a disposable guest with at least two vCPUs.

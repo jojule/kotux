@@ -1091,7 +1091,7 @@ diff --git a/arch/ish/kernel/signal.c b/arch/ish/kernel/signal.c
 index 1c6fb6c90..7e40ebee6 100644
 --- a/arch/ish/kernel/signal.c
 +++ b/arch/ish/kernel/signal.c
-@@ -1,108 +1,104 @@
+@@ -1,108 +1,109 @@
 -#include <linux/compat.h>
 +// SPDX-License-Identifier: GPL-2.0
  #include <linux/mm.h>
@@ -1202,7 +1202,12 @@ index 1c6fb6c90..7e40ebee6 100644
 +	unsigned long sp = sigsp(r->sp, k);
 +	struct frame __user *f = (void __user *)round_down(sp - sizeof(*f), 16);
 +	struct fp_record __user *fp = (void __user *)f->records;
-+	if (clear_user(f, sizeof(*f)) ||
++	/*
++	 * Clear only what is in use and the end mark. Like Linux, leave the rest of
++	 * the reserved area alone. It lies just below the old stack pointer, and
++	 * libffi has live data there for two instructions.
++	 */
++	if (clear_user(f, offsetof(struct frame, records) + sizeof(*fp) + 16) ||
 +	    copy_siginfo_to_user(&f->info, &k->info) ||
 +	    __save_altstack(&f->stack, r->sp) ||
 +	    copy_to_user(&f->mask, sigmask_to_save(), sizeof(sigset_t)) ||
