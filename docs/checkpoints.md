@@ -44,11 +44,14 @@ and those pages. A pause copies at most a quarter of guest RAM. It clones
 - after a failed save, because the previous generation may be damaged
 - for a suspend or under memory pressure, which synchronize RAM in any case
 
-Once 20 seconds have passed without another clone, the next base built from
-changed pages is written out in full. The guest then overwrites its file in
-place again. This happens at most once a minute and only if at least 1 GiB
-stays free. A restore whose base averages less than 128 KiB per extent writes a
-new `working.ram` instead of a clone.
+A base that shares extents with `working.ram` is written out again in full once
+the guest is quiet and no other clone has followed for 20 seconds. The guest
+then overwrites its file in place again. This happens at most once a minute and
+only if at least 1 GiB stays free. It reads and writes all of guest RAM, so it
+never runs while the guest is busy. All files of a save bypass the page cache.
+In a busy guest they took up more of it than guest RAM. A restore whose
+base averages less than 128 KiB per extent writes a new `working.ram` instead of
+a clone.
 
 Nothing in the pause should wait for storage or for memory. Before parking the
 vCPUs, the service reads back changed pages that the OS has dropped and claims

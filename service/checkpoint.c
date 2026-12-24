@@ -276,6 +276,9 @@ static int full_io(int fd, void *bytes, size_t size, off_t offset, bool writing)
     }
     return 0;
 }
+// Each save reads and writes hundreds of MB of its files once. In the page cache
+// they would push out guest RAM, which the guest then has to read back.
+static void uncached(int fd) { (void)fcntl(fd, F_NOCACHE, 1); }
 static int exact(const char *path, size_t length) {
     int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
     if (fd < 0) return -1;
@@ -284,6 +287,7 @@ static int exact(const char *path, size_t length) {
         close(fd);
         return fail(EBADMSG);
     }
+    uncached(fd);
     return fd;
 }
 static int write_file(const char *path, void *p, size_t n, bool sign) {

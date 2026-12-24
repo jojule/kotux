@@ -49,6 +49,7 @@ static int copy_slot(int from, const char *to, size_t size) {
     if (!buf || (unlink(to) && errno != ENOENT)) goto done;
     out = open(to, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
     if (out < 0 || ftruncate(out, size)) goto done;
+    uncached(out);
     for (off_t at = 0; at < (off_t)size;) {
         at = lseek(in, at, SEEK_DATA);
         if (at < 0 && errno == ENXIO) break;
@@ -215,6 +216,7 @@ static int append_frame(int slot, struct record *r, const struct cut *cut, unsig
     } else if (unlink(file) && errno != ENOENT) return -1;
     fd = open(file, O_WRONLY | O_NOFOLLOW | (last->frames ? 0 : O_CREAT | O_EXCL), 0600);
     if (fd < 0) return -1;
+    uncached(fd);
     rc = stream_frame(cut, fd, offset, r, frame) || inject("journal") || durable(fd);
     close(fd);
     return rc ? -1 : 0;
@@ -293,13 +295,14 @@ static int materialize(int slot, const struct record *r, const char *to) {
 // generation and the packed pages. If that one still shares extents with
 // working.ram, as after a clone, write the new base out in full. The guest
 // then overwrites its file in place again instead of scattering it. This can
-// write all of guest RAM. Wait until 20 seconds have passed without another
-// clone, and a minute since the last time.
+// write all of guest RAM, so wait until the guest is quiet: a busy one soon
+// needs another clone, which makes the copy worthless. Also wait until 20 seconds
+// have passed without another clone, and a minute since the last time.
 static int write_base(int slot, struct record *r, const struct cut *cut, bool *shared) {
     char file[PATH_MAX];
     path(file, slot, "ram");
     const uint64_t now = RAW_NOW();
-    bool copy = *shared && now >= store.rewrite;
+    bool copy = *shared && store.idle > 4 && now >= store.rewrite;
 #ifdef KOTUX_TESTING
     if (getenv("KOTUX_REWRITE")) copy = *shared;
 #endif
@@ -308,6 +311,7 @@ static int write_base(int slot, struct record *r, const struct cut *cut, bool *s
     else if (replay(store.slot, store.last, file, false)) return -1;
     int fd = open(file, O_WRONLY | O_NOFOLLOW);
     if (fd < 0) return -1;
+    uncached(fd);
     unsigned char *buf = malloc(BLOCK);
     int rc = buf ? 0 : -1;
     const unsigned pages = ram_bytes(r) / PAGE;
