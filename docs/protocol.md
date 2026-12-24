@@ -126,6 +126,8 @@ Apply these rules for every access, including instruction fetches and atomics.
   and suspended guests still require the matching service executable.
   Clients without this offer must continue to discard all grants on any
   epoch change.
+- Never cache a refusal (`UINT64_MAX`). Ask again on the next access. Linux does
+  not advance the epoch of the other vCPUs when a page becomes present.
 - Exchange guest addresses and offsets. Keep host pointers, callbacks and
   Linux data structures out of protocol messages. The vCPU must treat Linux
   page tables and other kernel storage as opaque.

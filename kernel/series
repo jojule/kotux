@@ -30,5 +30,6 @@ image.patch
 relocation.patch
 resched.patch
 barriers.patch
+fault-flush.patch
 boot-sector.patch
 stack-walk.patch

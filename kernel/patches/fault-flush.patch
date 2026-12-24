@@ -1,0 +1,27 @@
+Kotux changes on 2026-12-23
+Let a fault that makes a page present invalidate this CPU alone. lts.patch uses it.
+
+--- a/arch/ish/include/asm/tlbflush.h
++++ b/arch/ish/include/asm/tlbflush.h
+@@ -6,5 +6,6 @@
+ void flush_tlb_mm(struct mm_struct *mm);
+ void flush_tlb_range(struct vm_area_struct *vma, unsigned long start, unsigned long end);
+ void flush_tlb_page(struct vm_area_struct *vma, unsigned long address);
++void local_flush_tlb_range(struct vm_area_struct *vma, unsigned long start, unsigned long end);
+ 
+ #endif
+--- a/arch/ish/mm/tlb.c
++++ b/arch/ish/mm/tlb.c
+@@ -31,3 +31,12 @@
+ {
+ 	flush_tlb_range(vma, address, address + 1);
+ }
++
++/* For a PTE that became present or gained access. The client never caches a
++ * miss, and removing or narrowing access still uses the broadcast above. */
++void local_flush_tlb_range(struct vm_area_struct *vma, unsigned long start, unsigned long end)
++{
++	preempt_disable();
++	emu_flush_tlb_local(&vma->vm_mm->context.emu_mm, start, end);
++	preempt_enable();
++}

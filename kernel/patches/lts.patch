@@ -254,7 +254,7 @@ See AUTHORS for the Mach-O, linker and IPv4 listener adaptations.
 +#define pte_swp_exclusive(x) (pte_val(x) & 0x40)
 +#define pte_swp_mkexclusive(x) __pte(pte_val(x) | 0x40)
 +#define pte_swp_clear_exclusive(x) __pte(pte_val(x) & ~0x40UL)
-+#define update_mmu_cache_range(vmf,vma,addr,ptep,nr) flush_tlb_range(vma,addr,(addr) + (nr) * PAGE_SIZE)
++#define update_mmu_cache_range(vmf,vma,addr,ptep,nr) local_flush_tlb_range(vma,addr,(addr) + (nr) * PAGE_SIZE)
  
  #define pte_ERROR(e) \
  	printk("%s:%d: bad pte %08lx.\n", __FILE__, __LINE__, pte_val(e))
@@ -272,7 +272,8 @@ See AUTHORS for the Mach-O, linker and IPv4 listener adaptations.
  #define __pte_to_swp_entry(pte)		((swp_entry_t) { pte_val(pte) })
  
 -// TODO! maybe don't
- #define update_mmu_cache(vma, addr, ptep) flush_tlb_page(vma, addr)
+-#define update_mmu_cache(vma, addr, ptep) flush_tlb_page(vma, addr)
++#define update_mmu_cache(vma, addr, ptep) local_flush_tlb_range(vma, addr, (addr) + 1)
  
  #endif
 --- a/arch/ish/include/asm/processor.h

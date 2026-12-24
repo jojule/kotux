@@ -158,6 +158,24 @@ consume measurable system time, and a one-second sleep should use less
 than 100 ms of CPU. Repeat for each execution engine. Compare the split
 over several runs because individual ticks can vary.
 
+## Check page faults on several CPUs
+
+When a fault makes a missing page present, only the translation of the CPU that took
+it is invalidated. Another CPU must still see every page that replaces one it has
+read. Compile [fault-flush.c](../tests/fault-flush.c) in an ARM64 guest with at least
+three vCPUs and run it as an ordinary user.
+
+```sh
+cc -O2 -Wall -Wextra -Werror -pthread fault-flush.c -o fault-flush
+./fault-flush 40
+```
+
+For 40 seconds, three threads read pages that another thread then replaces: pages
+shared with a child, the same after two calls of `mprotect()`, and the zero page after
+`madvise(MADV_DONTNEED)`. The child checks that it kept the old pages. In the second
+case it also protects its pages and checks that it can't write to them any more.
+Require the PASS line with no stale reads.
+
 ## Check interrupt delivery
 
 This port polls for interrupts, so a long loop in the kernel can delay
