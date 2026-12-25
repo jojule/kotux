@@ -106,10 +106,10 @@ toolchains. Build paths must be usable by Kbuild, including no spaces.
 
 ## Check an actual boot
 
-Use a halted, disposable, sparse ext4 file on APFS with /bin/bash and its
-ARM64 loader. Use a whole filesystem without a partition table, 2–32 GiB,
-a multiple of 1 MiB. Keep the directory writable and allow room for clones.
-The test clones the file before opening it.
+Use a halted, disposable, sparse ext4 file on APFS with /bin/bash, its ARM64
+loader and the directories /proc and /dev. Use a whole filesystem without a
+partition table, 2–32 GiB, a multiple of 1 MiB. Keep the directory writable and allow room for clones.
+The tests clone the file before opening it.
 
 ```sh
 scripts/test.sh /absolute/path/to/test.ext4
@@ -120,6 +120,16 @@ offer, then requests execute access to the initial PC. It can return a page
 fault to Linux and retry. It prints the first instruction and closes the
 connection. Running guest commands, suspending and resuming require a
 virtual CPU. Do not use the probe on valuable data.
+
+Then [small-copies.c](../tests/small-copies.c) checks for a few seconds that
+another thread never sees half of a 2, 4 or 8-byte value that `pwrite()`,
+`pread()`, `/proc/self/mem` or `/dev/zero` writes, alone or at the end of a
+longer copy. It makes the system calls itself, so it does not need a virtual CPU
+either. Up to Kotux 1.0.9 it finds half-written values of 2 and 4 bytes. It
+leaves out `sendfile()`, `splice()`, `copy_file_range()` and the registered
+buffers of io_uring, where another thread can still see one: they copy with
+Linux's generic code, which calls macOS's `memcpy()`. A value can also be split
+if the copy doesn't start at a multiple of its size.
 
 ## Check atomic operations
 

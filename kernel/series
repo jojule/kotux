@@ -34,3 +34,4 @@ fault-flush.patch
 boot-sector.patch
 stack-walk.patch
 inflate.patch
+small-copies.patch

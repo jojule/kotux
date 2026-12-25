@@ -10,6 +10,10 @@
 - Keep connections to the SSH port that a client passes at the start when the time
   of a session is over. The relay used to end all of them if it noticed the
   deadline before the session was closed.
+- Copy aligned values of 2 and 4 bytes to and from programs at once, also at the end
+  of a longer copy. Another thread could see half of one, and crash if a `pwrite()`
+  changed code that it was running. `sendfile()` and similar calls that write to a
+  mapped file can still split such values.
 
 ## [1.0.9](https://github.com/jojule/kotux/releases/tag/v1.0.9) · 2026-12-24
 
