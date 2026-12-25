@@ -1,0 +1,247 @@
+Kotux changes on 2026-12-25
+Sleep in Linux while the host waits for storage, instead of holding up a CPU.
+
+--- a/arch/ish/drivers/ivd.c
++++ b/arch/ish/drivers/ivd.c
+@@ -1,8 +1,13 @@
+ /* IVD - iSH Virtual Disk */
+ #include <linux/init.h>
++#include <linux/interrupt.h>
++#include <linux/irq.h>
+ #include <linux/moduleparam.h>
+ #include <linux/blkdev.h>
++#include <linux/sizes.h>
++#include <linux/wait.h>
+ #include <user/fs.h>
++#include <user/irq.h>
+ 
+ struct ivd {
+ 	int fd;
+@@ -17,41 +22,173 @@
+ static char ivd_file[1024];
+ module_param_string(file0, ivd_file, sizeof(ivd_file), 0444);
+ 
++extern bool kotux_disk_ready(bool write);
++extern u64 kotux_disk_flush(void);
++extern int kotux_disk_flushed(u64 number);
++extern int kotux_disk_take(void);
++extern bool kotux_disk_add(int place, void *data, size_t size);
++extern void kotux_disk_start(int place, bool write, loff_t offset);
++extern int kotux_disk_result(int place);
++extern void kotux_disk_give_back(int place);
++extern void machine_disk_failed(void);
++extern void kotux_irq_lock(void);
++extern void kotux_irq_unlock(void);
++
++/* A host call that waits for storage holds up this CPU, and with it every task
++ * that has a timer or other work here. The host knows when that would happen.
++ * Sleep until it is over.
++ */
++static DECLARE_WAIT_QUEUE_HEAD(ivd_ready);
++static unsigned long ivd_sleepers;	/* CPUs that expect an interrupt */
++static unsigned long ivd_restores;
++
++/* Called by a host thread when something is ready. */
++void kotux_disk_wake(void)
++{
++	unsigned long cpus;
++	int cpu;
++
++	smp_mb();	/* Pairs with ivd_listen(). */
++	if (!READ_ONCE(ivd_sleepers))
++		return;
++	kotux_irq_lock();
++	cpus = xchg(&ivd_sleepers, 0);
++	for_each_set_bit(cpu, &cpus, NR_CPUS)
++		trigger_irq_on_cpu(DISK_IRQ, cpu);
++	kotux_irq_unlock();
++}
++
++static irqreturn_t ivd_irq(int irq, void *unused)
++{
++	wake_up_all(&ivd_ready);
++	return IRQ_HANDLED;
++}
++
++static bool ivd_listen(void)
++{
++	set_bit(smp_processor_id(), &ivd_sleepers);
++	smp_mb__after_atomic();	/* Pairs with kotux_disk_wake(). */
++	return true;
++}
++
++/* No interrupt comes from a host process that is gone. So look again now and
++ * then.
++ */
++#define ivd_wait(condition)						\
++	while (!(condition))						\
++		___wait_event(ivd_ready,				\
++			___wait_cond_timeout(ivd_listen() && (condition)), \
++			TASK_UNINTERRUPTIBLE, 0, HZ / 20,		\
++			__ret = io_schedule_timeout(__ret))
++
++/* The number of a flush means nothing after a restore. Everything written before
++ * the save is in storage then, but another flush does no harm.
++ */
++static int ivd_flushed(u64 number, unsigned long restores)
++{
++	if (restores != READ_ONCE(ivd_restores))
++		return -EAGAIN;
++	return kotux_disk_flushed(number);
++}
++
++/* The same goes for the place of a request that the host makes. */
++static int ivd_result(int place, unsigned long restores)
++{
++	if (restores != READ_ONCE(ivd_restores))
++		return -EAGAIN;
++	return kotux_disk_result(place);
++}
++
++static bool ivd_flush(void)
++{
++	unsigned long restores;
++	u64 number;
++	int state;
++
++	do {
++		restores = READ_ONCE(ivd_restores);
++		number = kotux_disk_flush();
++		ivd_wait(state = ivd_flushed(number, restores));
++	} while (state == -EAGAIN);
++	return state > 0;
++}
++
++/* Read or write up to 1 MB with one host call, from byte @done of the bio, and set
++ * how much that was. If it could take long, a host thread does it, and this task
++ * sleeps until it is over. After a restore nobody knows of it any more, and a cut
++ * leaves out what has not begun. Then all of it is done again, which does no harm.
++ *
++ * A restore into a kernel at another address corrects all old addresses in its
++ * memory, and some numbers look like one: byte offsets of the disk a little above
++ * 4 GiB, or two neighbours of 32 bits with a one in the upper half. So keep nothing
++ * but small 64-bit numbers on the stack during a sleep, and work out the rest anew.
++ */
++static bool ivd_request(struct bio *bio, unsigned long done, unsigned long *size)
++{
++	const bool write = op_is_write(bio_op(bio));
++	unsigned long restores;
++	int place, state;
++
++	do {
++		struct bvec_iter iter;
++
++		/* The answer is only valid until this task sleeps. */
++		ivd_wait(kotux_disk_ready(write));
++		restores = READ_ONCE(ivd_restores);
++		place = kotux_disk_take();
++		if (place < 0) {
++			/* Very many tasks use the disk. Let some of them finish. */
++			__set_current_state(TASK_UNINTERRUPTIBLE);
++			io_schedule_timeout(1);
++			state = -EAGAIN;
++			continue;
++		}
++		iter = bio->bi_iter;
++		bio_advance_iter(bio, &iter, done);
++		*size = 0;
++		while (iter.bi_size && *size < SZ_1M) {
++			struct bio_vec bvec = mp_bvec_iter_bvec(bio->bi_io_vec, iter);
++			unsigned int len = min_t(unsigned long, bvec.bv_len, SZ_1M - *size);
++
++			if (!kotux_disk_add(place, page_to_virt(bvec.bv_page) + bvec.bv_offset, len))
++				break;
++			*size += len;
++			bio_advance_iter_single(bio, &iter, len);
++		}
++		/* A piece can end within a sector, so iter.bi_sector is not enough. */
++		kotux_disk_start(place, write,
++				 ((loff_t)bio->bi_iter.bi_sector << SECTOR_SHIFT) + done);
++		ivd_wait((state = ivd_result(place, restores)));
++		if (state != -EAGAIN)
++			kotux_disk_give_back(place);
++	} while (state == -EAGAIN || state == 2);
++	return state == 1;
++}
++
+ static void ivd_submit_bio(struct bio *bio)
+ {
+-	struct ivd *ivd = bio->bi_bdev->bd_disk->private_data;
+-	struct bio_vec bvec;
+-	struct bvec_iter iter;
+-	size_t offset = bio->bi_iter.bi_sector << SECTOR_SHIFT;
++	unsigned long done, size;
++
+ 	if (bio_op(bio) == REQ_OP_FLUSH || bio->bi_opf & REQ_PREFLUSH) {
+-		if (host_fsync(ivd->fd, 0) < 0)
++		if (!ivd_flush())
+ 			bio->bi_status = BLK_STS_IOERR;
+ 	}
+-	bio_for_each_segment(bvec, bio, iter) {
+-		void *data = page_to_virt(bvec.bv_page) + bvec.bv_offset;
+-		unsigned size = bvec.bv_len;
+-		int err = 0;
+-		switch (bio_op(bio)) {
+-		case REQ_OP_READ:
+-			err = host_pread(ivd->fd, data, size, offset);
+-			break;
+-		case REQ_OP_WRITE:
+-			err = host_pwrite(ivd->fd, data, size, offset);
+-			break;
+-		default:
+-			bio->bi_status = BLK_STS_NOTSUPP;
+-			break;
+-		}
+-		if (err != size)
++	for (done = 0; done < bio->bi_iter.bi_size; done += size) {
++		size = bio->bi_iter.bi_size - done;
++		if ((bio_op(bio) != REQ_OP_READ && bio_op(bio) != REQ_OP_WRITE) ||
++		    !ivd_request(bio, done, &size)) {
++			/* Tell the host before this task can sleep. No save may
++			 * contain a failed request.
++			 */
++			machine_disk_failed();
+ 			bio->bi_status = BLK_STS_IOERR;
+-		offset += size;
++		}
++		/* A request can be large, and many can follow each other. */
++		cond_resched();
+ 	}
+-	if (bio->bi_opf & REQ_FUA && host_fsync(ivd->fd, 0) < 0)
++	/* The host itself notes a failed flush. */
++	if (bio->bi_opf & REQ_FUA && !ivd_flush())
+ 		bio->bi_status = BLK_STS_IOERR;
+-	if (bio->bi_status == BLK_STS_IOERR) {
+-		extern void machine_disk_failed(void);
+-		machine_disk_failed();
+-	}
+ 	bio_endio(bio);
+ }
+ 
+@@ -68,6 +205,10 @@
+ 	ivd_major = register_blkdev(0, "ivd");
+ 	if (ivd_major < 0)
+ 		return ivd_major;
++	irq_set_handler(DISK_IRQ, handle_percpu_irq);
++	err = request_irq(DISK_IRQ, ivd_irq, IRQF_PERCPU, "ivd", NULL);
++	if (err)
++		return err;
+ 
+ 	if (*ivd_file) {
+ 		ssize_t ivd_size;
+@@ -105,4 +246,5 @@
+ void kotux_disk_rebind(void)
+ {
+ 	ivd0.fd = kotux_disk_fd;
++	ivd_restores++;
+ }
+--- a/arch/ish/include/asm/irq.h
++++ b/arch/ish/include/asm/irq.h
+@@ -5,6 +5,7 @@
+ #define STDIN_IRQ 1
+ #define HOST_INET_IRQ 2
+ #define GOLP_IRQ 3
++#define DISK_IRQ 5
+ #define IPI_CALL_FUNC 8
+ #define IPI_RESCHEDULE 9
+ #define CALL_BLOCK_IRQ 10

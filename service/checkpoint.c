@@ -16,6 +16,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/mount.h>
+#include <sys/uio.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <pthread.h>
@@ -426,10 +427,12 @@ static int marker(struct marker *m, bool publish) {
     return 0;
 }
 
-// Called by synchronous IVD completion on any Linux CPU. Do not
-// publish a generation after a failed write, short transfer or barrier.
+// Called on any Linux CPU, and by the threads that use the disk for it. Do not
+// publish a generation after a failed read, write, short transfer or barrier.
 void machine_disk_failed(void) { store.disk_error = EIO; }
+static void count_written(size_t size);
 void machine_disk_write(uint64_t offset, size_t size) {
+    count_written(size);
     if (offset >= store.disk_bytes || !size || size > store.disk_bytes - offset) return;
     for (size_t i = offset / BLOCK; i <= (offset + size - 1) / BLOCK; i++)
         store.blocks[i] = 1;
@@ -632,6 +635,9 @@ static void unfreeze(void) {
 }
 
 int machine_ram_fd(void) { return store.ram; }
+static void finish_ram_flush(void);
+static bool storage_busy(void);
+#include "disk.inc"
 #include "repair.inc"
 #include "journal.inc"
 
@@ -652,10 +658,6 @@ static void discard_slot(int slot) {
     }
 }
 
-// APFS copies the block map of a cloned file when that file is next written.
-// For a large or fragmented disk this takes tens to hundreds of milliseconds
-// and the write waits. Keep that wait out of the guest.
-//
 // If the guest has not written to its disk since the last cut, the image of
 // that cut has the same contents. Clone it and leave the live disk alone,
 // unless a save has failed since. That image could be the reason.
@@ -675,22 +677,8 @@ static int clone_disk(const char *file, bool *live) {
     return clone_fd(kotux_disk_fd, file);
 }
 
-// Otherwise make APFS copy the map now, on the writer thread, by rewriting
-// the first sector with its own contents. Keep guest writes to it out.
-static pthread_mutex_t boot_sector = PTHREAD_MUTEX_INITIALIZER;
-void machine_boot_sector(bool hold) {
-    if (hold) pthread_mutex_lock(&boot_sector);
-    else pthread_mutex_unlock(&boot_sector);
-}
-static void unshare_disk(void) {
-    char sector[512];
-    machine_boot_sector(true);
-    if (pread(kotux_disk_fd, sector, sizeof sector, 0) == sizeof sector)
-        (void)pwrite(kotux_disk_fd, sector, sizeof sector, 0);
-    machine_boot_sector(false);
-}
-
 static int commit(bool background) {
+    finish_requests();
     if (store.disk_error) return fail(store.disk_error);
     // A flush in the pause may not report this again.
     if (store.sync_error) return fail(store.sync_error);
@@ -728,15 +716,19 @@ static int commit(bool background) {
     if (batch.cut.tracked) choose_candidates(r);
     if (capture_ram(slot, r, &batch) || inject("ram")) goto retry;
     record_phase(KOTUX_DISK_SYNC, 0);
+    finish_unsharing();
     if (fsync(kotux_disk_fd)) goto retry;
+    finish_flush();
+    if (store.disk_error) { errno = store.disk_error; goto retry; }
     path(file, slot, "ext4");
     record_phase(KOTUX_DISK_CLONE, 0);
     bool live;
     if (clone_disk(file, &live) || inject("disk")) goto retry;
     if (background) {
+        if (live) disk_state |= READ_ONLY;
         unfreeze();
-        if (live) unshare_disk();
-    }
+        if (live) unshare_clone(file);
+    } else if (live) disk_state |= SHARED;
 #ifdef KOTUX_TESTING
     // Hold the writer of an ordinary save or, with the vCPUs stopped, of a suspend.
     path(file, -1, background ? "test-hold" : "test-hold-suspend");
@@ -995,6 +987,7 @@ static int prepare_files(const char *disk, const char *key) {
     }
     kotux_disk_fd = open(file, O_RDWR | O_NOFOLLOW);
     if (kotux_disk_fd < 0 || exclusive(kotux_disk_fd)) return -1;
+    disk_state = SHARED;
     if (fstat(kotux_disk_fd, &s) || !S_ISREG(s.st_mode)) return fail(EINVAL);
     if (!store.last && s.st_size == TEMPLATE_SIZE) {
         if (grow_disk(kotux_disk_fd)) return -1;
@@ -1066,6 +1059,13 @@ int machine_prepare(const char *disk, const char *key, bool *resume, long *delta
     return tracker_start(r, r && *delta);
 }
 
+// Must the guest stop as soon as possible? Then nothing but a copy of the changed
+// pages helps before the pause. It flushes RAM in any case, and doing that before
+// as well only costs time.
+static bool urgent(void) {
+    return pressure || REQUEST_OP(request) >= SUSPEND;
+}
+
 // For each mapped file, the OS lists the 256 KiB areas that were written to.
 // Once the list is full, a write to another area waits until older ones are in
 // storage, which can stop a vCPU for seconds. On an iPad with less than 8 GB
@@ -1081,7 +1081,8 @@ static struct {
     pthread_mutex_t lock;
     pthread_cond_t changed;
     pthread_t thread;
-    bool started, held, running;
+    bool started, held;
+    atomic_bool running;
     uint64_t cpu_time; // of this process at the last look
 } flusher = {.lock = PTHREAD_MUTEX_INITIALIZER, .changed = PTHREAD_COND_INITIALIZER};
 
@@ -1095,6 +1096,11 @@ static void *flush_ram(void *unused) {
         if (!flusher.started || flusher.held) continue;
         const uint64_t cpu_time = clock_gettime_nsec_np(CLOCK_PROCESS_CPUTIME_ID);
         const bool busy = cpu_time - flusher.cpu_time >= SECOND / 200;
+        // While APFS copies the block map of the disk, a flush of RAM can't finish either,
+        // and a vCPU that writes to one of the pages being flushed waits for it. So look
+        // again later, unless the changes since the cut fill half of the smallest list.
+        // A save that has only copied its pages can leave some older ones in it.
+        if (busy && disk_state & (READ_ONLY | CLOSED) && changed_areas() < 1000) continue;
         flusher.cpu_time = cpu_time;
         // Leave storage alone during a call, as automatic saves do.
         if (!busy || machine_audio_duplex(RAW_NOW())) continue;
@@ -1130,33 +1136,35 @@ static void stop_flusher(void) {
     pthread_mutex_unlock(&flusher.lock);
     if (started) pthread_join(flusher.thread, NULL);
 }
-// A flush in progress would slow down the pause of a save. Let it finish, but
-// don't wait forever when storage is slow. Return whether it has.
-static bool hold_flusher(bool hold) {
+// Let a flush in progress finish, but don't wait forever when storage is slow. Return
+// whether it has. Call this with the lock held.
+static bool flusher_rests(bool also_if_urgent) {
     const uint64_t limit = RAW_NOW() + 2 * SECOND;
     const struct timespec interval = {.tv_nsec = SECOND / 10};
+    while (flusher.running && RAW_NOW() < limit && (also_if_urgent || !urgent()))
+        pthread_cond_timedwait_relative_np(&flusher.changed, &flusher.lock, &interval);
+    return !flusher.running;
+}
+// A flush in progress would slow down the pause of a save.
+static bool hold_flusher(bool hold) {
     pthread_mutex_lock(&flusher.lock);
     flusher.held = hold;
     if (!hold) pthread_cond_broadcast(&flusher.changed);
-    while (hold && flusher.running && RAW_NOW() < limit)
-        pthread_cond_timedwait_relative_np(&flusher.changed, &flusher.lock, &interval);
-    const bool idle = !flusher.running;
+    const bool idle = hold ? flusher_rests(true) : !flusher.running;
     pthread_mutex_unlock(&flusher.lock);
     return idle;
 }
-
-// Must the guest stop as soon as possible? Then nothing but a copy of the changed
-// pages helps before the pause. It flushes RAM in any case, and doing that before
-// as well only costs time.
-static bool urgent(void) {
-    return pressure || REQUEST_OP(request) >= SUSPEND;
+static void finish_ram_flush(void) {
+    pthread_mutex_lock(&flusher.lock);
+    (void)flusher_rests(false);
+    pthread_mutex_unlock(&flusher.lock);
 }
 
 // Do now, with the CPUs running, what the pause would wait for. This has a thread
 // of its own. A vCPU that waits for storage holds up every program with a timer or
 // other work on it, and the flusher has to go on in the meantime.
 static struct {
-    enum { NOTHING, RUNNING, READY } state;
+    enum { NOTHING, RUNNING, READY } _Atomic state;
     pthread_mutex_t lock;
     bool clone;       // The save can't copy RAM
     bool incomplete;  // The rest was left out for an urgent request
@@ -1251,8 +1259,15 @@ static void finish_preparation(void) {
     while (check_preparation() == RUNNING) usleep(10000);
 }
 
+// Does a save or the flush of guest RAM use storage now?
+static bool storage_busy(void) {
+    return kotux_state != 1 || preparation.state == RUNNING || flusher.running ||
+        disk_state & (READ_ONLY | CLOSED);
+}
+
 void machine_release(void) {
     finish_preparation();
+    machine_finish_disk();
     stop_flusher();
     tracker_stop();
     if (kotux_ram && kotux_ram != MAP_FAILED) munmap(kotux_ram, kotux_ram_bytes());
@@ -1384,6 +1399,8 @@ int machine_halted(void) {
     // No writer may publish an older snapshot after we retire the marker.
     pthread_mutex_lock(&transaction);
     struct marker m = {0};
+    finish_preparation(); // If its flush of the disk fails, the one below tries again.
+    machine_finish_disk();
     if (store.disk_error || durable(kotux_disk_fd) || marker(&m, true)) {
         lastError = store.disk_error ? store.disk_error : errno;
         note("could not retire", committed, lastError);
@@ -1521,8 +1538,9 @@ static int give_up(uint64_t wait) {
 // request, rotating maps, changing cadence or creating a writer.
 // Return 1 to go on, 0 to give up, or -1 to call again in a moment.
 int kotux_after_sync(void) {
-    const int state = check_preparation();
     last_poll = RAW_NOW(); // Linux still runs
+    if (disk_state & (READ_ONLY | CLOSED)) return -1; // The pause would wait for that copy.
+    const int state = check_preparation();
     if (state == RUNNING) return -1;
     if (state == READY) {
         if (urgent() || store.sync_error) goto park;
@@ -1567,7 +1585,10 @@ park:
     record_phase(KOTUX_PARK, 0);
     return 1;
 }
-void kotux_unparked(void) { record_phase(KOTUX_RUNNING, 0); }
+void kotux_unparked(void) {
+    record_phase(KOTUX_RUNNING, 0);
+    kotux_disk_wake(); // The cut may have dropped requests.
+}
 
 int kotux_capture(void) {
     uint64_t pending = atomic_exchange(&request, 0);
@@ -1604,7 +1625,10 @@ int kotux_capture(void) {
         return 0;
     }
     if (!error) pthread_join(writer, NULL);
-    else lastError = error;
+    else {
+        lastError = error;
+        finish_requests(); // Without the writer nobody else has.
+    }
     pthread_mutex_unlock(&irq);
     // A shutdown requested during this save can use the same frozen state.
     if (REQUEST_OP(request) == QUIESCE) operation = REQUEST_OP(atomic_exchange(&request, 0));
