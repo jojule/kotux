@@ -29,6 +29,7 @@ void machine_ram_output(void *data, size_t length);
 void machine_ram_translation(uint64_t offset);
 void machine_expire_translations(void);
 void machine_disk_write(uint64_t offset, size_t size);
+void machine_finish_disk(void);
 uint64_t kotux_monotonic(void);
 // Guest monotonic time minus CLOCK_UPTIME_RAW.
 uint64_t kotux_clock_bias(void);

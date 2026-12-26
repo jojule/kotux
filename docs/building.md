@@ -207,6 +207,37 @@ the same CPU overwrites 160 MB of cached file data with each write. The test
 fails if more than 1% of the wakeups are over 5 ms late. A busy Mac delays
 wakeups too, so repeat a failure when it is idle.
 
+## Check waits for storage
+
+A task that waits for the disk must not hold up others on its CPU. Copy
+[disk-wait.py](../tests/disk-wait.py) to a directory on the root disk of an
+otherwise idle guest with Python and 100 MB of free space. Run it as an ordinary
+user.
+
+```sh
+python3 disk-wait.py
+```
+
+One program overwrites and flushes a file for 10 seconds. Another one on the same
+CPU never uses the disk. Require the PASS line: it may stand still for at most a
+quarter of the time that the flushes take. Up to Kotux 1.0.9 it stands still for
+almost all of that time.
+
+To see the effect of saves as well, use a [fragmented disk
+image](checkpoints.md#disk-images) with fewer than 20000 pieces and automatic
+saves on.
+
+## Check direct disk access
+
+A program can read and write files directly, past the page cache, with memory at
+any address. Linux then passes the request to the disk driver in parts that begin
+and end within a sector. Run [direct-io.py](../tests/direct-io.py) in a directory
+on the root disk of a guest and require the PASS line.
+
+```sh
+python3 direct-io.py
+```
+
 ## Check copies from and to untouched memory
 
 Linux copies file data with page faults disabled while it holds a page lock.

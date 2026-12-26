@@ -49,6 +49,7 @@ void machine_retire(void) {
     machine_finish_checkpoint();
     join_cpus();
     machine_reset_files();
+    machine_finish_disk();
     stop_timer();
     stop_irq();
     machine_reset_terminals();

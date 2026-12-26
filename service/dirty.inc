@@ -306,6 +306,13 @@ static size_t changed_ram(void) {
     return pages * PAGE;
 }
 
+// How many areas of 256 KiB contain changed pages? See flush_ram().
+static unsigned changed_areas(void) {
+    unsigned areas = 0;
+    for (unsigned i = 0; i < tracker.bytes/PAGE/64; i++) areas += !!changed_word(i);
+    return areas;
+}
+
 // Will the next ordinary save copy the changed pages, or clone RAM?
 static bool copies_ram(void) {
     return store.last && !store.failed && tracker.mode != SCAN && !kernel_moved() &&

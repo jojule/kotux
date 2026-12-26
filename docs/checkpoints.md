@@ -105,7 +105,8 @@ a busy guest writes to storage.
 This thread must not depend on Linux. A vCPU that waits for a full list also
 holds up the Linux threads and timers on it. And before a cut Linux writes out
 its files, which takes much longer with a full list. Only the pause of a save
-stops the thread, after a running flush has finished or two seconds have passed.
+stops the thread, after a running flush has finished or two seconds have passed,
+and a copy of the [disk's block map](#disk-images).
 `fsync` can miss a page that is written to while it runs. Such a page is no
 longer in the list and reaches storage with the next `msync`, at the latest in a
 suspend.
@@ -151,7 +152,8 @@ memory that lies within the old image range. That includes numbers which only
 look like such an address, for example a time of 4.3 seconds in nanoseconds.
 Before 1.0.5 every restore worked like this, and a guest could crash soon after
 one. The two numbers that caused these crashes now stay out of the range, but
-others still fall into it, such as the size of an open file of 4.3 GB.
+others still fall into it, such as the size of an open file of 4.3 GB. The disk
+driver itself keeps no such number on its stack while a task sleeps in it.
 
 Code and data are the same memory in both mappings. Constant data is a copy,
 because newer devices protect it in hardware and allow no second writable
@@ -212,18 +214,37 @@ Do not reconstruct exact intervals from a trace with drops.
 ### Disk images
 
 The disk image of a cut is a clone that shares its blocks with the live
-disk. APFS copies the block map of a cloned file when that file is next
-written. For a large or fragmented disk this takes tens to hundreds of
-milliseconds, and the write waits. Kotux keeps that wait out of the guest.
+disk. Both files also share one block map, and APFS copies it before the next
+write to either of them. For a large or fragmented disk this takes tens to
+hundreds of milliseconds. Meanwhile nobody can read or write the file that is
+being written to. No vCPU waits for that. Guest tasks that have to
+[sleep in Linux](architecture.md#disk-access).
 
 - If the guest has not written to its disk since the last published cut, the
   new image is a clone of the previous one. The live disk stays as it is, so
   an idle guest causes none of this work. The save after a failed one always
   clones the live disk.
-- Otherwise the writer rewrites the first 512 bytes of the live disk with
-  their own contents once the vCPUs run again. APFS then copies the map on
-  the writer thread. Guest writes to those bytes wait meanwhile, and so does
-  a suspend request, as for the rest of the save.
+- Otherwise the writer of an ordinary save rewrites the first 512 bytes of the
+  new image with their own contents, before it hashes the image. The image gets
+  the copy, and the live disk keeps the old map for itself. The guest can read
+  its disk all the time. Its writes wait until then, because one of them would
+  start another copy for the live disk. A suspend request waits for the rest of
+  the save in any case.
+- When the guest goes on after a suspend, the image is published, and nothing
+  may write to it any more. A restore starts with a clone too. There the first
+  guest write starts the copy for the live disk on a host thread. Before the copy
+  the thread lets a flush of guest RAM finish, for up to two seconds and only if
+  the guest needn't stop soon. Writes wait all that time, reads only during the
+  copy. The next save waits as well, before it stops the vCPUs. A guest that
+  doesn't write causes no copy.
+
+The background flush of guest RAM pauses during a copy. If the save has cloned
+RAM, the flush can't finish before the copy does, and a vCPU that writes to one
+of the pages being flushed waits for it. Right after a cut these are the pages
+that every vCPU needs first. Once the guest has changed 1000 areas of 256 KiB
+since the cut, the flush goes on anyway, to keep room in the list described
+above. The list can still fill up if the save has only copied its pages and the
+guest changed very much before and after it.
 
 With `KOTUX_AUDIT` set, the fault test executable compares the live disk
 with the recorded hashes before it reuses an image, and then prints
@@ -231,8 +252,8 @@ with the recorded hashes before it reuses an image, and then prints
 
 Every clone makes APFS move the blocks that the guest writes next. The image
 breaks into more pieces with each save and stays that way across boots. The
-block map grows with it, and while APFS copies it, all reads and writes of the
-live disk wait: about 0.2 s with 5000 pieces and 2 s with 130000. An image with
+block map grows with it, and APFS takes longer to copy it: about 0.2 s with 5000
+pieces and 2 s with 130000. An image with
 20000 pieces or more is therefore written out again when a machine starts, if
 free space is at least four times its size. Breaks at holes don't count, since a
 copy would keep them.
