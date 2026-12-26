@@ -68,7 +68,10 @@ void kotux_root_mounted(int error)
 }
 
 /* All stop threads have disabled interrupts and switched to their own
- * guest stacks. No user instruction or bio can straddle the snapshot. */
+ * guest stacks. No user instruction can straddle the snapshot. A bio can: its
+ * task may sleep until a host thread has read, written or flushed for it. The
+ * service waits for what has begun before it captures anything, and after a
+ * restore the task asks for the same again. */
 static int capture_cpu(void *arg)
 {
 	int cpu = smp_processor_id();

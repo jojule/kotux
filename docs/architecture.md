@@ -66,6 +66,66 @@ handles pending interrupts when it enables them, in `cpu_relax()`, in
 at any other point and is never preempted. Most checks find an empty word and
 return without walking the interrupt sources.
 
+## Disk access
+
+The disk driver reads and writes the image with one host call for up to 1 MB of a
+request, also if that lies in many pieces of memory. Other tasks can run between the
+calls. A call that waits for storage must not run on a vCPU: it would hold up every
+program that has a timer or other work there. That can happen to any call. Once a lot
+of data is on its way to storage, or while something is being flushed, the OS holds up
+even writes that only go into its cache, some for 100 ms and more. Reads from storage
+take several times as long then.
+
+So up to four host threads make these calls, and the task sleeps in Linux:
+
+- all calls for 128 KB or more
+- smaller ones while a save, a flush of guest RAM or a flush of the disk that may
+  take long uses storage, while one of the threads has been held up for more than a
+  millisecond, and for a tenth of a second after a call that took that long
+
+Other small calls take microseconds. For them a thread would cost more than it
+brings, and the vCPU makes them itself. If one is held up after all, that vCPU stands
+still until it is over. A thread that has finished looks out for the
+next call for up to 250 µs, in a low-power state, because waking it takes longer than
+most calls.
+
+A request also waits while APFS copies the
+[block map of the disk](checkpoints.md#disk-images) after a save or a suspend. The
+driver asks the service before each call, and the task sleeps until then.
+
+A flush takes as long as storage needs. Flushes have numbers, only one is under
+way at a time, and each covers all requests that were over before it began. A host
+thread makes them, and programs that flush at the same time share one. Many flushes
+and requests are over sooner than a task can fall asleep and wake up again. The vCPU
+therefore waits for up to 250 µs, in a low-power state, before the task sleeps.
+
+Handing over a flush that ends within that time brings nothing. When all cores
+are busy, the thread can even take far longer to get one than the flush takes. So
+the vCPU flushes by itself if the last eight flushes were that quick, less than
+128 KB were written since, and neither a save nor the flush of guest RAM uses
+storage at the moment. If storage stalls just then, that vCPU stands still.
+
+Only one flush runs at a time, and a task that sleeps gives its vCPU to others. So
+several programs that flush small writes all the time get less done than with a flush
+on each vCPU. Flushing there while guest RAM is being flushed as well would be faster,
+but would hold up everything else on these vCPUs whenever storage is slow.
+
+An interrupt wakes the task. It goes to the vCPU on which the task fell asleep.
+The task also looks again by itself after 48 ms, because no interrupt comes from
+a service process that is gone. A restored guest doesn't expect an answer from
+the old process: it asks for another flush, and makes the request again. That does
+no harm, because for Linux the request is not over yet, so nothing newer can be in
+the same place.
+
+A cut can fall into a request or a flush. In its pause a save waits for requests and
+a flush that are under way: a request changes the disk or guest RAM, and the OS may
+tell only that flush about an error. Requests that no thread has begun are dropped,
+and the driver asks again after the cut, because the disk may have to be copied
+first. Once a read, write or flush of the guest has failed, nothing is
+saved any more. The service knows of that before the task can sleep, so no save
+contains a failed request. If a flush of the save itself fails, that save is not
+published, and the next one tries again.
+
 ## Atomic operations and memory ordering
 
 Kernel code runs natively. Atomic operations, acquire and release are

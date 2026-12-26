@@ -2,6 +2,19 @@
 
 ## 1.1.0-dev · Unreleased
 
+- Let a guest task sleep in Linux while the disk waits for storage. The disk driver
+  used to wait on a virtual CPU, and every program with a timer or other work on
+  that CPU stood still too: at each flush, while the OS held up writes because a lot
+  of data was on its way to storage, and after each save for as long as APFS copied
+  the block map of the disk image, up to seconds with a fragmented one.
+- Let the guest read its disk while APFS copies the block map after a save. Only
+  writes wait.
+- Read and write up to 1 MB of a disk request with one host call instead of one for
+  every 4 KB, and let other tasks run between the calls. On a Mac this almost doubles
+  the speed at which large files reach storage.
+- Pause the background flush of guest RAM during that copy. After a save that had
+  cloned guest RAM, it could not finish earlier, and a virtual CPU that wrote to
+  one of the pages being flushed waited as well.
 - Leave out the constant flush of guest RAM on Macs with more than 32 GB. Their
   list of changed areas is long enough for any guest. This more than halves what a
   busy guest writes to storage there.
