@@ -10,6 +10,12 @@
 - Keep connections to the SSH port that a client passes at the start when the time
   of a session is over. The relay used to end all of them if it noticed the
   deadline before the session was closed.
+- Serve 64 forwarded connections at once instead of 16, and let 64 more wait in line.
+  A browser keeps up to six for each server, so a page with three of them could load
+  only in part. Idle connections beyond 16 cost no additional CPU time.
+- After a restore, no longer close a descriptor number of the process before. It could
+  stand for any other file by then. This needed a connection that ended within 20 ms
+  before the save while it waited for memory.
 - Copy aligned values of 2 and 4 bytes to and from programs at once, also at the end
   of a longer copy. Another thread could see half of one, and crash if a `pwrite()`
   changed code that it was running. `sendfile()` and similar calls that write to a

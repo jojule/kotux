@@ -35,3 +35,5 @@ boot-sector.patch
 stack-walk.patch
 inflate.patch
 small-copies.patch
+relays.patch
+ended-sockets.patch

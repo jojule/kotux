@@ -1,0 +1,27 @@
+Kotux changes on 2026-12-26
+After a restore never close a descriptor number of the process before.
+
+--- a/arch/ish/net/golp.c
++++ b/arch/ish/net/golp.c
+@@ -334,12 +334,21 @@
+ 	struct golp_priv *priv;
+ 	struct golp_socket *sock;
+ 	struct hlist_node *tmp;
++	unsigned long flags;
+ 	int bucket;
+ 
+ 	if (!kotux_net) return;
+ 	priv = netdev_priv(kotux_net);
+ 	host_pipe(&priv->irq_pipe_read, &priv->irq_pipe_write);
+ 	fd_set_nonblock(priv->irq_pipe_read);
++	/* A connection that has ended can still belong to its retry timer. By now its
++	 * number may stand for any other file, and the last reference closes it.
++	 */
++	spin_lock_irqsave(&event_lock, flags);
++	hash_for_each(event_sockets, bucket, sock, event_link)
++		if (sock->protocol == IPPROTO_TCP)
++			sock->fd = -1;
++	spin_unlock_irqrestore(&event_lock, flags);
+ 	hash_for_each_safe(priv->tcp_hash, bucket, tmp, sock, link) {
+ 		hash_del(&sock->link);
+ 		sock->fd = -1;

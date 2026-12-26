@@ -20,7 +20,9 @@ static atomic_uint_fast64_t session_end;
 static atomic_uint_fast64_t revision;
 static struct kotux_port guests[UINT16_MAX + 1];
 
-enum { SSH, FIRST_PORT, SERVICES = 33, CLIENTS = 16 };
+// A browser opens up to six connections for each server of a page, and keeps them. While
+// all places are taken, new ones wait in line. A client's SSH port has a few of its own.
+enum { SSH, FIRST_PORT, SERVICES = 33, CLIENTS = 64, SSH_CLIENTS = 8 };
 struct service {
     int listener; // descriptor + 1, zero when unused
     uint16_t target;
@@ -51,7 +53,7 @@ static int make_listener(uint16_t port, uint32_t address, unsigned index) {
     if (nonblocking(fd) ||
         setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof yes) ||
         (index && setsockopt(fd, IPPROTO_IP, IP_BOUND_IF, &index, sizeof index)) ||
-        bind(fd, (struct sockaddr *)&addr, sizeof addr) || listen(fd, 8)) {
+        bind(fd, (struct sockaddr *)&addr, sizeof addr) || listen(fd, CLIENTS)) {
         int error = errno;
         close(fd);
         errno = error;
@@ -259,8 +261,8 @@ int kotux_accept(void) {
         next_service = (next_service + 1) % SERVICES;
         struct service *s = &services[i];
         if (!s->listener || (expired && i != SSH)) continue;
-        int j = ssh_port && i != SSH ? CLIENTS / 2 : 0;
-        int limit = i == SSH ? CLIENTS / 2 : CLIENTS;
+        int j = ssh_port && i != SSH ? SSH_CLIENTS : 0;
+        int limit = i == SSH ? SSH_CLIENTS : CLIENTS;
         while (j < limit && clients[j].fd) j++;
         if (j == limit) continue;
         struct sockaddr_in peer;
