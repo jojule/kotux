@@ -6,6 +6,7 @@
 
 #include "Display.h"
 #include "Interaction.h"
+#include "Nearby.h"
 // The legacy terminal machine is an identical CPU/control prefix. No
 // display operations or device extensions are legal on this wire format.
 #define MACHINE_TERMINAL_ABI 0x54580101u
@@ -22,9 +23,10 @@
 // Bit 5 identified two incompatible development layouts. Never offer it.
 #define KOTUX_FEATURE_TLB_RANGES (1ULL << 6)
 #define KOTUX_FEATURE_INTERACTION (1ULL << 7)
+#define KOTUX_FEATURE_NEARBY (1ULL << 8)
 #define KOTUX_FEATURES (KOTUX_FEATURE_DESKTOP | KOTUX_FEATURE_DUPLEX | KOTUX_FEATURE_INITIAL_HOSTNAME | \
                         KOTUX_FEATURE_MANUAL_SNAPSHOTS | KOTUX_FEATURE_CAPTURE_WAIT | \
-                        KOTUX_FEATURE_TLB_RANGES | KOTUX_FEATURE_INTERACTION)
+                        KOTUX_FEATURE_TLB_RANGES | KOTUX_FEATURE_INTERACTION | KOTUX_FEATURE_NEARBY)
 #define KOTUX_HOSTNAME_BYTES 64
 #define MACHINE_CPUS 6
 #define MACHINE_MAX_RAM (4ULL << 30)
@@ -57,6 +59,7 @@ struct kotux_tlb_span { uint32_t first, limit; };
 struct kotux_tlb_log {
     _Alignas(128) struct kotux_tlb_span spans[KOTUX_TLB_SLOTS];
 };
+struct kotux_nearby { _Alignas(128) uint32_t page[KOTUX_NEARBY]; };
 struct machine {
     uint32_t abi, count;
     uint64_t bytes;
@@ -76,6 +79,10 @@ struct machine {
     // Optional per-CPU invalidations fit entirely in the ABI 1.0 padding.
     struct kotux_tlb_log tlb[MACHINE_CPUS];
     struct kotux_interaction interaction;
+    // NEARBY, also in former padding. A client that wants these answers stores 1
+    // here before acknowledging ATTACH. Linux writes them before it hands over.
+    uint32_t nearby_wanted;
+    struct kotux_nearby nearby[MACHINE_CPUS];
     _Alignas(16384) unsigned char display[KOTUX_DISPLAY_BYTES];
 };
 _Static_assert(ATOMIC_LLONG_LOCK_FREE == 2 && ATOMIC_INT_LOCK_FREE == 2, "shared atomics");

@@ -25,7 +25,7 @@ fetch_sources() {
 prepare() {
     fetch_sources
     local hash dir layer
-    hash=$(shasum -a 256 kernel/{release,ish-revision,*.sha256,series,layers,patches/*.patch,*.c,*.inc,*.h,local-init,config} include/kotux/{Display,Files,Services}.h scripts/prepare.sh scripts/mark-changes.py | shasum -a 256 | cut -c1-16)
+    hash=$(shasum -a 256 kernel/{release,ish-revision,*.sha256,series,layers,patches/*.patch,*.c,*.inc,*.h,local-init,config} include/kotux/{Display,Files,Nearby,Services}.h scripts/prepare.sh scripts/mark-changes.py | shasum -a 256 | cut -c1-16)
     kernel=$cache/linux-$linux_release-$hash
     if [[ ! -f "$kernel/.prepared" ]]; then
         dir=$(mktemp -d "$cache/unpack.XXXXXXXX")

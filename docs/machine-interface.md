@@ -76,6 +76,8 @@ in the message values.
    [invalidation log](protocol.md#guest-address-translation) instead of
    dropping every mapping on each translation epoch change. The existing
    full-flush protocol remains valid. The log does not require a provider.
+   With `KOTUX_FEATURE_NEARBY`, a client may ask Linux to
+   [answer for 32 pages at once](protocol.md#guest-address-translation).
    With `KOTUX_FEATURE_INTERACTION`, a client may opt into
    [interaction-aware autosaves](checkpoints.md#interaction-aware-scheduling).
    Without the offer, leave the interaction area untouched. These offers are

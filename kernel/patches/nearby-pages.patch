@@ -1,0 +1,158 @@
+Kotux changes on 2026-12-25
+Answer page address questions for the pages around too.
+
+Each time a program touches a page that its virtual CPU has no translation for,
+the client asks Linux, a round trip between two host threads of 0.5 us. Most
+programs then come back for the pages around it. An answer now describes the
+32 pages of the aligned group, and for code also whether a page is an unmodified
+page of its file. That leaves about a sixth of the questions. The client has to ask for
+it, see KOTUX_FEATURE_NEARBY. Each word follows the rules for a translation: it
+is true when it is given, and the same flush drops it. A writable page is only
+offered if the next checkpoint looks at that page in any case, so that
+checkpoints do not grow.
+
+diff --git a/arch/ish/kernel/code.c b/arch/ish/kernel/code.c
+--- a/arch/ish/kernel/code.c
++++ b/arch/ish/kernel/code.c
+@@ -5,10 +5,50 @@
+ #include <linux/pagemap.h>
+ #include <linux/magic.h>
+ #include <asm/current.h>
++#include "Nearby.h"
+ 
+ extern pte_t *virt_to_pte(struct mm_struct *, unsigned long);
+ 
+ /*
++ * The same answer for the other pages of this mapping in kotux_nearby's list.
++ * What holds for the file holds for all of them. Only ask each page what
++ * code_page asks its own. A large folio answers once.
++ */
++static void nearby_code(struct vm_area_struct *vma, unsigned long addr, int kind, u32 *nearby)
++{
++	unsigned long start = addr & ~(KOTUX_NEARBY * PAGE_SIZE - 1);
++	pte_t *entry = virt_to_pte(current->mm, start);
++	unsigned long good = 0, end = 0; /* frames of the last folio of this file */
++	int i, last;
++
++	if (!entry)
++		return;
++	i = vma->vm_start > start ? (vma->vm_start - start) >> PAGE_SHIFT : 0;
++	last = min_t(unsigned long, (vma->vm_end - start) >> PAGE_SHIFT, KOTUX_NEARBY);
++	for (; i < last; i++) {
++		pte_t pte;
++		unsigned long pfn;
++
++		if (!nearby[i])
++			continue;
++		pte = READ_ONCE(entry[i]);
++		if (!pte_present(pte) || pte_write(pte) || (pte_val(pte) & PAGE_MASK) != (nearby[i] & PAGE_MASK))
++			continue;
++		pfn = pte_pfn(pte);
++		/* A mapped page keeps its folio as it is while this slice lasts. */
++		if (pfn < good || pfn >= end) {
++			struct folio *folio = page_folio(pfn_to_page(pfn));
++
++			if (folio_test_anon(folio) || folio_mapping(folio) != vma->vm_file->f_mapping)
++				continue;
++			good = folio_pfn(folio);
++			end = good + folio_nr_pages(folio);
++		}
++		nearby[i] |= kind << KOTUX_NEARBY_KIND;
++	}
++}
++
++/*
+  * Called within kotux_slice_begin/end with the mapping locked. Only accept
+  * unmodified private file pages. A COW page may have the same VMA, offset
+  * and first instruction as the original. Name is diagnostic only.
+@@ -18,13 +58,14 @@
+  * 3 = other clean file page, must compare again at each entry.
+  */
+ static int code_page(struct vm_area_struct *vma, unsigned long addr, const void *host,
+-		     unsigned long *offset, char *name)
++		     unsigned long *offset, char *name, u32 *nearby)
+ {
+ 	struct mm_struct *mm = current->mm;
+ 	struct file *file;
+ 	struct inode *inode;
+ 	struct page *page;
+ 	pte_t *entry, pte;
++	int kind;
+ 
+ 	if ((vma->vm_flags & (VM_EXEC | VM_WRITE | VM_SHARED | VM_SPECIAL)) != VM_EXEC)
+ 		return 0;
+@@ -62,13 +103,17 @@
+ 	}
+ 	if (file == rcu_access_pointer(mm->exe_file) &&
+ 	    atomic_read(&inode->i_writecount) < 0)
+-		return 2;
+-	return inode->i_sb->s_magic == EXT4_SUPER_MAGIC ? 1 : 3;
++		kind = 2;
++	else
++		kind = inode->i_sb->s_magic == EXT4_SUPER_MAGIC ? 1 : 3;
++	if (nearby)
++		nearby_code(vma, addr, kind, nearby);
++	return kind;
+ }
+ 
+ /* If another thread is changing the mapping, answer 0, as for a page that is
+  * not eligible. Its flush will make the client ask again. */
+-int kotux_code_page(unsigned long addr, const void *host, unsigned long *offset, char *name)
++int kotux_code_page(unsigned long addr, const void *host, unsigned long *offset, char *name, u32 *nearby)
+ {
+ 	struct vm_area_struct *vma;
+ 	int kind;
+@@ -78,7 +123,7 @@
+ 	vma = lock_vma_under_rcu(current->mm, addr);
+ 	if (!vma)
+ 		return 0;
+-	kind = code_page(vma, addr, host, offset, name);
++	kind = code_page(vma, addr, host, offset, name, nearby);
+ 	vma_end_read(vma);
+ 	return kind;
+ }
+diff --git a/arch/ish/kernel/process.c b/arch/ish/kernel/process.c
+--- a/arch/ish/kernel/process.c
++++ b/arch/ish/kernel/process.c
+@@ -14,6 +14,7 @@
+ #include <asm/syscall.h>
+ #include <emu/exec.h>
+ #include <user/user.h>
++#include "Nearby.h"
+ #include "threads_user.h"
+ #include "irq_user.h"
+ 
+@@ -238,4 +239,33 @@
+ 	if ((pte_val(pte) & (need | _PAGE_NOACCESS)) != need)
+ 		return NULL;
+ 	return pfn_to_virt(pte_pfn(pte));
++}
++
++/* What kotux_translate would answer now for the KOTUX_NEARBY pages around an
++ * address, and for each kind of access. All of them are in one page table. */
++void kotux_nearby(unsigned long addr, u32 *page)
++{
++	const unsigned long group = KOTUX_NEARBY * PAGE_SIZE, limit = ish_phys_size;
++	const u32 writable = _PAGE_WRITE | _PAGE_DIRTY;
++	pte_t *entry = virt_to_pte(current->mm, addr & ~(group - 1));
++	unsigned long ptes[KOTUX_NEARBY];
++	int i;
++
++	static_assert(KOTUX_NEARBY <= PTRS_PER_PTE && !(KOTUX_NEARBY & (KOTUX_NEARBY - 1)));
++	if (!entry) {
++		memset(page, 0, KOTUX_NEARBY * sizeof(*page));
++		return;
++	}
++	for (i = 0; i < KOTUX_NEARBY; i++)
++		ptes[i] = pte_val(READ_ONCE(entry[i]));
++	/* No branches, so that the compiler can do several at once. */
++	for (i = 0; i < KOTUX_NEARBY; i++) {
++		const unsigned long pte = ptes[i];
++		const u32 low = pte;
++		u32 rights = (low & _PAGE_READ ? VM_READ : 0) | (low & _PAGE_EXEC ? VM_EXEC : 0) |
++			     ((low & writable) == writable ? VM_WRITE : 0);
++		u32 known = (low & (_PAGE_PRESENT | _PAGE_NOACCESS)) == _PAGE_PRESENT ? ~0u : 0;
++
++		page[i] = pte < limit ? ((low & PAGE_MASK) | rights) & known : 0;
++	}
+ }

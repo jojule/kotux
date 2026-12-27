@@ -15,7 +15,8 @@ extern int get_smp_processor_id(void);
 extern bool kotux_hold_program(void);
 extern int kotux_slice_begin(void);
 extern void kotux_slice_end(void);
-extern int kotux_code_page(unsigned long, const void *, unsigned long *, char *);
+extern int kotux_code_page(unsigned long, const void *, unsigned long *, char *, uint32_t *);
+extern void kotux_nearby(unsigned long, uint32_t *);
 struct machine *server_machine;
 _Static_assert(KOTUX_MAX_CPUS == MACHINE_CPUS, "machine configuration");
 
@@ -63,6 +64,22 @@ void emu_sync_vectors(struct pt_regs *r, bool release) {
     if (release) vectors[id] = NULL;
 }
 
+// Most programs come back for the pages around the one they ask for. Each
+// question is a round trip between two host threads. So answer for all of them
+// at once if the client can use it. The same rules hold as for one page: all
+// these answers are true now and are dropped with the epoch. Offer a writable
+// page only if the next save has to look at it anyway.
+static bool nearby_wanted;
+void machine_answer_nearby(bool wanted) { nearby_wanted = wanted; }
+static uint32_t *describe_nearby(struct machine *m, int id, uint64_t address) {
+    if (!nearby_wanted) return NULL;
+    uint32_t *page = m->nearby[id].page;
+    kotux_nearby(address, page);
+    for (unsigned i = 0; i < KOTUX_NEARBY; i++)
+        if (page[i] & WRITE_PAGE && !machine_ram_marked(page[i] & ~4095u)) page[i] &= ~WRITE_PAGE;
+    return page;
+}
+
 // Interrupts stay off for the complete turn, including nested translation
 // requests. A TLB flush by another CPU waits for its end. No machine pointer
 // is kept on a saved stack across handle_cpu_trap (which can migrate to
@@ -95,13 +112,19 @@ static __attribute__((noinline)) void run_user(int id, struct pt_regs *r) {
             uintptr_t off = (uintptr_t)base - (uintptr_t)kotux_ram;
             bool valid = base && off < kotux_ram_bytes();
             if (perm == WRITE_PAGE && valid) machine_ram_translation(off);
+            if (valid) {
+                uint32_t *nearby = describe_nearby(m, id, p->address);
+                if (nearby && perm == EXEC_PAGE)
+                    p->kind = kotux_code_page(p->address & ~4095ULL, base, NULL, NULL, nearby);
+            }
             // The client polls next to this. Write the slot last and only once.
             p->offset = valid ? off : UINT64_MAX;
         } else if (p->command == IDENTIFY && perm == EXEC_PAGE) {
             memset(p->image, 0, sizeof p->image);
             unsigned long offset = 0;
             bool same = base && (uintptr_t)base - (uintptr_t)kotux_ram == p->offset;
-            p->kind = same ? kotux_code_page(p->address, base, &offset, p->image) : 0;
+            p->kind = same ? kotux_code_page(p->address, base, &offset, p->image,
+                                             describe_nearby(m, id, p->address)) : 0;
             p->offset = offset;
         } else _exit(76);
     }

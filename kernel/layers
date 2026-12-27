@@ -14,3 +14,4 @@ seccomp-address.patch
 idle-poll.patch
 relay-events.patch
 shared-cache.patch
+nearby-pages.patch

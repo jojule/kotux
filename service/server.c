@@ -42,6 +42,7 @@ int attach_processors(const char *disk, int ram, char hostname[KOTUX_HOSTNAME_BY
     // Never read shared memory again after validating the private snapshot.
     if (!rc) {
         memcpy(hostname, m->initial_hostname, KOTUX_HOSTNAME_BYTES);
+        machine_answer_nearby(m->nearby_wanted == 1);
         if (!kotux_valid_initial_hostname(hostname)) rc = EINVAL;
     }
     // A v7 client predating services echoes the original offer unchanged.

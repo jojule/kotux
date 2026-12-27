@@ -130,6 +130,17 @@ Apply these rules for every access, including instruction fetches and atomics.
   and suspended guests still require the matching service executable.
   Clients without this offer must continue to discard all grants on any
   epoch change.
+- With the `KOTUX_FEATURE_NEARBY` offer a client can store 1 in
+  `machine.nearby_wanted` before it acknowledges `ATTACH`. Each granted
+  `TRANSLATE`, and each `IDENTIFY` with a nonzero `kind`, then also describes the
+  32 pages of the aligned group around `address` in `machine.nearby[cpu]`, as
+  [Nearby.h](../include/kotux/Nearby.h) says. Such a word is as good as an answer
+  of its own to the same question at that moment. Every rule for a translation
+  holds for it, and expiring a guest page expires its word too. A zero, or a
+  permission that is missing, says nothing. Ask then. Linux offers a writable page
+  only if the next checkpoint looks at that page in any case. After an executable
+  question the words also carry what `IDENTIFY` would answer, and `TRANSLATE` sets
+  `kind` too. Compare the write epoch from before the question for these, as below.
 - Never cache a refusal (`UINT64_MAX`). Ask again on the next access. Linux does
   not advance the epoch when it only maps a page or adds a permission.
 - Exchange guest addresses and offsets. Keep host pointers, callbacks and

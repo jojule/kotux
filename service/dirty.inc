@@ -31,6 +31,14 @@ void machine_ram_translation(uint64_t offset) {
     if (tracker.armed) mark_page(tracker.live.user, offset / PAGE);
 }
 
+// Is the page already among those that can differ from the last cut? Then one
+// more writable translation of it changes nothing for the next one.
+bool machine_ram_marked(uint64_t offset) {
+    const unsigned page = offset / PAGE;
+    return !tracker.armed ||
+        (atomic_load_explicit(tracker.live.user + page/64, memory_order_relaxed) >> page % 64 & 1);
+}
+
 // Linux executes C and assembly directly on guest stacks. Make the entire
 // Darwin page writable and include all of its guest pages in this epoch.
 // Simultaneous first writers can take the same fault. Both must be able
