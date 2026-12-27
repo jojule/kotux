@@ -10,7 +10,8 @@
     "build": "node scripts/build.mjs",
     "dev": "node scripts/dev.mjs",
     "preview": "vite preview --host 127.0.0.1",
-    "test": "npm run build && node scripts/check.mjs"
+    "test": "npm run build && node scripts/check.mjs",
+    "deploy": "./deploy.sh --publish"
   },
   "devDependencies": {
     "@fontsource-variable/inter-tight": "5.3.1",

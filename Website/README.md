@@ -59,10 +59,16 @@ From the repository root, validate the build and configuration locally.
 ./Website/deploy.sh --dry-run
 ```
 
-For a future public launch, confirm Cloudflare has the active zone, check
-for conflicting apex DNS records and sign in with Wrangler. An explicit
-`./Website/deploy.sh --publish` uploads the site and attaches the custom
-domain. Running the script without a mode exits without publishing.
+To publish to kotux.org, sign in with Wrangler and run the following
+from `Website/`.
+
+```sh
+npm run deploy
+```
+
+This runs [deploy.sh](deploy.sh) with `--publish`. It installs the locked
+dependencies, builds and tests the site, then deploys the static assets
+to Cloudflare.
 
 Original site code and artwork use the [MIT license](../LICENSES/MIT.txt).
 Inter Tight, Instrument Serif and IBM Plex Mono are served locally with
