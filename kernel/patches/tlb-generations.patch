@@ -1,0 +1,229 @@
+Kotux changes on 2026-12-23
+Do not wake idle CPUs for TLB flushes.
+
+Count the flushes of each address space. A CPU that is idle or runs a kernel
+thread gets no interrupt for a flush. When it returns to the same address
+space it keeps its translations if nothing was flushed meanwhile and drops
+them all otherwise. A new page or a new permission needs no flush at all,
+because clients ask again after a refusal. docs/protocol.md now says so.
+
+A CPU that has left the mask or become lazy did so after a full barrier. The
+flush ends with a read barrier, so that its caller sees everything such a
+CPU wrote to the page.
+
+diff --git a/arch/ish/include/asm/mmu.h b/arch/ish/include/asm/mmu.h
+--- a/arch/ish/include/asm/mmu.h
++++ b/arch/ish/include/asm/mmu.h
+@@ -1,10 +1,13 @@
+ #ifndef __ASM_ISH_MMU_H
+ #define __ASM_ISH_MMU_H
+ 
++#include <linux/atomic.h>
+ #include <emu/exec.h>
+ 
+ typedef struct mm_context {
+ 	struct emu_mm emu_mm;
++	/* Advances after each change that must reach the translation caches. */
++	atomic64_t tlb_gen;
+ 	void __user *vdso;
+ } mm_context_t;
+ 
+diff --git a/arch/ish/include/asm/mmu_context.h b/arch/ish/include/asm/mmu_context.h
+--- a/arch/ish/include/asm/mmu_context.h
++++ b/arch/ish/include/asm/mmu_context.h
+@@ -2,16 +2,23 @@
+ #define __ASM_ISH_MMU_CONTEXT_H
+ 
+ #include <asm-generic/mm_hooks.h>
++#include <asm/tlbflush.h>
+ #include <emu/exec.h>
+ 
++/* A kernel thread, or a task that has given up its mm, runs no user code and
++ * reads no user memory through its page tables. Flushes skip such a CPU, and
++ * switch_mm catches up. Otherwise every munmap wakes up idle CPUs. All callers
++ * have a full barrier between their last access to user memory and this. */
+ static inline void enter_lazy_tlb(struct mm_struct *mm,
+ 			struct task_struct *tsk)
+ {
++	WRITE_ONCE(this_cpu_ptr(&ish_tlb)->lazy, true);
+ }
+ 
+ static inline int init_new_context(struct task_struct *tsk,
+ 			struct mm_struct *mm)
+ {
++	atomic64_set(&mm->context.tlb_gen, 0);
+ 	emu_mmu_init(&mm->context.emu_mm);
+ 	return 0;
+ }
+@@ -30,22 +37,30 @@
+ 			struct mm_struct *next,
+ 			struct task_struct *tsk)
+ {
++	struct ish_tlb *tlb = this_cpu_ptr(&ish_tlb);
+ 	int cpu = smp_processor_id();
+-	BUG_ON(next != tsk->mm);
+-	if (next != NULL) {
+-		tsk->thread.emu.mm = &next->context.emu_mm;
+-		/* Keep receiving range invalidations without a gap. A lazy
+-		 * CPU outside the mask must still drop all cached grants. */
+-		if (prev == next && cpumask_test_cpu(cpu, mm_cpumask(next)))
+-			return;
+-		emu_switch_mm(&tsk->thread.emu, &next->context.emu_mm);
++	bool same = tlb->mm == next;
++	u64 gen;
++
++	BUG_ON(!next || next != tsk->mm);
++	tsk->thread.emu.mm = &next->context.emu_mm;
++	WRITE_ONCE(tlb->lazy, false);
++	if (!same) {
++		cpumask_clear_cpu(cpu, mm_cpumask(prev));
++		cpumask_set_cpu(cpu, mm_cpumask(next));
++		tlb->mm = next;
+ 	}
+-	cpumask_clear_cpu(cpu, mm_cpumask(prev));
+-	cpumask_set_cpu(cpu, mm_cpumask(next));
+-	/* Add this CPU to the mask before it reads a page table of next. Pairs
+-	 * with flush_tlb_mm_range(). membarrier also needs a full barrier
+-	 * between the update of rq->curr and user code. */
++	/* Pairs with atomic64_inc_return in flush_tlb_mm_range. Either the
++	 * flush sees this CPU in the mask and awake, or we see its change.
++	 * membarrier also needs a full barrier between the update of rq->curr
++	 * and user code. */
+ 	smp_mb();
++	gen = atomic64_read(&next->context.tlb_gen);
++	/* Keep the grants of an mm that nobody changed while this CPU was idle. */
++	if (same && tlb->gen == gen)
++		return;
++	tlb->gen = gen;
++	emu_switch_mm(&tsk->thread.emu, &next->context.emu_mm);
+ }
+ 
+ static inline void activate_mm(struct mm_struct *prev_mm,
+diff --git a/arch/ish/include/asm/pgtable.h b/arch/ish/include/asm/pgtable.h
+--- a/arch/ish/include/asm/pgtable.h
++++ b/arch/ish/include/asm/pgtable.h
+@@ -74,7 +74,14 @@
+ #define pte_swp_exclusive(x) (pte_val(x) & 0x40)
+ #define pte_swp_mkexclusive(x) __pte(pte_val(x) | 0x40)
+ #define pte_swp_clear_exclusive(x) __pte(pte_val(x) & ~0x40UL)
+-#define update_mmu_cache_range(vmf,vma,addr,ptep,nr) local_flush_tlb_range(vma,addr,(addr) + (nr) * PAGE_SIZE)
++/*
++ * A client caches only what kotux_translate granted, separately for reads,
++ * writes and instruction fetches, and asks again after a refusal. A page that
++ * became present or writable needs no flush. Whatever removes a page or an
++ * access right has already flushed it on all CPUs.
++ */
++#define update_mmu_cache_range(vmf,vma,addr,ptep,nr) do { } while (0)
++#define flush_tlb_fix_spurious_fault(vma,addr,ptep) do { } while (0)
+ 
+ #define pte_ERROR(e) \
+ 	printk("%s:%d: bad pte %08lx.\n", __FILE__, __LINE__, pte_val(e))
+@@ -124,6 +131,6 @@
+ #define __swp_entry_to_pte(x)		((pte_t) { .pte = (x).val })
+ #define __pte_to_swp_entry(pte)		((swp_entry_t) { pte_val(pte) })
+ 
+-#define update_mmu_cache(vma, addr, ptep) local_flush_tlb_range(vma, addr, (addr) + 1)
++#define update_mmu_cache(vma, addr, ptep) do { } while (0)
+ 
+ #endif
+diff --git a/arch/ish/include/asm/tlbflush.h b/arch/ish/include/asm/tlbflush.h
+--- a/arch/ish/include/asm/tlbflush.h
++++ b/arch/ish/include/asm/tlbflush.h
+@@ -7,5 +7,13 @@
+ void flush_tlb_range(struct vm_area_struct *vma, unsigned long start, unsigned long end);
+ void flush_tlb_page(struct vm_area_struct *vma, unsigned long address);
+-void local_flush_tlb_range(struct vm_area_struct *vma, unsigned long start, unsigned long end);
+ 
++/* What the translation cache of this CPU's client holds. Only the CPU itself
++ * writes this. Other CPUs read the lazy flag. */
++struct ish_tlb {
++	struct mm_struct *mm;
++	u64 gen;	/* all flushes of mm up to this one are done */
++	bool lazy;
++};
++DECLARE_PER_CPU(struct ish_tlb, ish_tlb);
++
+ #endif
+diff --git a/arch/ish/mm/tlb.c b/arch/ish/mm/tlb.c
+--- a/arch/ish/mm/tlb.c
++++ b/arch/ish/mm/tlb.c
+@@ -1,26 +1,59 @@
+ #include <linux/mm.h>
++#include <linux/percpu.h>
+ #include <asm/tlbflush.h>
+ #include <asm/processor.h>
+ #include <emu/exec.h>
+ 
++DEFINE_PER_CPU(struct ish_tlb, ish_tlb);
++
+ struct flush_tlb_args {
+-	struct emu_mm *mm;
++	struct mm_struct *mm;
+ 	unsigned long start;
+ 	unsigned long end;
++	u64 gen;
+ };
++
++static bool tlb_in_use(int cpu, void *info)
++{
++	return !READ_ONCE(per_cpu(ish_tlb.lazy, cpu));
++}
++
+ static void __call_emu_flush_tlb(void *info)
+ {
+ 	struct flush_tlb_args *args = info;
+-	emu_flush_tlb_local(args->mm, args->start, args->end);
++	struct ish_tlb *tlb = this_cpu_ptr(&ish_tlb);
++
++	/* This CPU went idle or changed its mm after the flush was sent. It
++	 * will compare generations or start with an empty cache. */
++	if (tlb->mm != args->mm || tlb->lazy)
++		return;
++	/* A full flush for a later change already covered this one. */
++	if (args->gen <= tlb->gen)
++		return;
++	if (args->gen == tlb->gen + 1) {
++		emu_flush_tlb_local(&args->mm->context.emu_mm, args->start, args->end);
++		tlb->gen = args->gen;
++	} else {
++		/* Another flush is on its way with a range we do not know. */
++		tlb->gen = atomic64_read_acquire(&args->mm->context.tlb_gen);
++		emu_flush_tlb_local(&args->mm->context.emu_mm, 0, TASK_SIZE);
++	}
+ }
++
+ static void flush_tlb_mm_range(struct mm_struct *mm, unsigned long start, unsigned long end)
+ {
+-	struct flush_tlb_args args = {&mm->context.emu_mm, start, end};
++	struct flush_tlb_args args = {
++		.mm = mm, .start = start, .end = end,
++		/* Fully ordered: after the page table change, before the
++		 * mask and the lazy flags. Pairs with switch_mm. */
++		.gen = atomic64_inc_return(&mm->context.tlb_gen),
++	};
+ 
+-	/* Change the page table before reading the mask. A CPU that is not in
+-	 * the mask yet then sees the change. Pairs with switch_mm(). */
+-	smp_mb();
+-	on_each_cpu_mask(mm_cpumask(mm), __call_emu_flush_tlb, &args, true);
++	on_each_cpu_cond_mask(tlb_in_use, __call_emu_flush_tlb, &args, true, mm_cpumask(mm));
++	/* A CPU that has left the mask or become lazy issued a full barrier
++	 * between its last access to user memory and that. After we have seen
++	 * it, the caller may read, copy or free the page. */
++	smp_rmb();
+ }
+ 
+ void flush_tlb_mm(struct mm_struct *mm)
+@@ -31,12 +64,3 @@
+ {
+ 	flush_tlb_range(vma, address, address + 1);
+ }
+-
+-/* For a PTE that became present or gained access. The client never caches a
+- * miss, and removing or narrowing access still uses the broadcast above. */
+-void local_flush_tlb_range(struct vm_area_struct *vma, unsigned long start, unsigned long end)
+-{
+-	preempt_disable();
+-	emu_flush_tlb_local(&vma->vm_mm->context.emu_mm, start, end);
+-	preempt_enable();
+-}
