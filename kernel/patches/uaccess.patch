@@ -1,0 +1,70 @@
+Kotux changes on 2026-12-24
+Do less work for each page of a copy from or to user memory.
+
+Inline the work for each page, and scan strings once instead of three times.
+Another thread can change a string between the scan and the copy, so end the
+copy where the scan ended.
+
+diff --git a/arch/ish/kernel/uaccess.c b/arch/ish/kernel/uaccess.c
+--- a/arch/ish/kernel/uaccess.c
++++ b/arch/ish/kernel/uaccess.c
+@@ -68,9 +68,10 @@
+  * The address of user memory for one access, or NULL. Read the entry only once,
+  * because another thread can change it at any time. After a fault the entry can
+  * already be gone or write-protected again, by a fork for instance. A processor
+- * would execute the access again, so look again.
++ * would execute the access again, so look again. The page itself stays until this
++ * CPU takes an interrupt, because whoever unmaps it waits for that.
+  */
+-static void *maybe_map(unsigned long virt, int is_write)
++static __always_inline void *maybe_map(unsigned long virt, int is_write)
+ {
+ 	int err, code;
+ 
+@@ -101,7 +102,7 @@
+ 	}
+ }
+ 
+-static int do_op_one_page(unsigned long addr, int len, int is_write,
++static __always_inline int do_op_one_page(unsigned long addr, int len, int is_write,
+ 		 int (*op)(unsigned long addr, int len, void *arg), void *arg)
+ {
+ 	void *page = maybe_map(addr, is_write);
+@@ -109,7 +110,7 @@
+ 	return page ? (*op)((unsigned long) page, len, arg) : -1;
+ }
+ 
+-static long buffer_op(unsigned long addr, unsigned long len, int is_write,
++static __always_inline long buffer_op(unsigned long addr, unsigned long len, int is_write,
+ 		      int (*op)(unsigned long, int, void *), void *arg)
+ {
+ 	long size, remain, n;
+@@ -207,12 +208,15 @@
+ 	char **to_ptr = arg, *to = *to_ptr;
+ 	int n;
+ 
+-	strncpy(to, (void *) from, len);
+-	n = strnlen(to, len);
++	/* Another thread can change the string meanwhile. Terminate the copy. */
++	n = strnlen((void *) from, len);
++	memcpy(to, (void *) from, n);
+ 	*to_ptr += n;
+ 
+-	if (n < len)
+-	        return 1;
++	if (n < len) {
++		to[n] = 0;
++		return 1;
++	}
+ 	return 0;
+ }
+ 
+@@ -226,7 +230,7 @@
+ 		      &ptr);
+ 	if (n != 0)
+ 		return -EFAULT;
+-	return strnlen(dst, count);
++	return ptr - dst;
+ }
+ EXPORT_SYMBOL(__strncpy_from_user);
+ 
