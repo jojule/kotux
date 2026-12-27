@@ -10,7 +10,11 @@ Linux runs as native code inside a Darwin process. The Apple operating system co
 
 [How Kotux works](https://kotux.org/docs/architecture/)
 
-### Can I download Kotux and open a Linux terminal on my iPhone?
+### How do I run Linux or open a Linux terminal on my iPhone or iPad?
+
+[Download Tuxigami from the App Store](https://apps.apple.com/app/id6849389133). Tuxigami uses Kotux to run Linux directly on your iPhone or iPad. You can open a shell without building Kotux, installing Xcode or connecting to a remote server.
+
+### What does the Kotux download include for developers?
 
 The [Kotux repository](https://github.com/jojule/kotux) distributes source code for developers. It includes the kernel port, a service, Apple integration code, public headers, a client library and a small boot example. To open an interactive terminal on a device, an embedding application must provide the vCPU, root filesystem, terminal interface and application lifecycle. The repository does not ship a ready-to-install terminal app, a complete vCPU or a Linux distribution image.
 
@@ -154,7 +158,7 @@ The default local path uses the built-in supervisor as PID 1. It does not run th
 
 To keep existing settings, provision `dev` or supply an executable `/etc/kotux/init` before first boot. Work on a disposable copy when evaluating an unfamiliar image. [Default startup script](https://github.com/jojule/kotux/blob/main/kernel/local-init)
 
-### How do I get a terminal or run a command?
+### How does a Kotux client open a guest terminal or run a command?
 
 With a working vCPU, the default supervisor reports readiness through `/dev/kotux-launch` and prints `Kotux console ready` on tty1. The supplied console descriptors give root access. Keep them private. For ordinary interactive sessions use `OPEN` for the `dev` account. `ROOT` explicitly starts a root login.
 
