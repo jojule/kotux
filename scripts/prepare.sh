@@ -25,7 +25,7 @@ fetch_sources() {
 prepare() {
     fetch_sources
     local hash dir layer
-    hash=$(shasum -a 256 kernel/{release,ish-revision,*.sha256,series,patches/*.patch,*.c,*.inc,*.h,local-init,config} include/kotux/{Display,Files,Services}.h scripts/prepare.sh scripts/mark-changes.py | shasum -a 256 | cut -c1-16)
+    hash=$(shasum -a 256 kernel/{release,ish-revision,*.sha256,series,layers,patches/*.patch,*.c,*.inc,*.h,local-init,config} include/kotux/{Display,Files,Services}.h scripts/prepare.sh scripts/mark-changes.py | shasum -a 256 | cut -c1-16)
     kernel=$cache/linux-$linux_release-$hash
     if [[ ! -f "$kernel/.prepared" ]]; then
         dir=$(mktemp -d "$cache/unpack.XXXXXXXX")
@@ -47,6 +47,9 @@ prepare() {
             cp "$root/kernel/crc32c.h" lib/crc/ish/crc32.h
             xxd -i < "$root/kernel/local-init" > arch/ish/kernel/local_init.h
             patch -f -F 0 -p1 < "$root/kernel/patches/lts.patch"
+            while IFS= read -r layer; do
+                patch -f -F 0 -p1 < "$root/kernel/patches/$layer"
+            done < "$root/kernel/layers"
             python3 "$root/scripts/mark-changes.py"
             touch .prepared
         )
