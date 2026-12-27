@@ -149,6 +149,13 @@ and boot a disposable disk. Require `atomic64_test: passed` in the kernel
 log, then remove the line. The test compares the results of 32-bit and
 64-bit operations on one CPU. It does not test memory ordering.
 
+## Check seccomp addresses
+
+Build `tests/seccomp.c` on ARM64 Linux with `gcc -static -o seccomp
+tests/seccomp.c` and run it in a guest. It installs a filter for itself and
+requires that the filter, the signal and the saved context of a trapped call
+all report the address after the program's `svc` instruction.
+
 ## Check decompression
 
 Copy [inflate.py](../tests/inflate.py) to a disposable guest with Python 3 and
