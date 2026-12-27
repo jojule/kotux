@@ -1,0 +1,58 @@
+Kotux changes on 2026-12-23
+Look up the current task once per function.
+
+The current task comes from pthread_getspecific, and the compiler had to
+repeat that call for each use: 7,500 times in the kernel, several times for
+every lock. Each task has its own stack, so the answer cannot change while a
+function runs, not even if the task moves to another host thread or is
+restored in another process. Declare the lookup as constant. It still goes
+through the public interface.
+
+diff --git a/arch/ish/include/asm/current.h b/arch/ish/include/asm/current.h
+--- a/arch/ish/include/asm/current.h
++++ b/arch/ish/include/asm/current.h
+@@ -3,7 +3,13 @@
+ 
+ /* This originally used __thread, but this breaks on Darwin: the compiler
+  * assumes tlv_get_addr is a pure function, and this assumption breaks down
+- * when longjmp is used to move a stack between threads. */
++ * when longjmp is used to move a stack between threads.
++ *
++ * The current task itself does not change that way. Every task has its own
++ * stack, so for as long as a function runs the answer stays the same, on
++ * whichever thread it continues. Tell the compiler, which then asks once per
++ * function instead of several times for each lock. The key must not leave
++ * ish_current: a stack restored in a new process may meet another key. */
+ 
+ #if defined(__APPLE__)
+ typedef unsigned long __pthread_key;
+@@ -11,11 +17,11 @@
+ typedef unsigned int __pthread_key;
+ #endif
+ extern __pthread_key __current_key;
+-extern void *pthread_getspecific(__pthread_key key);
++extern struct task_struct *ish_current(void) __attribute__((const));
+ 
+ static inline struct task_struct *get_current(void)
+ {
+-	return pthread_getspecific(__current_key);
++	return ish_current();
+ }
+ 
+ #define current get_current()
+diff --git a/arch/ish/kernel/threads_user.c b/arch/ish/kernel/threads_user.c
+--- a/arch/ish/kernel/threads_user.c
++++ b/arch/ish/kernel/threads_user.c
+@@ -86,6 +86,12 @@
+ 	pthread_key_create(&__current_key, NULL);
+ }
+ 
++struct task_struct *ish_current(void)
++{
++	return pthread_getspecific(__current_key);
++}
++
++/* Only for a stack that is not in use, or right before leaving this one. */
+ void __set_current(struct task_struct *new_current)
+ {
+ 	pthread_setspecific(__current_key, new_current);
