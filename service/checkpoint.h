@@ -34,5 +34,6 @@ uint64_t kotux_monotonic(void);
 // Guest monotonic time minus CLOCK_UPTIME_RAW.
 uint64_t kotux_clock_bias(void);
 int kotux_open_network(void);
+void kotux_network_opened(void);
 int kotux_setup_network(uint16_t port);
 void kotux_expire_session(void);

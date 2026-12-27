@@ -1428,6 +1428,7 @@ int kotux_cancel_quiesce(void) {
         kotux_quiesce();
         return error;
     }
+    kotux_network_opened();
     return 0;
 }
 
@@ -1691,6 +1692,7 @@ int kotux_continue(void) {
         pthread_cond_signal(&resumed);
     }
     pthread_mutex_unlock(&sleeping);
+    if (!error) kotux_network_opened();
     return error;
 }
 void kotux_pressure(void) { machine_pressure(); pressure = true; kotux_request(0); }

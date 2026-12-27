@@ -10,6 +10,11 @@
 void machine_ram_output(void *data, size_t size) { (void)data; (void)size; }
 void machine_input(void) {}
 int kotux_running(void) { return 1; }
+void kotux_irq_lock(void) {}
+void kotux_irq_unlock(void) {}
+static int opened, watched; // What Linux hears about
+void kotux_relay_accept(void) { opened++; }
+int kotux_relay_listen(int fd) { assert(fd >= 0); watched++; return 0; }
 
 static int connection(int slot, struct service *owner) {
     int pair[2];
@@ -75,6 +80,7 @@ int main(void) {
     assert(!session_end && !services[FIRST_PORT].listener && !works(SSH_CLIENTS, page));
     visit(&services[SSH]);
     assert(works(0, ssh) && accepted() == 2222 && !accepted());
+    assert(kotux_accept() == -11); // Linux may sleep now, nobody waits
     puts("PASS end of a session with other connections open");
 
     // A page with several servers: every place can be used, more connections wait in line,
@@ -85,8 +91,10 @@ int main(void) {
     listen_as(&services[FIRST_PORT], 8080);
     int visitors[CLIENTS];
     for (int i = 0; i < CLIENTS; i++) visitors[i] = visit(&services[FIRST_PORT]);
+    watched = 0;
     for (int i = SSH_CLIENTS; i < CLIENTS; i++) assert(accepted() == 8080);
-    assert(!accepted());
+    // Once for each listener. Those that wait in line are found after the next disconnect.
+    assert(kotux_accept() == -11 && watched == 2);
     visit(&services[SSH]);
     assert(accepted() == 2222);
     kotux_disconnect(clients[SSH_CLIENTS].fd - 1);
@@ -94,4 +102,32 @@ int main(void) {
     for (int i = SSH_CLIENTS + 1; i < CLIENTS; i++) assert(works(i, visitors[i - SSH_CLIENTS]));
     assert(works(SSH_CLIENTS, visitors[CLIENTS - SSH_CLIENTS]));
     puts("PASS many connections at once");
+
+    // A visitor from outside the network of a port is refused. Others may still wait then.
+    kotux_pause_network();
+    for (int i = 0; i < CLIENTS; i++) if (clients[i].fd) kotux_disconnect(clients[i].fd - 1);
+    listen_as(&services[FIRST_PORT], 8080);
+    services[FIRST_PORT].address = htonl(0x0a000001);
+    services[FIRST_PORT].mask = ~0u;
+    visit(&services[FIRST_PORT]);
+    int none = -11;
+    for (int i = 0; i < 100 && none == -11; i++) if ((none = kotux_accept()) == -11) usleep(1000);
+    assert(none == -1 && kotux_accept() == -11);
+    puts("PASS visitors from elsewhere");
+
+    // Linux hears about a port that is opened while it runs.
+    kotux_pause_network();
+    assert(!opened && !session_end && kotux_begin_session(0, 10) == 0 && !opened);
+    struct sockaddr_in address = {0};
+    socklen_t size = sizeof address;
+    const int probe = make_listener(0, htonl(INADDR_LOOPBACK), 0);
+    assert(probe >= 0 && !getsockname(probe, (struct sockaddr *)&address, &size));
+    close(probe);
+    const uint16_t port = ntohs(address.sin_port);
+    kotux_listener(port, "test");
+    assert(!kotux_forward(port, guests[port].id, 0, 0, 0) && opened == 1);
+    assert(kotux_accept() == -11);
+    kotux_network_opened(); // nothing new
+    assert(opened == 1);
+    puts("PASS news about ports");
 }

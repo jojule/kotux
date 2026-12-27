@@ -9,10 +9,16 @@
 #include <fcntl.h>
 #include <ifaddrs.h>
 #include <net/if.h>
+#include <netinet/tcp.h>
 #include <pthread.h>
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+
+extern void kotux_irq_lock(void);
+extern void kotux_irq_unlock(void);
+extern void kotux_relay_accept(void);
+extern int kotux_relay_listen(int fd);
 
 static pthread_mutex_t network = PTHREAD_MUTEX_INITIALIZER;
 static uint16_t ssh_port;
@@ -25,6 +31,7 @@ static struct kotux_port guests[UINT16_MAX + 1];
 enum { SSH, FIRST_PORT, SERVICES = 33, CLIENTS = 64, SSH_CLIENTS = 8 };
 struct service {
     int listener; // descriptor + 1, zero when unused
+    bool watched; // Linux hears about connections to it
     uint16_t target;
     uint32_t address, mask;
 };
@@ -60,6 +67,21 @@ static int make_listener(uint16_t port, uint32_t address, unsigned index) {
         return -1;
     }
     return fd;
+}
+
+// Linux has to call kotux_accept() once for each new listener. After that the
+// listener wakes it. It also calls it when it starts and after a restore.
+// Never call this with the network locked.
+void kotux_network_opened(void) {
+    bool news = false;
+    pthread_mutex_lock(&network);
+    for (int i = 0; i < SERVICES; i++) news |= services[i].listener && !services[i].watched;
+    pthread_mutex_unlock(&network);
+    if (!news) return;
+    kotux_irq_lock();
+    int state = kotux_running();
+    if (state == 1 || state == 3) kotux_relay_accept();
+    kotux_irq_unlock();
 }
 
 int kotux_setup_network(uint16_t port) {
@@ -197,7 +219,7 @@ static int bind_port(uint16_t port, unsigned index, uint32_t address, uint32_t m
     if (!slot) return ENOSPC;
     int fd = make_listener(port, address ? address : htonl(INADDR_LOOPBACK), index);
     if (fd < 0) return errno;
-    *slot = (struct service){fd + 1, port, address, mask};
+    *slot = (struct service){.listener = fd + 1, .target = port, .address = address, .mask = mask};
     return 0;
 }
 static int forward(uint16_t port, uint64_t id, unsigned index, uint32_t address, uint32_t seconds) {
@@ -218,6 +240,7 @@ static int forward(uint16_t port, uint64_t id, unsigned index, uint32_t address,
     if (!error && seconds)
         session_end = clock_gettime_nsec_np(CLOCK_MONOTONIC) + seconds * 1000000000ULL;
     pthread_mutex_unlock(&network);
+    if (!error && port) kotux_network_opened();
     return error;
 }
 int kotux_begin_session(uint16_t port, uint32_t seconds) {
@@ -251,16 +274,25 @@ uint16_t kotux_destination(int fd) {
     pthread_mutex_unlock(&network);
     return port;
 }
+// Returns a descriptor, -11 (Linux EAGAIN) if nobody waits, or -1 if somebody
+// may still wait although this call accepted nobody. A listener that is full or
+// has none waiting is asked again after its next connection, or after a
+// kotux_disconnect(). The ports of a session that is over are about to be closed.
 int kotux_accept(void) {
     const bool expired = kotux_session_expired();
     pthread_mutex_lock(&network);
-    int fd = -1;
+    int fd = -1, nobody = -11;
     // Rotate across ports and preserve the separate SSH quota in test builds.
     for (int tried = 0; tried < SERVICES; tried++) {
         int i = next_service;
         next_service = (next_service + 1) % SERVICES;
         struct service *s = &services[i];
         if (!s->listener || (expired && i != SSH)) continue;
+        // Watch first, then look. So a connection can't come between the two.
+        if (!s->watched) {
+            s->watched = !kotux_relay_listen(s->listener - 1);
+            if (!s->watched) nobody = -1;
+        }
         int j = ssh_port && i != SSH ? SSH_CLIENTS : 0;
         int limit = i == SSH ? SSH_CLIENTS : CLIENTS;
         while (j < limit && clients[j].fd) j++;
@@ -269,18 +301,24 @@ int kotux_accept(void) {
         socklen_t size = sizeof peer;
         machine_ram_output(&peer, sizeof peer);
         fd = accept(s->listener - 1, (struct sockaddr *)&peer, &size);
-        if (fd < 0) continue;
-        if (nonblocking(fd) || ((peer.sin_addr.s_addr ^ s->address) & s->mask)) {
-            close(fd);
-            fd = -1;
+        if (fd < 0) {
+            if (errno != EAGAIN) nobody = -1;
             continue;
         }
+        if (nonblocking(fd) || ((peer.sin_addr.s_addr ^ s->address) & s->mask)) {
+            close(fd);
+            fd = nobody = -1;
+            continue;
+        }
+        // The sender has decided what goes out now. Never wait for more.
+        int yes = 1;
+        (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &yes, sizeof yes);
         clients[j].fd = fd + 1;
         clients[j].owner = s;
         break;
     }
     pthread_mutex_unlock(&network);
-    return fd;
+    return fd < 0 ? nobody : fd;
 }
 static int relay_result(ssize_t n) {
     // Linux EAGAIN is 11. Other negative results close the relay.
