@@ -73,17 +73,33 @@ static void finish_unsharing(void) {
 }
 
 // Flushes of the disk. They have numbers, only one is under way at a time, and each
-// covers all requests that came before it began.
+// covers all requests that came before it began. A thread makes them all: storage can
+// stall for half a second even if the last thousand took microseconds.
 static struct {
     pthread_mutex_t lock;
     pthread_cond_t request;
-    bool started, here; // on a thread, on a vCPU
-    uint64_t wanted, begun;
-    atomic_uint_fast64_t done, failed;
-    atomic_uint_fast64_t written; // bytes since the last one began
-    atomic_uint quick;            // how many of the last ones took less than a moment
-    atomic_bool slow;             // One is under way that may take longer.
-} flushes = {.lock = PTHREAD_MUTEX_INITIALIZER, .request = PTHREAD_COND_INITIALIZER};
+    bool started;
+    atomic_uint_fast64_t wanted, begun, done;
+    atomic_uint_fast64_t since; // when the one under way began, or 0
+    pthread_mutex_t file;       // held during each fsync of the file, also for a save
+    atomic_bool lost;           // Some data did not reach storage.
+} flushes = {.lock = PTHREAD_MUTEX_INITIALIZER, .request = PTHREAD_COND_INITIALIZER, .file = PTHREAD_MUTEX_INITIALIZER};
+
+// The threads that flush and make requests do little but wait for storage, and a guest task
+// waits for them. So they come before the vCPUs. Otherwise they can wait up to a millisecond
+// for a core. A thread without work sleeps at once.
+// If it looked out for more, it would keep a core, and on a phone with two fast ones the vCPU
+// that wants to go on would have to wait for it.
+static bool start_thread(void *(*work)(void *), void *argument) {
+    pthread_t thread;
+    pthread_attr_t attributes;
+    if (pthread_attr_init(&attributes)) return false;
+    pthread_attr_set_qos_class_np(&attributes, QOS_CLASS_USER_INITIATED, 0);
+    pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
+    const bool ok = !pthread_create(&thread, &attributes, work, argument);
+    pthread_attr_destroy(&attributes);
+    return ok;
+}
 
 // A vCPU can wait that long without holding up others noticeably. Much is over sooner than
 // a task in Linux can fall asleep and wake up again. Doze, as in Channel.h, until the
@@ -96,25 +112,56 @@ static void doze(atomic_uint_fast64_t *number, uint64_t enough) {
                          : "=&r"(seen) : "r"(number), "r"(value) : "cc", "memory");
 }
 
-static void count_written(size_t size) { flushes.written += size; }
+// The small requests that vCPUs make themselves right now: when each began, or 0. If one takes
+// more than a millisecond, storage has stalled. Then no other vCPU may begin one, or it gets
+// stuck as well, and with two vCPUs that would be the whole guest. It can still happen if two
+// begin within the same millisecond.
+enum { CALLS = 32 }; // more than there are vCPUs
+static atomic_uint_fast64_t calls_here[CALLS];
 
-// Will a flush be over in a moment? Then the thread would bring nothing, and on a
-// busy device it can take far longer to get a core than to flush.
-static bool will_be_quick(void) {
-    return flushes.quick >= 8 && flushes.written < 128 << 10 && !storage_busy();
+static int begin_here(int hint) {
+    const uint64_t now = RAW_NOW();
+    for (int i = hint % CALLS;; i = (i + 1) % CALLS) {
+        uint64_t none = 0;
+        if (!calls_here[i] && atomic_compare_exchange_strong(&calls_here[i], &none, now)) return i;
+    }
+}
+static void end_here(int i) { calls_here[i] = 0; }
+
+static bool any_since(const atomic_uint_fast64_t *calls, int n, uint64_t time) {
+    const uint64_t now = RAW_NOW();
+    for (int i = 0; i < n; i++) {
+        const uint64_t since = calls[i];
+        if (since && now > since + time) return true;
+    }
+    return false;
+}
+
+// Some data is not in storage, and nobody can tell whose. From now on no flush and no write
+// succeeds, and no save is published.
+static void lose_disk(void) {
+    flushes.lost = true;
+    machine_disk_failed();
+}
+
+// Every flush of the live disk goes through here. Darwin may report an error only once, to
+// whoever flushes next. So it counts for everybody. Only one flush runs at a time, or the guest
+// could learn of a success right before a save learns of the error. If storage is full, the
+// data stays in memory, and a later flush stores it. Then a save can try again.
+static int sync_disk(void) {
+    int error;
+    pthread_mutex_lock(&flushes.file);
+    do error = fsync(kotux_disk_fd) ? errno : 0; while (error == EINTR);
+    if (error && error != ENOSPC) lose_disk();
+    pthread_mutex_unlock(&flushes.file);
+    return error ? fail(error) : 0;
 }
 
 static void flush_once(uint64_t number) {
-    const uint64_t start = RAW_NOW();
-    flushes.slow = !will_be_quick();
-    flushes.written = 0;
-    if (fsync(kotux_disk_fd)) {
-        // Darwin may report an error only once. Never save after it.
-        machine_disk_failed();
-        flushes.failed = number;
-    }
-    flushes.quick = RAW_NOW() - start < MOMENT ? flushes.quick + 1 : 0;
-    flushes.slow = false;
+    flushes.since = RAW_NOW();
+    // Linux doesn't try again, and may go on as if nothing had happened.
+    if (sync_disk() && !flushes.lost) lose_disk();
+    flushes.since = 0;
     flushes.done = number;
 }
 
@@ -122,7 +169,7 @@ static void *flush_disk(void *unused) {
     (void)unused;
     for (;;) {
         pthread_mutex_lock(&flushes.lock);
-        while (flushes.wanted == flushes.begun || flushes.here) pthread_cond_wait(&flushes.request, &flushes.lock);
+        while (flushes.wanted == flushes.begun) pthread_cond_wait(&flushes.request, &flushes.lock);
         const uint64_t number = ++flushes.begun;
         wakers++;
         pthread_mutex_unlock(&flushes.lock);
@@ -136,39 +183,20 @@ static void *flush_disk(void *unused) {
 // Flush everything written so far, and return the number of that flush.
 uint64_t kotux_disk_flush(void) {
     pthread_mutex_lock(&flushes.lock);
-    if (!flushes.started) {
-        pthread_t thread;
-        flushes.started = !pthread_create(&thread, NULL, flush_disk, NULL);
-        if (flushes.started) pthread_detach(thread);
-    }
-    const bool idle = !flushes.here && flushes.wanted == flushes.begun && flushes.done == flushes.begun;
+    if (!flushes.started) flushes.started = start_thread(flush_disk, NULL);
     // One that has begun can miss the last writes.
     const uint64_t number = flushes.wanted = flushes.begun + 1;
-    if (!flushes.started) {
-        flush_once(flushes.begun = number); // one after the other
-        pthread_mutex_unlock(&flushes.lock);
-    } else if (idle && will_be_quick()) {
-        flushes.here = true;
-        flushes.begun = number;
-        pthread_mutex_unlock(&flushes.lock);
-        flush_once(number);
-        pthread_mutex_lock(&flushes.lock);
-        flushes.here = false;
-        if (flushes.wanted != flushes.begun) pthread_cond_signal(&flushes.request);
-        pthread_mutex_unlock(&flushes.lock);
-    } else {
-        pthread_cond_signal(&flushes.request);
-        pthread_mutex_unlock(&flushes.lock);
-        doze(&flushes.done, number);
-    }
+    if (flushes.started) pthread_cond_signal(&flushes.request);
+    else flush_once(flushes.begun = number); // one after the other
+    pthread_mutex_unlock(&flushes.lock);
+    doze(&flushes.done, number);
     return number;
 }
 
-// 1 if the flush is over, 0 if not. -1 if it or a later one has failed: whoever asks
-// that late can't tell which one lost data.
+// 1 if the flush is over, 0 if not. -1 if data was lost, in this flush or before.
 int kotux_disk_flushed(uint64_t number) {
     if (flushes.done < number) return 0;
-    return flushes.failed < number ? 1 : -1;
+    return flushes.lost ? -1 : 1;
 }
 
 // If a flush of the guest is under way in a cut, only that one may learn of an error.
@@ -199,9 +227,7 @@ static struct {
     pthread_mutex_t lock;
     pthread_cond_t request;
     int threads, idle;
-    bool alert;                      // One of them looks for the next request without a signal.
-    uint64_t first;                  // the first and the end of those not begun, in the order
-    atomic_uint_fast64_t last;       // they came
+    uint64_t first, last;            // and the end of those not begun, in the order they came
     int order[PLACES];
     atomic_int begun;                // and not over
     atomic_uint_fast64_t since[HANDS]; // when each thread began the one that it makes, or 0
@@ -212,6 +238,7 @@ static struct {
 static bool make_request(const struct request *r) {
     const uint64_t start = RAW_NOW();
     ssize_t n;
+    if (r->write && flushes.lost) return false;
     if (r->write) {
         n = pwritev(kotux_disk_fd, r->memory, r->pieces, r->offset);
         if (n > 0) machine_disk_write(r->offset, n);
@@ -229,22 +256,12 @@ static bool make_request(const struct request *r) {
 
 static void *serve_disk(void *hand) {
     atomic_uint_fast64_t *since = hand;
-    bool busy = false; // The next request often comes right after the last one.
     pthread_mutex_lock(&requests.lock);
     for (;;) {
         while (requests.first == requests.last) {
-            if (busy && !requests.alert) {
-                const uint64_t next = requests.last + 1;
-                requests.alert = true;
-                pthread_mutex_unlock(&requests.lock);
-                doze(&requests.last, next);
-                pthread_mutex_lock(&requests.lock);
-                requests.alert = busy = false;
-            } else {
-                requests.idle++;
-                pthread_cond_wait(&requests.request, &requests.lock);
-                requests.idle--;
-            }
+            requests.idle++;
+            pthread_cond_wait(&requests.request, &requests.lock);
+            requests.idle--;
         }
         struct request *r = &requests.list[requests.order[requests.first++ % PLACES]];
         r->state = BEGUN;
@@ -257,35 +274,26 @@ static void *serve_disk(void *hand) {
         requests.begun--;
         kotux_disk_wake();
         wakers--;
-        busy = true;
         pthread_mutex_lock(&requests.lock);
     }
     return NULL;
 }
 
 // Could this request hold up its vCPU? A large one can at any time, and for that one a thread
-// costs little. A small one is over in microseconds unless storage is busy, or was slow within
-// the last tenth of a second, or holds up one of the threads right now.
+// costs little. A small one is over in microseconds, but on a phone the thread can wait up to a
+// millisecond for a core. So only hand it over during a save, or if storage was slow within the
+// last tenth of a second, or holds up a thread or another vCPU right now.
 static bool may_wait(size_t size) {
-    if (size >= 128 << 10 || storage_busy() || flushes.slow) return true;
-    const uint64_t now = RAW_NOW();
-    if (now < requests.slow + SECOND / 10) return true;
-    for (int i = 0; i < HANDS; i++) {
-        const uint64_t since = requests.since[i];
-        if (since && now > since + SECOND / 1000) return true;
-    }
-    return false;
+    if (size >= 128 << 10 || storage_busy() || any_since(&flushes.since, 1, MOMENT)) return true;
+    return RAW_NOW() < requests.slow + SECOND / 10 ||
+        any_since(requests.since, HANDS, SECOND / 1000) || any_since(calls_here, CALLS, SECOND / 1000);
 }
 
 static bool hand_over(int place) {
     pthread_mutex_lock(&requests.lock);
     const int waiting = requests.last - requests.first;
-    if (waiting >= requests.idle + requests.alert && requests.threads < HANDS) {
-        pthread_t thread;
-        if (!pthread_create(&thread, NULL, serve_disk, &requests.since[requests.threads])) {
-            requests.threads++;
-            pthread_detach(thread);
-        }
+    if (waiting >= requests.idle && requests.threads < HANDS) {
+        if (start_thread(serve_disk, &requests.since[requests.threads])) requests.threads++;
     }
     const bool ok = requests.threads;
     if (ok) {
@@ -293,7 +301,7 @@ static bool hand_over(int place) {
         requests.order[requests.last % PLACES] = place;
         requests.last++;
         wakers++;
-        if (waiting || !requests.alert) pthread_cond_signal(&requests.request);
+        pthread_cond_signal(&requests.request);
     }
     pthread_mutex_unlock(&requests.lock);
     return ok;
@@ -325,9 +333,22 @@ void kotux_disk_start(int place, bool write, off_t offset) {
     struct request *r = &requests.list[place];
     r->write = write;
     r->offset = offset;
+    // The OS holds up a write during a flush that stalls. So wait until the flush is over. That
+    // costs nothing if the write has to be flushed as well, because this flush can miss it. If
+    // it has taken long already, may_wait() knows that.
+    bool stalls = false;
+    if (write && r->size < 128 << 10 && !any_since(&flushes.since, 1, MOMENT)) {
+        const uint64_t number = flushes.begun;
+        doze(&flushes.done, number);
+        stalls = flushes.done < number; // even if its thread has not noted yet when it began
+    }
     // Without a thread the caller makes the request.
-    if (!may_wait(r->size) || !hand_over(place)) r->state = make_request(r) ? DONE : FAILED;
-    else if (requests.begun < HANDS) doze(&r->state, DONE);
+    if (!(stalls || may_wait(r->size)) || !hand_over(place)) {
+        const int call = begin_here(place);
+        const bool ok = make_request(r);
+        end_here(call);
+        r->state = ok ? DONE : FAILED;
+    } else if (requests.begun < HANDS) doze(&r->state, DONE);
 }
 
 // 0 if the request is not over, 1 if it is, -1 if it failed. 2 if a cut came before it had

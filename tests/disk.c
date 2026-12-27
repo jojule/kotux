@@ -21,15 +21,12 @@
 
 // What checkpoint.c and Linux define
 #define SECOND 1000000000ULL
-// While this clock stands still only slow storage moves it on, however busy the Mac is.
-static atomic_bool still;
-static atomic_uint_fast64_t passed;
-static uint64_t test_time(void) { return still ? passed : clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
-#define RAW_NOW() test_time()
+#define RAW_NOW() clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
 static int kotux_disk_fd = -1;
 static atomic_int failures, wakes;
 static atomic_bool pause_goes_on; // and holds the interrupt lock
 static void machine_disk_failed(void) { failures++; }
+static int fail(int error) { errno = error; return -1; }
 static atomic_bool ram_flush; // is under way
 static void finish_ram_flush(void) { while (ram_flush) usleep(100); }
 static atomic_bool saving;
@@ -47,7 +44,7 @@ void kotux_disk_wake(void) {
 // saves what each CPU has written before the flush began, and nothing newer.
 enum { CPUS = 6, ROUNDS = 1000 };
 static atomic_int written[CPUS], stored[CPUS];
-static atomic_bool hold, broken;
+static atomic_bool hold, broken, full, interrupted;
 static atomic_int calls, under_way, slow_every = 8;
 static _Thread_local int own_calls;
 static int test_fsync(int fd) {
@@ -58,13 +55,11 @@ static int test_fsync(int fd) {
     own_calls++;
     for (int i = 0; i < CPUS; i++) seen[i] = written[i];
     while (hold) usleep(100);
-    if (calls % slow_every == 0) { // longer than a vCPU waits for it
-        usleep(400);
-        passed += SECOND / 2500;
-    }
+    if (calls % slow_every == 0) usleep(400); // longer than a vCPU waits for it
     for (int i = 0; i < CPUS; i++) stored[i] = seen[i];
     under_way--;
-    return broken ? errno = EIO, -1 : 0;
+    if (interrupted) return interrupted = false, errno = EINTR, -1;
+    return broken ? errno = EIO, -1 : full ? errno = ENOSPC, -1 : 0;
 }
 // A system without room for another thread
 static atomic_bool crowded;
@@ -120,7 +115,6 @@ static void machine_disk_write(uint64_t offset, size_t size) {
     (void)offset;
     assert(!cutting);
     marked += size;
-    count_written(size);
 }
 
 static void finished(uint64_t number, int result) {
@@ -153,9 +147,9 @@ static void *wait_for(void *step) {
 }
 static atomic_bool returned;
 static void cut(void) { finish_flush(); returned = true; }
+static void save(void) { assert(!sync_disk()); returned = true; }
 static void end(void) { machine_finish_disk(); returned = true; }
 static void unshared(void) { finish_unsharing(); returned = true; }
-static void flush_here(void) { finished(kotux_disk_flush(), 1); assert(own_calls == 1); }
 
 static void flush_tests(void) {
     uint64_t numbers[4];
@@ -169,46 +163,16 @@ static void flush_tests(void) {
     for (int i = 0; i < 100; i++) finished(kotux_disk_flush(), 1);
     assert(calls == 100 && !failures);
 
-    // The caller does quick flushes itself, unless much was written or a save uses
-    // storage. After a slow one it takes a few quick ones on the thread first.
+    // No CPU flushes by itself, however quick storage has been.
     slow_every = INT_MAX;
-    still = true;
-    for (int i = 0; i < 20; i++) finished(kotux_disk_flush(), 1);
-    int own = own_calls;
-    for (int i = 0; i < 20; i++) finished(kotux_disk_flush(), 1);
-    assert(own_calls == own + 20);
-    count_written(1 << 20);
-    finished(kotux_disk_flush(), 1);
-    saving = true;
-    finished(kotux_disk_flush(), 1);
-    assert(own_calls == own + 20);
-    saving = false;
-    finished(kotux_disk_flush(), 1);
-    assert(own_calls == own + 21);
-    slow_every = 1;
-    finished(kotux_disk_flush(), 1);
-    slow_every = INT_MAX;
-    own = own_calls;
-    for (int i = 0; i < 8; i++) finished(kotux_disk_flush(), 1);
+    const int own = own_calls;
+    for (int i = 0; i < 1000; i++) finished(kotux_disk_flush(), 1);
     assert(own_calls == own);
-    still = false;
-
-    // What another CPU asks for while one flushes itself begins right after that.
     pthread_t thread;
-    hold = true;
-    assert(!pthread_create(&thread, NULL, wait_for, (void *)flush_here));
-    while (!under_way) usleep(100);
-    numbers[0] = kotux_disk_flush();
-    usleep(20000);
-    assert(flushes.here && !kotux_disk_flushed(numbers[0]) && own_calls == own);
-    hold = false;
-    finished(numbers[0], 1);
-    pthread_join(thread, NULL);
 
     // Slow storage: the caller comes back soon. What it asks for meanwhile is not
     // covered by the flush under way, but one more is enough for all of it.
     calls = 100;
-    count_written(1 << 20);
     hold = true;
     numbers[0] = kotux_disk_flush();
     while (calls < 101) usleep(100);
@@ -223,20 +187,52 @@ static void flush_tests(void) {
     assert(calls == 102);
     while (wakes < before + 2) usleep(100);
 
-    // An error reaches everyone who has not asked before it, and nobody after it.
-    count_written(1 << 20);
+    // After an error no flush succeeds any more, because the OS may not report it again.
     hold = broken = true;
     numbers[0] = kotux_disk_flush();
     hold = false;
     finished(numbers[0], -1);
     assert(failures == 1);
     broken = false;
-    finished(kotux_disk_flush(), 1);
+    finished(kotux_disk_flush(), -1);
     assert(kotux_disk_flushed(numbers[0]) == -1 && failures == 1);
+    // The same if a save was the one that learned of it.
+    flushes.lost = false;
+    finished(kotux_disk_flush(), 1);
+    broken = true;
+    assert(sync_disk() && errno == EIO && failures == 2);
+    broken = false;
+    assert(!sync_disk());
+    finished(kotux_disk_flush(), -1);
+    flushes.lost = false;
+    // On a full disk nothing is lost yet, so a save can try again. Linux doesn't.
+    full = true;
+    assert(sync_disk() && errno == ENOSPC && failures == 2 && !flushes.lost);
+    full = false;
+    finished(kotux_disk_flush(), 1);
+    full = true;
+    finished(kotux_disk_flush(), -1);
+    full = false;
+    finished(kotux_disk_flush(), -1);
+    assert(failures == 3);
+    flushes.lost = false;
+    // A signal is no error.
+    interrupted = true;
+    assert(!sync_disk() && !interrupted && failures == 3);
+    // Whoever flushes for a save waits for the flush of a guest and the other way round.
+    hold = true;
+    numbers[0] = kotux_disk_flush();
+    while (!under_way) usleep(100);
+    returned = false;
+    assert(!pthread_create(&thread, NULL, wait_for, (void *)save));
+    usleep(20000);
+    assert(!returned);
+    hold = false;
+    pthread_join(thread, NULL);
+    finished(numbers[0], 1);
 
     // A cut waits for the flush under way, which may have the only report of an error.
     // It must not wait for the next one: the thread can't begin that in the pause.
-    count_written(1 << 20);
     hold = pause_goes_on = true;
     returned = false;
     numbers[0] = kotux_disk_flush();
@@ -253,7 +249,6 @@ static void flush_tests(void) {
 
     // At the end of a guest nothing may be left, not even a thread that wakes Linux.
     machine_finish_disk();
-    count_written(1 << 20);
     pause_goes_on = true;
     returned = false;
     finished(kotux_disk_flush(), 1);
@@ -266,7 +261,7 @@ static void flush_tests(void) {
 
     // All CPUs at once. What a CPU wrote before a flush is stored when that is over, and
     // some of them share a flush. Do that with storage that is often, seldom and never
-    // slow, so that the thread and the vCPUs take turns.
+    // slow.
     for (int i = 0; i < 3; i++) {
         slow_every = (int[]){8, 64, INT_MAX}[i];
         calls = 0;
@@ -306,6 +301,7 @@ static int result(int place) {
     return state;
 }
 static void cut_requests(void) { finish_requests(); returned = true; }
+static void store_here(void) { assert(result(store(1, 4)) == 1 && !handed); }
 // Storage was not slow, and no thread makes a request any more.
 static void quiet(void) {
     machine_finish_disk();
@@ -445,28 +441,50 @@ static void request_tests(void) {
     assert(result(store(0, 3)) == 1 && !handed);
     atomic_store(&requests.since[0], 0);
 
-    // The same goes for a flush of the guest.
-    count_written(1 << 20);
+    // A flush that is over in a moment holds up no request. A write waits for it.
+    slow_every = INT_MAX;
+    for (int i = 0; i < 200; i++) {
+        const uint64_t flush = kotux_disk_flush();
+        requests.slow = 0;
+        assert(result(store(0, i)) == 1 && stored_block(0, i));
+        finished(flush, 1);
+    }
+    // If storage stalls in it, threads make the requests, and no CPU gets stuck.
+    quiet();
     hold = true;
     const uint64_t flush = kotux_disk_flush();
     while (!under_way) usleep(100);
+    requests.slow = 0;
     place = store(0, 2);
     assert(handed && result(place) == 1 && stored_block(0, 2));
+    requests.slow = 0;
+    place = request(false, &back, BLOCK, 0);
+    assert(handed && result(place) == 1);
+    // The same if the thread lost its core right before it could note the time
+    flushes.since = 0;
+    requests.slow = 0;
+    place = store(0, 6);
+    assert(handed && result(place) == 1 && stored_block(0, 6));
     hold = false;
     finished(flush, 1);
     quiet();
     assert(result(store(0, 3)) == 1 && !handed);
 
-    // But not for a flush that will be over in a moment.
-    flushes.quick = 8;
-    flushes.written = 0;
-    hold = true;
-    assert(!pthread_create(&thread, NULL, wait_for, (void *)flush_here));
-    while (!under_way) usleep(100);
-    requests.slow = 0;
-    assert(result(store(0, 4)) == 1 && !handed && stored_block(0, 4));
-    hold = false;
+    // A small request hangs on its CPU. No other CPU may get stuck as well.
+    hold_requests = true;
+    const int calls_before = made;
+    assert(!pthread_create(&thread, NULL, wait_for, (void *)store_here));
+    while (made == calls_before) usleep(100);
+    usleep(3000);
+    assert(!requests.begun);
+    finished(kotux_disk_flush(), 1);
+    place = store(2, 5);
+    assert(handed && !kotux_disk_result(place));
+    hold_requests = false;
+    assert(result(place) == 1 && stored_block(2, 5));
     pthread_join(thread, NULL);
+    for (int i = 0; i < CALLS; i++) assert(!calls_here[i]);
+    quiet();
 
     // Storage holds them up: the caller comes back soon, a few go on at the same time, and
     // there is an end to the places.
@@ -532,6 +550,12 @@ static void request_tests(void) {
     assert(result(request(false, &back, BLOCK, 3 * BLOCK)) == -1 && failures == 3 && announced == BLOCK);
     short_requests = false;
     assert(result(store(0, 7)) == 1 && failures == 3 && stored_block(0, 7));
+
+    // Once data was lost, nothing is written any more, but the guest can still read.
+    flushes.lost = true;
+    assert(result(store(0, 8)) == -1 && stored_block(0, 7));
+    assert(result(request(false, &back, BLOCK, 0)) == 1 && back.version == 7);
+    flushes.lost = false;
 
     // At the end of a guest everything is made, and no result keeps its place.
     hold_requests = true;

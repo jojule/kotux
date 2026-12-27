@@ -79,36 +79,51 @@ take several times as long then.
 So up to four host threads make these calls, and the task sleeps in Linux:
 
 - all calls for 128 KB or more
-- smaller ones while a save, a flush of guest RAM or a flush of the disk that may
-  take long uses storage, while one of the threads has been held up for more than a
-  millisecond, and for a tenth of a second after a call that took that long
+- smaller ones while a save uses storage, during a flush that has taken 250 µs or
+  more, while another call has been held up for more than a millisecond, and for a
+  tenth of a second after a call that took that long
 
-Other small calls take microseconds. For them a thread would cost more than it
-brings, and the vCPU makes them itself. If one is held up after all, that vCPU stands
-still until it is over. A thread that has finished looks out for the
-next call for up to 250 µs, in a low-power state, because waking it takes longer than
-most calls.
+Other small calls take microseconds, also during the flush of guest RAM. For them a
+thread would cost more than it brings: on a phone it can wait up to a millisecond for a
+core. So the vCPU makes them itself. If one is held up after all, that vCPU stands still
+until it is over. Each vCPU notes when it begins such a call, so that the others hand
+theirs over once it has taken a millisecond, and don't get stuck as well.
+
+A thread that has finished sleeps at once. If it looked out for the next call, it would
+keep a core meanwhile, and on a phone with two fast ones the vCPU that wants to go on
+would have to wait for it.
 
 A request also waits while APFS copies the
 [block map of the disk](checkpoints.md#disk-images) after a save or a suspend. The
 driver asks the service before each call, and the task sleeps until then.
 
-A flush takes as long as storage needs. Flushes have numbers, only one is under
-way at a time, and each covers all requests that were over before it began. A host
-thread makes them, and programs that flush at the same time share one. Many flushes
-and requests are over sooner than a task can fall asleep and wake up again. The vCPU
-therefore waits for up to 250 µs, in a low-power state, before the task sleeps.
+A flush takes as long as storage needs, and now and then storage stalls for half a
+second even if thousands of flushes before took microseconds. So a host thread makes
+all of them, never a vCPU. Flushes have numbers, only one is under way at a time, and
+each covers all requests that were over before it began. Programs that flush at the
+same time share one. Most flushes are over sooner than a task can fall asleep and wake
+up again. The vCPU therefore waits for up to 250 µs, in a low-power state, before the
+task sleeps.
 
-Handing over a flush that ends within that time brings nothing. When all cores
-are busy, the thread can even take far longer to get one than the flush takes. So
-the vCPU flushes by itself if the last eight flushes were that quick, less than
-128 KB were written since, and neither a save nor the flush of guest RAM uses
-storage at the moment. If storage stalls just then, that vCPU stands still.
+If a flush fails, some data did not reach storage. The OS may report that only once, and
+nobody can tell whose data it was. So from then on every flush and every write fails until
+the guest starts again, and no save is published. Nothing after a failed flush in the same
+request is written either. The commit record of ext4's journal is such a request, and it
+must never name blocks that are not in storage. There is one exception: if storage is full,
+the data stays in memory, and a later flush stores it. So a save whose own flush fails for
+that reason is tried again. A flush of the guest is not, because Linux has learned of the
+error by then.
 
-Only one flush runs at a time, and a task that sleeps gives its vCPU to others. So
-several programs that flush small writes all the time get less done than with a flush
-on each vCPU. Flushing there while guest RAM is being flushed as well would be faster,
-but would hold up everything else on these vCPUs whenever storage is slow.
+A small write that comes during a flush first waits for its end, for up to 250 µs. If
+storage stalls in the flush, the OS would hold up the write as well. This costs little,
+because a flush can miss a write that comes after it began.
+
+These threads run before the vCPUs. They need a core only for microseconds, but a task
+waits for them.
+
+Only one flush runs at a time. So several programs that flush small writes all the
+time get less done than with a flush on each vCPU. But then the OS could report an error
+to one of these flushes only, and another program would believe that its data is stored.
 
 An interrupt wakes the task. It goes to the vCPU on which the task fell asleep.
 The task also looks again by itself after 48 ms, because no interrupt comes from

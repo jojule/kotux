@@ -430,9 +430,7 @@ static int marker(struct marker *m, bool publish) {
 // Called on any Linux CPU, and by the threads that use the disk for it. Do not
 // publish a generation after a failed read, write, short transfer or barrier.
 void machine_disk_failed(void) { store.disk_error = EIO; }
-static void count_written(size_t size);
 void machine_disk_write(uint64_t offset, size_t size) {
-    count_written(size);
     if (offset >= store.disk_bytes || !size || size > store.disk_bytes - offset) return;
     for (size_t i = offset / BLOCK; i <= (offset + size - 1) / BLOCK; i++)
         store.blocks[i] = 1;
@@ -717,7 +715,7 @@ static int commit(bool background) {
     if (capture_ram(slot, r, &batch) || inject("ram")) goto retry;
     record_phase(KOTUX_DISK_SYNC, 0);
     finish_unsharing();
-    if (fsync(kotux_disk_fd)) goto retry;
+    if (sync_disk()) goto retry;
     finish_flush();
     if (store.disk_error) { errno = store.disk_error; goto retry; }
     path(file, slot, "ext4");
@@ -1022,6 +1020,7 @@ void machine_reset_checkpoint(void) {
     globals(cold_boot, true);
     memset(&store, 0, sizeof store);
     store.lock = store.ram = -1;
+    flushes.lost = false;
     request = lastError = 0;
     clock_offset = changed = duration = pause_ms = capture_wait_ms = 0;
     ready = retiring = pressure = input_pending = false;
@@ -1217,19 +1216,19 @@ static void flush_all(void) {
 // areas can fill up again within a second. Then little is left for the time after.
 static void *prepare_save(void *unused) {
     (void)unused;
-    store.sync_error = fsync(kotux_disk_fd) ? errno : 0;
+    store.sync_error = sync_disk() ? errno : 0;
     pack.ready = false;
     if (pressure || !copies_ram() || !prepare_ram()) preparation.clone = true;
     for (;;) {
         if (preparation.clone && !store.sync_error) flush_all();
-        if (!cut_short() && !store.sync_error && fsync(kotux_disk_fd)) store.sync_error = errno;
+        if (!cut_short() && !store.sync_error && sync_disk()) store.sync_error = errno;
         while (!hold_flusher(true) && !cut_short()) {}
         if (preparation.clone || pressure || (copies_ram() && prepare_ram())) break;
         hold_flusher(false);
         preparation.clone = true;
     }
     // The guest may have written files while the flusher finished.
-    if (!cut_short() && !store.sync_error && fsync(kotux_disk_fd)) store.sync_error = errno;
+    if (!cut_short() && !store.sync_error && sync_disk()) store.sync_error = errno;
     pthread_mutex_lock(&preparation.lock);
     preparation.state = READY;
     pthread_mutex_unlock(&preparation.lock);
@@ -1259,10 +1258,10 @@ static void finish_preparation(void) {
     while (check_preparation() == RUNNING) usleep(10000);
 }
 
-// Does a save or the flush of guest RAM use storage now?
+// Does a save use storage now? The flush of guest RAM doesn't count: with programs that
+// change much memory it goes on nearly all the time, and storage rarely stalls for it.
 static bool storage_busy(void) {
-    return kotux_state != 1 || preparation.state == RUNNING || flusher.running ||
-        disk_state & (READ_ONLY | CLOSED);
+    return kotux_state != 1 || preparation.state == RUNNING || disk_state & (READ_ONLY | CLOSED);
 }
 
 void machine_release(void) {
@@ -1569,7 +1568,7 @@ int kotux_after_sync(void) {
         record_phase(KOTUX_PREFLUSH, 0);
         if (start_preparation(false)) return -1;
     }
-    store.sync_error = fsync(kotux_disk_fd) ? errno : 0;
+    store.sync_error = sync_disk() ? errno : 0;
     pack.ready = false;
     if (!pressure && !(copies_ram() && prepare_ram()) && !hurry && !store.sync_error &&
         (msync(kotux_ram, kotux_ram_bytes(), MS_SYNC) || fsync(store.ram)))

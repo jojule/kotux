@@ -17,7 +17,7 @@ Sleep in Linux while the host waits for storage, instead of holding up a CPU.
  
  struct ivd {
  	int fd;
-@@ -17,41 +22,173 @@
+@@ -17,41 +22,176 @@
  static char ivd_file[1024];
  module_param_string(file0, ivd_file, sizeof(ivd_file), 0444);
  
@@ -193,7 +193,10 @@ Sleep in Linux while the host waits for storage, instead of holding up a CPU.
 -			break;
 -		}
 -		if (err != size)
-+	for (done = 0; done < bio->bi_iter.bi_size; done += size) {
++	/* Never write the commit record of a journal after a flush that failed, and nothing
++	 * after a part that failed. Linux takes all of the bio for failed.
++	 */
++	for (done = 0; !bio->bi_status && done < bio->bi_iter.bi_size; done += size) {
 +		size = bio->bi_iter.bi_size - done;
 +		if ((bio_op(bio) != REQ_OP_READ && bio_op(bio) != REQ_OP_WRITE) ||
 +		    !ivd_request(bio, done, &size)) {
@@ -209,7 +212,7 @@ Sleep in Linux while the host waits for storage, instead of holding up a CPU.
  	}
 -	if (bio->bi_opf & REQ_FUA && host_fsync(ivd->fd, 0) < 0)
 +	/* The host itself notes a failed flush. */
-+	if (bio->bi_opf & REQ_FUA && !ivd_flush())
++	if (bio->bi_opf & REQ_FUA && !bio->bi_status && !ivd_flush())
  		bio->bi_status = BLK_STS_IOERR;
 -	if (bio->bi_status == BLK_STS_IOERR) {
 -		extern void machine_disk_failed(void);
@@ -218,7 +221,7 @@ Sleep in Linux while the host waits for storage, instead of holding up a CPU.
  	bio_endio(bio);
  }
  
-@@ -68,6 +205,10 @@
+@@ -68,6 +208,10 @@
  	ivd_major = register_blkdev(0, "ivd");
  	if (ivd_major < 0)
  		return ivd_major;
@@ -229,7 +232,7 @@ Sleep in Linux while the host waits for storage, instead of holding up a CPU.
  
  	if (*ivd_file) {
  		ssize_t ivd_size;
-@@ -105,4 +246,5 @@
+@@ -105,4 +249,5 @@
  void kotux_disk_rebind(void)
  {
  	ivd0.fd = kotux_disk_fd;
