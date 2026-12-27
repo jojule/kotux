@@ -1,0 +1,82 @@
+Kotux changes on 2026-12-23
+Let the page cache use folios of many pages.
+
+The page cache handled each 4 KiB page of a file on its own: allocation,
+accounting, block reservation, writeback and reclaim. Linux can do all of
+that for up to 2 MiB at a time, but only offers it together with transparent
+huge pages. Enable those with a processor that reports no huge page table
+entries. Files are still mapped page by page, and anonymous memory does not
+change. Memory compaction comes with it. Do not let it run in the
+background.
+
+diff --git a/arch/ish/Kconfig b/arch/ish/Kconfig
+--- a/arch/ish/Kconfig
++++ b/arch/ish/Kconfig
+@@ -18,6 +18,7 @@
+ 	select HAVE_EFFICIENT_UNALIGNED_ACCESS
+ 	select DCACHE_WORD_ACCESS
+ 	select ARCH_SUPPORTS_PER_VMA_LOCK
++	select HAVE_ARCH_TRANSPARENT_HUGEPAGE
+ 
+ choice
+ 	prompt "Link type"
+diff --git a/arch/ish/include/asm/pgtable.h b/arch/ish/include/asm/pgtable.h
+--- a/arch/ish/include/asm/pgtable.h
++++ b/arch/ish/include/asm/pgtable.h
+@@ -137,4 +137,40 @@
+ 
+ #define update_mmu_cache(vma, addr, ptep) do { } while (0)
+ 
++#ifdef CONFIG_TRANSPARENT_HUGEPAGE
++/*
++ * The page cache uses folios of many pages, always mapped page by page. That
++ * needs CONFIG_TRANSPARENT_HUGEPAGE. There are no huge entries, neither for
++ * files nor for anonymous memory: with this at 0 no code path creates one,
++ * and kotux_translate knows nothing of them. Generic code still has to compile.
++ */
++#define has_transparent_hugepage() 0
++#define pmd_trans_huge(pmd)	((void)(pmd), 0)
++
++#define __pmd_pte(pmd)		__pte(pmd_val(pmd))
++#define __pte_pmd(pte)		__pmd(pte_val(pte))
++#define pmd_young(pmd)		pte_young(__pmd_pte(pmd))
++#define pmd_dirty(pmd)		pte_dirty(__pmd_pte(pmd))
++#define pmd_write(pmd)		pte_write(__pmd_pte(pmd))
++#define pmd_mkold(pmd)		__pte_pmd(pte_mkold(__pmd_pte(pmd)))
++#define pmd_mkyoung(pmd)	__pte_pmd(pte_mkyoung(__pmd_pte(pmd)))
++#define pmd_mkclean(pmd)	__pte_pmd(pte_mkclean(__pmd_pte(pmd)))
++#define pmd_mkdirty(pmd)	__pte_pmd(pte_mkdirty(__pmd_pte(pmd)))
++#define pmd_wrprotect(pmd)	__pte_pmd(pte_wrprotect(__pmd_pte(pmd)))
++#define pmd_mkwrite_novma(pmd)	__pte_pmd(pte_mkwrite_novma(__pmd_pte(pmd)))
++#define pmd_modify(pmd, prot)	__pte_pmd(pte_modify(__pmd_pte(pmd), prot))
++#define pmd_mkinvalid(pmd)	(pmd)
++#define pmd_mkhuge(pmd)		(pmd)
++#define pmdp_establish		generic_pmdp_establish
++#define HPAGE_SHIFT		PMD_SHIFT
++#define HPAGE_SIZE		PMD_SIZE
++#define HPAGE_MASK		PMD_MASK
++#define pfn_pmd(pfn, prot)	__pte_pmd(pfn_pte(pfn, prot))
++#define update_mmu_cache_pmd(vma, addr, pmdp) do { } while (0)
++static inline void set_pmd_at(struct mm_struct *mm, unsigned long addr, pmd_t *pmdp, pmd_t pmd)
++{
++	*pmdp = pmd;
++}
+ #endif
++
++#endif
+diff --git a/mm/compaction.c b/mm/compaction.c
+--- a/mm/compaction.c
++++ b/mm/compaction.c
+@@ -1918,7 +1918,12 @@
+  * aggressively the kernel should compact memory in the
+  * background. It takes values in the range [0, 100].
+  */
++#ifdef CONFIG_ISH
++/* No wakeups twice a second, and no moved pages for the next checkpoint. */
++static unsigned int __read_mostly sysctl_compaction_proactiveness = 0;
++#else
+ static unsigned int __read_mostly sysctl_compaction_proactiveness = 20;
++#endif
+ static int sysctl_extfrag_threshold = 500;
+ static int __read_mostly sysctl_compact_memory;
+ 
