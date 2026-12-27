@@ -63,9 +63,10 @@ void emu_sync_vectors(struct pt_regs *r, bool release) {
     if (release) vectors[id] = NULL;
 }
 
-// The guest mmap read lock and the vCPU pin span the complete turn, including
-// nested translation requests. No machine pointer is kept on a saved stack
-// across handle_cpu_trap (which can migrate to another host thread).
+// Interrupts stay off for the complete turn, including nested translation
+// requests. A TLB flush by another CPU waits for its end. No machine pointer
+// is kept on a saved stack across handle_cpu_trap (which can migrate to
+// another host thread).
 static __attribute__((noinline)) void run_user(int id, struct pt_regs *r) {
     struct machine *m = server_machine;
     struct processor *p = &m->cpu[id];
@@ -121,10 +122,9 @@ static __attribute__((noinline)) void run_user(int id, struct pt_regs *r) {
 void emu_run(struct emu *emu) {
     struct pt_regs *r = emu_pt_regs(emu);
     for (;;) {
-        int cpu = kotux_hold_program() ? -1 : kotux_slice_begin();
-        if (cpu < 0) r->trap_nr = 0x20;
+        if (kotux_hold_program()) r->trap_nr = 0x20;
         else {
-            run_user(cpu, r);
+            run_user(kotux_slice_begin(), r);
             kotux_slice_end();
         }
         handle_cpu_trap(emu);

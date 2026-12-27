@@ -66,6 +66,15 @@ handles pending interrupts when it enables them, in `cpu_relax()`, in
 at any other point and is never preempted. Most checks find an empty word and
 return without walking the interrupt sources.
 
+## User slices and address space changes
+
+User code runs without holding the mmap lock. Interrupts are off for the whole
+slice, so a CPU acknowledges a TLB flush only after its client has returned.
+Linux sends that flush, and waits for it, before it frees a page, a page table
+or a revoked access right. `kotux_translate()` relies on this when it walks the
+page tables without a lock, and so do copies to and from user memory. Code that
+runs inside a slice must neither sleep nor wait for another CPU.
+
 ## Disk access
 
 The disk driver reads and writes the image with one host call for up to 1 MB of a

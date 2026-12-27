@@ -58,10 +58,14 @@ still works, but it sleeps after 12 µs and Linux then has to wake it.
 | `RUN_USER` | Linux | Load the ARM64 registers, check the translation epoch and begin user execution. |
 | `TRANSLATE` | vCPU | Check the current task's mapping and return a guest RAM page offset or `UINT64_MAX`. |
 | `IDENTIFY` (optional) | vCPU | Verify that an executable address still maps to the supplied RAM page. Return its backing file information if eligible, or `kind = 0`. |
-| `TRAP` | vCPU | Accept the updated registers and exit reason, release the vCPU pin and mapping lock, then handle the event in Linux. |
+| `TRAP` | vCPU | Accept the updated registers and exit reason, take interrupts on this virtual CPU again, then handle the event in Linux. |
 
-Linux holds the task's memory map read lock and pins the virtual CPU for
-the slice. A translation or identification request temporarily hands the
+Linux pins the virtual CPU for the slice and takes no interrupt on it until the
+slice is over. It does not hold the task's memory map lock, so another thread can
+change a mapping meanwhile. Linux then sets `irq` and waits for the end of the slice
+before it frees a page or relies on a revoked access right, and it advances the
+translation epoch before the next slice. So a vCPU that does not yield holds up
+the other thread. A translation or identification request temporarily hands the
 slot back to Linux. Linux fills in the result and hands the same slot back
 to the vCPU, which continues the slice. Only `TRAP` completes a normal slice.
 To read the guest monotonic clock during the slice, add `clock_bias` to

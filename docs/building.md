@@ -132,6 +132,15 @@ buffers of io_uring, where another thread can still see one: they copy with
 Linux's generic code, which calls macOS's `memcpy()`. A value can also be split
 if the copy doesn't start at a multiple of its size.
 
+## Check address space changes
+
+Build `tests/unmap.c` on ARM64 Linux with `gcc -O2 -pthread -static -o unmap
+tests/unmap.c`, copy it to a guest with at least four CPUs and run it. It
+unmaps, protects, moves and replaces memory for 10 seconds while other threads
+read it, directly and through system calls. Repeat it several times. A kernel
+that sends the TLB flush but does not wait for the other CPUs failed 9 of 13
+runs.
+
 ## Check atomic operations
 
 Linux can test its own atomic operations while it boots. Add

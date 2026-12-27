@@ -1,0 +1,249 @@
+Kotux changes on 2026-12-24
+Run user code without the mmap lock.
+
+Every slice held the lock for reading. An mmap, munmap or mprotect in a
+program with several busy threads waited until all of them trapped, usually
+for the next tick. Hold off interrupts during a slice instead. A TLB flush
+then waits for its end, which is all that translations and copies to user
+memory need, as on a real processor. Also use Linux's per-VMA locks for page
+faults, so that they do not wait for changes elsewhere in the address space.
+Read each page table level once: another thread may remove it at any time.
+
+Do not count page faults here. handle_mm_fault() already does, so
+getrusage(), /proc/PID/stat and tools like time showed about twice as many
+as /proc/vmstat.
+
+diff --git a/arch/ish/Kconfig b/arch/ish/Kconfig
+--- a/arch/ish/Kconfig
++++ b/arch/ish/Kconfig
+@@ -17,6 +17,7 @@
+ 	select NEED_PER_CPU_KM
+ 	select HAVE_EFFICIENT_UNALIGNED_ACCESS
+ 	select DCACHE_WORD_ACCESS
++	select ARCH_SUPPORTS_PER_VMA_LOCK
+ 
+ choice
+ 	prompt "Link type"
+diff --git a/arch/ish/kernel/process.c b/arch/ish/kernel/process.c
+--- a/arch/ish/kernel/process.c
++++ b/arch/ish/kernel/process.c
+@@ -191,20 +191,25 @@
+ 	return ksys_mmap_pgoff(addr, len, prot, flags, fd, off >> PAGE_SHIFT);
+ }
+ 
+-/* Bound each translation cache to one EL0 slice. A pending mmap writer
+- * can be waiting on an IPI from this CPU, so service traps before retrying
+- * rather than blocking on the lock. */
++/*
++ * User code runs without the mmap lock, as on a real processor. While a slice
++ * lasts, this CPU takes no interrupt, so it does not acknowledge a TLB flush.
++ * Whoever removes a page, an access right or a page table sends that flush to
++ * all CPUs in mm_cpumask and waits for them before it frees anything. The flush
++ * also ends the slice. The client then drops its grants before it goes on.
++ *
++ * Holding the lock for reading would make every mmap in a program with more
++ * threads wait until the others trap, at worst for a whole tick each.
++ */
+ int kotux_slice_begin(void)
+ {
+-	if (!mmap_read_trylock(current->mm))
+-		return -1;
+-	return get_cpu();
++	local_irq_disable();
++	return smp_processor_id();
+ }
+ 
+ void kotux_slice_end(void)
+ {
+-	put_cpu();
+-	mmap_read_unlock(current->mm);
++	local_irq_enable();
+ }
+ 
+ extern pte_t *virt_to_pte(struct mm_struct *, unsigned long);
+@@ -214,7 +219,7 @@
+ 	pte_t *entry, pte;
+ 
+ 	/* The page table entry carries the rights of the VMA. mprotect rewrites
+-	 * it, and munmap clears it, with the mmap lock held for writing. */
++	 * it and munmap clears it. Both then wait for this slice to end. */
+ 	if (access & VM_READ)
+ 		need |= _PAGE_READ;
+ 	/*
+diff --git a/arch/ish/kernel/uaccess.c b/arch/ish/kernel/uaccess.c
+--- a/arch/ish/kernel/uaccess.c
++++ b/arch/ish/kernel/uaccess.c
+@@ -8,33 +8,26 @@
+ 
+ /* stolen from um */
+ 
++/* The entry for an address of the current task. No lock keeps another thread
++ * from removing a page table, so read each level once. The table itself stays
++ * at least until this CPU next takes an interrupt. */
+ pte_t *virt_to_pte(struct mm_struct *mm, unsigned long addr)
+ {
+-	pgd_t *pgd;
+-	p4d_t *p4d;
+-	pud_t *pud;
+-	pmd_t *pmd;
++	pud_t pud;
++	pmd_t pmd;
+ 
+ 	if (mm == NULL || addr >= TASK_SIZE)
+ 		return NULL;
+ 
+-	pgd = pgd_offset(mm, addr);
+-	if (!pgd_present(*pgd))
+-		return NULL;
+-
+-	p4d = p4d_offset(pgd, addr);
+-	if (!p4d_present(*p4d))
+-		return NULL;
+-
+-	pud = pud_offset(p4d, addr);
+-	if (!pud_present(*pud))
+-		return NULL;
+-
+-	pmd = pmd_offset(pud, addr);
+-	if (!pmd_present(*pmd))
+-		return NULL;
+-
+-	return pte_offset_kernel(pmd, addr);
++	pud = READ_ONCE(*pud_offset(p4d_offset(pgd_offset(mm, addr), addr), addr));
++	if (!pud_present(pud))
++		return NULL;
++
++	pmd = READ_ONCE(pud_pgtable(pud)[pmd_index(addr)]);
++	if (!pmd_present(pmd))
++		return NULL;
++
++	return (pte_t *)pmd_page_vaddr(pmd) + pte_index(addr);
+ }
+ 
+ /* exported for gdb, I guess */
+diff --git a/arch/ish/mm/fault.c b/arch/ish/mm/fault.c
+--- a/arch/ish/mm/fault.c
++++ b/arch/ish/mm/fault.c
+@@ -13,7 +13,7 @@
+  * When a task writes the page after the ones it got last time, map a growing
+  * number of zeroed pages after it, at most 60 KiB. Any other fault starts
+  * over. Under memory pressure or at a cgroup limit this maps nothing: it never
+- * reclaims, waits or invokes the OOM killer. The mmap lock is held.
++ * reclaims, waits or invokes the OOM killer. The mmap or VMA lock is held.
+  */
+ #define FAULT_AHEAD_MAX 15
+ 
+@@ -97,11 +97,52 @@
+ 	vm_fault_t fault;
+ 	int err = -EFAULT;
+ 	unsigned int flags = FAULT_FLAG_DEFAULT | FAULT_FLAG_USER;
++	vm_flags_t access = VM_READ;
+ 
+ 	*code_out = SEGV_MAPERR;
+ 
+ 	if (address >= TASK_SIZE)
+ 		return -EFAULT;
++
++	if (is_write == VM_EXEC) {
++		access = VM_EXEC;
++		flags |= FAULT_FLAG_INSTRUCTION;
++	} else if (is_write) {
++		access = VM_WRITE;
++		flags |= FAULT_FLAG_WRITE;
++	}
++
++	/* Most faults need only their own mapping to stay as it is. */
++	vma = lock_vma_under_rcu(mm, address);
++	if (!vma)
++		goto retry;
++	if (!(vma->vm_flags & access)) {
++		vma_end_read(vma);
++		*code_out = SEGV_ACCERR;
++		return -EFAULT;
++	}
++	fault = handle_mm_fault(vma, address, flags | FAULT_FLAG_VMA_LOCK, NULL);
++	if (!(fault & (VM_FAULT_RETRY | VM_FAULT_COMPLETED))) {
++		if (access == VM_WRITE && !(fault & VM_FAULT_ERROR))
++			fault_ahead(vma, address);
++		vma_end_read(vma);
++	}
++	if (fault_signal_pending(fault, task_pt_regs(current)))
++		return -EFAULT;
++	if (fault & VM_FAULT_COMPLETED)
++		return 0;
++	if (!(fault & VM_FAULT_RETRY)) {
++		if (unlikely(fault & VM_FAULT_ERROR)) {
++			*code_out = SEGV_ACCERR;
++			if (fault & VM_FAULT_OOM)
++				goto out_of_memory;
++			return fault & VM_FAULT_SIGBUS ? -EACCES : -EFAULT;
++		}
++		return 0;
++	}
++	if (fault & VM_FAULT_MAJOR)
++		flags |= FAULT_FLAG_TRIED;
++
+ retry:
+ 	mmap_read_lock(mm);
+ 	vma = find_vma(mm, address);
+@@ -117,18 +158,8 @@
+ 
+ good_area:
+ 	*code_out = SEGV_ACCERR;
+-	if (is_write == VM_EXEC) {
+-		if (!(vma->vm_flags & VM_EXEC))
+-			goto bad_area;
+-		flags |= FAULT_FLAG_INSTRUCTION;
+-	} else if (is_write) {
+-		if (!(vma->vm_flags & VM_WRITE))
+-			goto bad_area;
+-		flags |= FAULT_FLAG_WRITE;
+-	} else {
+-		if (!(vma->vm_flags & VM_READ))
+-			goto bad_area;
+-	}
++	if (!(vma->vm_flags & access))
++		goto bad_area;
+ 
+ 	fault = handle_mm_fault(vma, address, flags, NULL);
+ 
+@@ -140,25 +171,19 @@
+ 		return 0;
+ 
+ 	if (unlikely(fault & VM_FAULT_ERROR)) {
+-		if (fault & VM_FAULT_OOM)
++		if (fault & VM_FAULT_OOM) {
++			mmap_read_unlock(mm);
+ 			goto out_of_memory;
+-		else if (fault & VM_FAULT_SIGSEGV)
++		} else if (fault & VM_FAULT_SIGSEGV)
+ 			goto bad_area;
+ 		else if (fault & VM_FAULT_SIGBUS)
+ 			goto do_sigbus;
+ 		BUG();
+ 	}
+ 
+-	if (flags & FAULT_FLAG_ALLOW_RETRY) {
+-		if (fault & VM_FAULT_MAJOR)
+-			current->maj_flt++;
+-		else
+-			current->min_flt++;
+-		if (fault & VM_FAULT_RETRY) {
+-			flags |= FAULT_FLAG_TRIED;
+-
+-			goto retry;
+-		}
++	if ((flags & FAULT_FLAG_ALLOW_RETRY) && (fault & VM_FAULT_RETRY)) {
++		flags |= FAULT_FLAG_TRIED;
++		goto retry;
+ 	}
+ 
+ 	if ((flags & FAULT_FLAG_WRITE) && !(fault & VM_FAULT_RETRY))
+@@ -180,7 +205,6 @@
+ 	 * A system call gives up instead. The code tells it.
+ 	 */
+ 	*code_out = 0;
+-	mmap_read_unlock(mm);
+ 	pagefault_out_of_memory();
+ 	return 0;
+ }
