@@ -15,8 +15,8 @@
   instead of 0.15, and each open port cost CPU time all day.
 - Never use the host's number of a forwarded connection from before a restore. It could
   belong to a new connection by then, which then stood still or could get old bytes.
-- Use up to 2 MB of the page cache as one piece, and map up to 16 pages at once for a
-  program that fills fresh memory from one end to the other.
+- Map up to 16 pages at once for a program that fills fresh memory from one end to the
+  other.
 - Let the scheduler use idle virtual CPUs. It did not know that they share a cache and
   let a woken task wait behind a busy one.
 - Let an idle virtual CPU wait for up to 50 µs in a low-power state before it sleeps, as

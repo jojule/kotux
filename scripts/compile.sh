@@ -28,7 +28,7 @@ lts_compile() {
     limit=$(awk '/^#define KOTUX_MAX_CPUS / {print $3}' service/resources.h)
     grep -qx "CONFIG_NR_CPUS=$limit" "$out/.config" || { echo "Kernel CPU limit mismatch" >&2; exit 1; }
     for feature in ISH_VIRTUAL_DEVICES SND_PCM VIRTIO_INPUT HAS_DMA HAS_IOMEM INDIRECT_IOMEM DMA_SHARED_BUFFER DRM DRM_VKMS DRM_GEM_DMA_HELPER DRM_VIRTIO_GPU \
-        INPUT_EVDEV INPUT_UINPUT DRM_VGEM SYNC_FILE OVERLAY_FS KEYS CGROUP_BPF VETH BRIDGE BRIDGE_NETFILTER NF_TABLES NF_NAT NF_CT_NETLINK PER_VMA_LOCK TRANSPARENT_HUGEPAGE; do
+        INPUT_EVDEV INPUT_UINPUT DRM_VGEM SYNC_FILE OVERLAY_FS KEYS CGROUP_BPF VETH BRIDGE BRIDGE_NETFILTER NF_TABLES NF_NAT NF_CT_NETLINK PER_VMA_LOCK; do
         grep -qx "CONFIG_$feature=y" "$out/.config" || { echo "Missing CONFIG_$feature" >&2; return 1; }
     done
     "$make" -C "$kernel" -j"${JOBS:-8}" "${args[@]}" ish-kernel

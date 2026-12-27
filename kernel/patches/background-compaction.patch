@@ -1,0 +1,23 @@
+Kotux changes on 2026-12-23, 2026-12-27
+Do not compact memory in the background.
+
+kcompactd looks twice a second whether memory is fragmented, also in a guest at
+rest, and moves pages if it is. Each moved page is a changed one for the next
+checkpoint. Linux still compacts when an allocation needs it.
+
+diff --git a/mm/compaction.c b/mm/compaction.c
+--- a/mm/compaction.c
++++ b/mm/compaction.c
+@@ -1918,7 +1918,12 @@
+  * aggressively the kernel should compact memory in the
+  * background. It takes values in the range [0, 100].
+  */
++#ifdef CONFIG_ISH
++/* No wakeups twice a second, and no moved pages for the next checkpoint. */
++static unsigned int __read_mostly sysctl_compaction_proactiveness = 0;
++#else
+ static unsigned int __read_mostly sysctl_compaction_proactiveness = 20;
++#endif
+ static int sysctl_extfrag_threshold = 500;
+ static int __read_mostly sysctl_compact_memory;
+ 

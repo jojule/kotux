@@ -9,7 +9,7 @@ word-access.patch
 fault-ahead.patch
 lazy-vectors.patch
 free-slices.patch
-large-folios.patch
+background-compaction.patch
 seccomp-address.patch
 idle-poll.patch
 relay-events.patch
