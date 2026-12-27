@@ -52,6 +52,17 @@ uint64_t machine_instructions(void) {
     return total;
 }
 
+// Whose vector registers the slot of a CPU holds, and nobody else does. Most
+// traps need only the general registers. Copying 512 bytes out and back in
+// also moves their cache lines to this core and back. Each CPU uses its own.
+static struct pt_regs *vectors[MACHINE_CPUS];
+void emu_sync_vectors(struct pt_regs *r, bool release) {
+    int id = get_smp_processor_id();
+    if (vectors[id] != r) return;
+    memcpy(r->v, server_machine->cpu[id].regs.simd, sizeof r->v);
+    if (release) vectors[id] = NULL;
+}
+
 // The guest mmap read lock and the vCPU pin span the complete turn, including
 // nested translation requests. No machine pointer is kept on a saved stack
 // across handle_cpu_trap (which can migrate to another host thread).
@@ -60,7 +71,10 @@ static __attribute__((noinline)) void run_user(int id, struct pt_regs *r) {
     struct processor *p = &m->cpu[id];
     struct registers *g = &p->regs;
     memcpy(g->x, r->x, sizeof g->x);
-    memcpy(g->simd, r->v, sizeof g->simd);
+    if (vectors[id] != r) {
+        memcpy(g->simd, r->v, sizeof g->simd);
+        vectors[id] = r;
+    }
     g->pc = r->ip;
     g->sp = r->sp;
     g->thread = r->tls;
@@ -91,7 +105,6 @@ static __attribute__((noinline)) void run_user(int id, struct pt_regs *r) {
         } else _exit(76);
     }
     memcpy(r->x, g->x, sizeof g->x);
-    memcpy(r->v, g->simd, sizeof g->simd);
     r->ip = g->pc;
     r->sp = g->sp;
     r->tls = g->thread;
