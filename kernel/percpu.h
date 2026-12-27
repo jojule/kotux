@@ -51,6 +51,12 @@
 #define this_cpu_try_cmpxchg_8(pcp, ovalp, nval)	raw_cpu_generic_try_cmpxchg(pcp, ovalp, nval)
 #define this_cpu_cmpxchg_8(pcp, oval, nval)	raw_cpu_generic_cmpxchg(pcp, oval, nval)
 
+/* The allocator's fast path. */
+#define this_cpu_try_cmpxchg64(pcp, ovalp, nval)	raw_cpu_generic_try_cmpxchg(pcp, ovalp, nval)
+#define this_cpu_cmpxchg64(pcp, oval, nval)	raw_cpu_generic_cmpxchg(pcp, oval, nval)
+#define this_cpu_try_cmpxchg128(pcp, ovalp, nval)	raw_cpu_generic_try_cmpxchg(pcp, ovalp, nval)
+#define this_cpu_cmpxchg128(pcp, oval, nval)	raw_cpu_generic_cmpxchg(pcp, oval, nval)
+
 #include <asm-generic/percpu.h>
 
 #endif
