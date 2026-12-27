@@ -1,0 +1,192 @@
+Kotux changes on 2026-12-23
+Share deadlines with the timer thread in memory.
+
+Each CPU wrote to a pipe on every entry to and exit from idle. Now only a
+deadline before the thread's next wakeup needs a write. If the thread is
+over 1 ms late, wake it as well. Deadlines use guest monotonic time, so a
+change of the host's date has no effect.
+
+diff --git a/arch/ish/kernel/time_user.c b/arch/ish/kernel/time_user.c
+--- a/arch/ish/kernel/time_user.c
++++ b/arch/ish/kernel/time_user.c
+@@ -2,6 +2,7 @@
+ #include <fcntl.h>
+ #include <poll.h>
+ #include <pthread.h>
++#include <stdatomic.h>
+ #include <stdint.h>
+ #include <unistd.h>
+ #include <user/user.h>
+@@ -15,89 +16,110 @@
+ static int timer_pipe[2];
+ #if TARGET_OS_VISION
+ static pthread_t timer_worker;
++static atomic_int timer_stopping;
+ #endif
+ 
+-/* TODO error handling */
++/*
++ * Deadlines in guest monotonic time, 0 when a CPU has none. A CPU
++ * sets its own. The timer thread takes one out when it fires.
++ *
++ * The thread publishes when it will wake up next, or 0 while it is awake, and
++ * then reads the deadlines again. A CPU stores its deadline before it reads
++ * that time. With both sides sequentially consistent, either the thread sees
++ * the new deadline or the CPU sees that it has to wake the thread. Moving a
++ * deadline later or removing it, as idle entry does, costs no system call.
++ */
++static _Atomic uint64_t deadlines[NR_CPUS];
++static _Atomic uint64_t wakes_at;
+ 
+-struct timer_msg {
+-	int cpu;
+-	int active;
+-	uint64_t expires;
+-};
+-
+-static void *timer_thread(void *fuck)
++static void *timer_thread(void *unused)
+ {
+ 	struct real_poll poll;
+-	int flags;
+-	struct timer {
+-		int active;
+-		uint64_t expires;
+-	} timers[NR_CPUS] = {};
++	uint64_t next = 0;
+ 
+ 	real_poll_init(&poll);
+ 	real_poll_update(&poll, timer_pipe[0], POLLIN, NULL);
+ 
+-	flags = fcntl(timer_pipe[0], F_GETFD);
+-	fcntl(timer_pipe[0], F_SETFD, flags | O_NONBLOCK);
+-
+ 	for (;;) {
+ 		struct timespec timeout;
+ 		struct real_poll_event event;
++		uint64_t now = host_monotonic_nanos(), first = UINT64_MAX;
+ 		int res;
+-		int cpu = -1, i;
+-		uint64_t min_expiration = UINT64_MAX;
+ 
+-		for (i = 0; i < NR_CPUS; i++) {
+-			if (timers[i].active && timers[i].expires < min_expiration) {
+-				min_expiration = timers[i].expires;
+-				cpu = i;
++		for (int i = 0; i < NR_CPUS; i++) {
++			uint64_t expires = atomic_load(&deadlines[i]);
++
++			if (expires && expires <= now) {
++				kotux_irq_lock();
++				if (atomic_compare_exchange_strong(&deadlines[i], &expires, 0))
++					trigger_irq_on_cpu(TIMER_IRQ, i);
++				kotux_irq_unlock();
++				expires = atomic_load(&deadlines[i]);
+ 			}
++			if (expires && expires < first)
++				first = expires;
++		}
++		if (!next || first < next) {
++			next = first;
++			atomic_store(&wakes_at, next);
++			continue;
+ 		}
+ 
+-		if (cpu != -1) {
+-			uint64_t now = host_unix_nanos();
+-			uint64_t delay = timers[cpu].expires - now;
+-			if ((int64_t) delay < 0) /* deal with wraparound */
+-				delay = 0;
++		now = host_monotonic_nanos();
++		if (next != UINT64_MAX) {
++			uint64_t delay = next > now ? next - now : 0;
++
+ 			timeout.tv_nsec = delay % 1000000000;
+ 			timeout.tv_sec = delay / 1000000000;
+ 		}
+-		res = real_poll_wait(&poll, &event, 1, cpu != -1 ? &timeout : NULL);
+-		/* TODO: res < 0 */
++		res = real_poll_wait(&poll, &event, 1, next != UINT64_MAX ? &timeout : NULL);
++		atomic_store(&wakes_at, 0);
++		next = 0;
++		if (res > 0) {
++			char bytes[64];
+ 
+-		if (res > 0) {
+-			struct timer_msg msg;
+-			read(timer_pipe[0], &msg, sizeof(msg));
++			read(timer_pipe[0], bytes, sizeof(bytes));
+ #if TARGET_OS_VISION
+-			if (msg.cpu < 0) {
++			if (atomic_load(&timer_stopping)) {
+ 				real_poll_close(&poll);
+ 				return NULL;
+ 			}
+ #endif
+-			timers[msg.cpu].active = msg.active;
+-			timers[msg.cpu].expires = msg.expires;
+-		} else if (res == 0) {
+-			kotux_irq_lock();
+-			trigger_irq_on_cpu(TIMER_IRQ, cpu);
+-			kotux_irq_unlock();
+-			timers[cpu].active = 0;
+ 		}
+ 	}
+ }
+ 
++static void wake_timer_thread(void)
++{
++	char byte = 0;
++
++	/* A full pipe already wakes the thread. */
++	write(timer_pipe[1], &byte, 1);
++}
++
++/* The host may deliver the thread's wakeup late or lose it. Every CPU that
++ * sets a deadline checks, as the timer IRQs of kotux_wake_timers() make it. */
++#define TIMER_LATE_NS 1000000
++
+ void timer_set_next_event(int cpu, uint64_t ns)
+ {
+-	struct timer_msg msg = { .cpu = cpu,
+-				 .active = ns != UINT64_MAX,
+-				 .expires = host_unix_nanos() + ns };
+-	write(timer_pipe[1], &msg, sizeof(msg));
++	uint64_t now = host_monotonic_nanos(), expires = 0, wakes;
++
++	if (ns < UINT64_MAX - now)
++		expires = now + ns;
++	atomic_store(&deadlines[cpu], expires);
++	if (!expires)
++		return;
++	wakes = atomic_load(&wakes_at);
++	if (expires < wakes || (wakes && now > wakes && now - wakes > TIMER_LATE_NS))
++		wake_timer_thread();
+ }
+ 
+ #if TARGET_OS_VISION
+ void stop_timer(void)
+ {
+-	struct timer_msg end = { .cpu = -1 };
+-	write(timer_pipe[1], &end, sizeof(end));
++	atomic_store(&timer_stopping, 1);
++	wake_timer_thread();
+ 	pthread_join(timer_worker, NULL);
+ 	close(timer_pipe[0]);
+ 	close(timer_pipe[1]);
+@@ -108,6 +130,15 @@
+ {
+ 	/* TODO: handle error */
+ 	pipe(timer_pipe);
++	fcntl(timer_pipe[1], F_SETFL, O_NONBLOCK);
++	/* This runs before any CPU sets a deadline. After a restore each CPU
++	 * sets its own again, on the timer interrupt of kotux_wake_timers(). */
++	for (int i = 0; i < NR_CPUS; i++)
++		atomic_store(&deadlines[i], 0);
++	atomic_store(&wakes_at, 0);
++#if TARGET_OS_VISION
++	atomic_store(&timer_stopping, 0);
++#endif
+ #if TARGET_OS_VISION
+ 	pthread_create(&timer_worker, NULL, timer_thread, NULL);
+ #else
