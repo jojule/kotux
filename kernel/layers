@@ -5,3 +5,4 @@ tlb-generations.patch
 page-rights.patch
 uaccess.patch
 timers.patch
+word-access.patch
