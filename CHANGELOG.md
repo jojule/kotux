@@ -2,6 +2,34 @@
 
 ## 1.1.0-dev · Unreleased
 
+- Run user code without holding the mmap lock, and page faults with the lock of their
+  own mapping only. In a program with several busy threads, `mmap()`, `munmap()` and
+  `mprotect()` used to wait until all of them had trapped, usually for the next tick.
+- Leave idle virtual CPUs alone when a mapping changes. They compare a counter when
+  they return to the program, and drop their translations only if something changed.
+- Describe the 32 pages around an address when a client asks for one, if it wants that
+  (`KOTUX_FEATURE_NEARBY`). About a sixth of the questions is left. Older clients work
+  as before.
+- Wake the port forwarding when there is something to do. It used to look for data and
+  for new connections at every tick, so an answer over a forwarded port took 12 ms
+  instead of 0.15, and each open port cost CPU time all day.
+- Never use the host's number of a forwarded connection from before a restore. It could
+  belong to a new connection by then, which then stood still or could get old bytes.
+- Use up to 2 MB of the page cache as one piece, and map up to 16 pages at once for a
+  program that fills fresh memory from one end to the other.
+- Let the scheduler use idle virtual CPUs. It did not know that they share a cache and
+  let a woken task wait behind a busy one.
+- Let an idle virtual CPU wait for up to 50 µs in a low-power state before it sleeps, as
+  long as that pays off, and share its next deadline with the timer thread in memory.
+- End waits of up to 20 ms on time. A sleep of 10 ms ended 1.2 ms late.
+- Read ext4's journal ahead. `fsync()` often waited until the OS had read the old
+  contents of the journal from storage, and the virtual CPU with it.
+- Copy the vector registers only when a task switches or needs them, look up the current
+  task once per function, and use single instructions for atomic exchanges, bit
+  searches and short copies.
+- Report the address of the program to seccomp filters and in `SIGSYS`. They saw an
+  address inside the kernel.
+- Count page faults once in `getrusage()` and `/proc/PID/stat`.
 - Let a guest task sleep in Linux while the disk waits for storage. The disk driver
   used to wait on a virtual CPU, and every program with a timer or other work on
   that CPU stood still too: at each flush, while the OS held up writes because a lot
