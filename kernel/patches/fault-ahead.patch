@@ -1,0 +1,128 @@
+Kotux changes on 2026-12-23
+Map several fresh pages for a task that writes them in order.
+
+A fault costs a round trip to the client. When a task writes fresh anonymous
+pages in order, map up to 15 more zeroed pages with each fault, doubling
+from one. This never reclaims, waits or invokes the OOM killer, and stops at
+the end of the VMA or page table. It can leave up to 60 KiB unused at the
+end of such a run.
+
+diff --git a/arch/ish/include/asm/processor.h b/arch/ish/include/asm/processor.h
+--- a/arch/ish/include/asm/processor.h
++++ b/arch/ish/include/asm/processor.h
+@@ -28,6 +28,8 @@
+ 		int (*func)(void *);
+ 		void *arg;
+ 	} request;
++	unsigned long anon_next;	/* see fault_ahead */
++	unsigned int anon_ahead;
+ };
+ #define INIT_THREAD \
+ { \
+diff --git a/arch/ish/mm/fault.c b/arch/ish/mm/fault.c
+--- a/arch/ish/mm/fault.c
++++ b/arch/ish/mm/fault.c
+@@ -1,5 +1,92 @@
++#include <linux/memcontrol.h>
+ #include <linux/mm.h>
++#include <linux/mm_inline.h>
++#include <linux/oom.h>
++#include <linux/rmap.h>
++#include <linux/swap.h>
+ #include <linux/uaccess.h>
++#include <linux/userfaultfd_k.h>
++
++/*
++ * A fault costs a round trip to the client, far more than mapping a page
++ * does. Programs mostly fill fresh anonymous memory from one end to the other.
++ * When a task writes the page after the ones it got last time, map a growing
++ * number of zeroed pages after it, at most 60 KiB. Any other fault starts
++ * over. Under memory pressure or at a cgroup limit this maps nothing: it never
++ * reclaims, waits or invokes the OOM killer. The mmap lock is held.
++ */
++#define FAULT_AHEAD_MAX 15
++
++static unsigned int map_ahead(struct vm_area_struct *vma, unsigned long addr, unsigned int nr)
++{
++	const gfp_t gfp = (GFP_HIGHUSER_MOVABLE | __GFP_ZERO | __GFP_NOWARN) & ~__GFP_RECLAIM;
++	struct mm_struct *mm = vma->vm_mm;
++	struct folio *folios[FAULT_AHEAD_MAX];
++	unsigned int got = 0, used = 0;
++	spinlock_t *ptl;
++	pte_t *pte, *first;
++
++	nr = min_t(unsigned long, nr, (pmd_addr_end(addr, vma->vm_end) - addr) >> PAGE_SHIFT);
++	/* A guess without the lock. Do not clear pages that nobody can use. */
++	first = pte_offset_kernel(pmd_off(mm, addr), addr);
++	while (used < nr && pte_none(READ_ONCE(first[used])))
++		used++;
++	nr = used;
++	used = 0;
++	for (; got < nr; got++) {
++		struct folio *folio = vma_alloc_folio(gfp, 0, vma, addr + got * PAGE_SIZE);
++
++		if (!folio)
++			break;
++		if (mem_cgroup_charge(folio, mm, gfp)) {
++			folio_put(folio);
++			break;
++		}
++		/* The page contents are visible before the entry is. */
++		__folio_mark_uptodate(folio);
++		folios[got] = folio;
++	}
++	if (!got)
++		return 0;
++
++	first = pte_offset_map_lock(mm, pmd_off(mm, addr), addr, &ptl);
++	if (first) {
++		if (!check_stable_address_space(mm)) {
++			for (pte = first; used < got && pte_none(ptep_get(pte)); used++, pte++) {
++				struct folio *folio = folios[used];
++				pte_t entry = pte_sw_mkyoung(folio_mk_pte(folio, vma->vm_page_prot));
++
++				folio_add_new_anon_rmap(folio, vma, addr, RMAP_EXCLUSIVE);
++				folio_add_lru_vma(folio, vma);
++				set_pte_at(mm, addr, pte, pte_mkwrite(pte_mkdirty(entry), vma));
++				addr += PAGE_SIZE;
++			}
++			add_mm_counter(mm, MM_ANONPAGES, used);
++		}
++		pte_unmap_unlock(first, ptl);
++	}
++	for (nr = used; nr < got; nr++)
++		folio_put(folios[nr]);
++	return used;
++}
++
++static void fault_ahead(struct vm_area_struct *vma, unsigned long address)
++{
++	struct thread_struct *t = &current->thread;
++	unsigned long next = (address & PAGE_MASK) + PAGE_SIZE;
++	unsigned int nr = 0;
++
++	if (next - PAGE_SIZE == t->anon_next && vma_is_anonymous(vma) && vma->anon_vma &&
++	    !(vma->vm_flags & (VM_SHARED | VM_SPECIAL | VM_LOCKED | VM_RAND_READ)) &&
++	    !userfaultfd_armed(vma)) {
++		nr = clamp(t->anon_ahead * 2, 1, FAULT_AHEAD_MAX);
++		/* The page table of the page that just faulted, no other. */
++		if (next < vma->vm_end && (next & ~PMD_MASK))
++			next += map_ahead(vma, next, nr) * PAGE_SIZE;
++	}
++	t->anon_ahead = nr;
++	t->anon_next = next;
++}
+ 
+ /* stolen from um */
+ 
+@@ -73,7 +160,9 @@
+ 			goto retry;
+ 		}
+ 	}
+-	
++
++	if ((flags & FAULT_FLAG_WRITE) && !(fault & VM_FAULT_RETRY))
++		fault_ahead(vma, address);
+ 	err = 0;
+ 
+ bad_area:
