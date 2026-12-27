@@ -78,8 +78,10 @@ static __attribute__((noinline)) void run_user(int id, struct pt_regs *r) {
         void *base = kotux_translate(p->address & ~4095ULL, perm);
         if (p->command == TRANSLATE) {
             uintptr_t off = (uintptr_t)base - (uintptr_t)kotux_ram;
-            p->offset = base && off < kotux_ram_bytes() ? off : UINT64_MAX;
-            if (perm == WRITE_PAGE && p->offset != UINT64_MAX) machine_ram_translation(off);
+            bool valid = base && off < kotux_ram_bytes();
+            if (perm == WRITE_PAGE && valid) machine_ram_translation(off);
+            // The client polls next to this. Write the slot last and only once.
+            p->offset = valid ? off : UINT64_MAX;
         } else if (p->command == IDENTIFY && perm == EXEC_PAGE) {
             memset(p->image, 0, sizeof p->image);
             unsigned long offset = 0;
