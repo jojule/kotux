@@ -28,6 +28,11 @@ for (const html of [home, releases]) {
   assert(html.includes(`href="${repository}/releases/tag/${tag}"`))
   assert(html.includes(`href="${repository}/releases/download/${tag}/kotux-${tag.slice(1)}-source.tar.gz"`))
 }
+const spotlight = home.match(/<aside [^>]*id="tuxigami"[^>]*>([\s\S]*?)<\/aside>/)?.[1]
+assert(spotlight?.includes('href="https://tuxigami.com/"'))
+assert(spotlight.includes('href="https://apps.apple.com/app/id6849389133"'))
+assert(existsSync('dist/tuxigami/laptop-2000.webp'))
+assert(existsSync('dist/fonts/instrument-serif-license.txt'))
 const about = home.match(/id="about">([\s\S]*?)<\/section>/)?.[1]
 assert(about.includes('href="https://jole.fi/" rel="author">Joonas Lehtinen</a>'))
 assert(existsSync('dist/octicons-license.txt'))
@@ -65,6 +70,7 @@ assert(home.includes('<em>siemenkota</em>') && home.includes('<em>kota</em>'))
 for (const value of ['../VERSION','../kernel/release']) assert(home.includes(read(value).trim()))
 for (const path of paths) {
   const html = read(filename(path))
+  assert.equal(html.includes('id="tuxigami"'), path === '/', path)
   assert(html.includes('<a class="github" href="' + repository + '" aria-label="Kotux on GitHub"'), path)
   assert(html.includes('octicon-mark-github'), path)
   assert(html.includes(`<a href="${repository}/issues">GitHub Issues</a>`), path)

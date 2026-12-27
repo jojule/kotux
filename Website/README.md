@@ -65,6 +65,11 @@ for conflicting apex DNS records and sign in with Wrangler. An explicit
 domain. Running the script without a mode exits without publishing.
 
 Original site code and artwork use the [MIT license](../LICENSES/MIT.txt).
-Inter Tight and IBM Plex Mono are served locally with their respective
-font licenses in `dist/fonts/`. The GitHub mark comes from GitHub's Octicons.
-The build includes its MIT license in `dist/octicons-license.txt`.
+Inter Tight, Instrument Serif and IBM Plex Mono are served locally with
+their respective font licenses in `dist/fonts/`. The GitHub mark comes from
+GitHub's Octicons. The build includes its MIT license in `dist/octicons-license.txt`.
+
+The homepage uses the [Tuxigami](https://tuxigami.com/) photo and app icon
+and Apple's [App Store badge](https://developer.apple.com/app-store/marketing/guidelines/).
+The site's MIT license excludes these assets in `public/tuxigami/`.
+Their respective owners retain all rights.

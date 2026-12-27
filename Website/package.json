@@ -15,6 +15,7 @@
   "devDependencies": {
     "@fontsource-variable/inter-tight": "5.3.1",
     "@fontsource/ibm-plex-mono": "5.3.2",
+    "@fontsource/instrument-serif": "5.3.1",
     "@primer/octicons": "19.43.0",
     "marked": "18.4.2",
     "vite": "8.4.2",

@@ -86,6 +86,7 @@ copyFileSync('node_modules/@primer/octicons/LICENSE', 'dist/octicons-license.txt
 mkdirSync('dist/fonts', {recursive:true})
 for (const [family, dir, stem] of [
   ['inter-tight', '@fontsource-variable/inter-tight', 'inter-tight-latin-wght-normal'],
+  ['instrument-serif', '@fontsource/instrument-serif', 'instrument-serif-latin-400-italic'],
   ['plex-mono', '@fontsource/ibm-plex-mono', 'ibm-plex-mono-latin-400-normal']
 ]) {
   const root = 'node_modules/' + dir
