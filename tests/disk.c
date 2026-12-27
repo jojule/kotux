@@ -100,12 +100,25 @@ static ssize_t test_pwrite(int fd, const void *bytes, size_t n, off_t at) {
     if (fd == kotux_disk_fd) for (int i = 0; i < 20; i++) assert(!guest_writes && !kotux_disk_ready(false));
     return pwrite(fd, bytes, n, at);
 }
+// Hints about what to read next
+static atomic_bool hold_hints;
+static atomic_int hints;
+static atomic_llong hint;
+static int test_hint(int fd, int command, struct radvisory *range) {
+    assert(fd == kotux_disk_fd && command == F_RDADVISE && range->ra_count == 256 << 10);
+    hint = range->ra_offset;
+    hints++;
+    while (hold_hints) usleep(100);
+    return fcntl(fd, command, range);
+}
+#define fcntl test_hint
 #define fsync test_fsync
 #define pthread_create test_create
 #define pwrite test_pwrite
 #define pwritev test_pwritev
 #define preadv test_preadv
 #include "disk.inc"
+#undef fcntl
 #undef fsync
 #undef pthread_create
 #undef pwrite
@@ -268,6 +281,31 @@ static void flush_tests(void) {
         all_cpus();
         assert(slow_every == INT_MAX || calls < CPUS * ROUNDS);
     }
+}
+
+// Nobody waits for the hints, however long they take, but the end of a guest.
+static void hint_tests(void) {
+    pthread_t thread;
+    kotux_disk_fd = open("hints", O_RDWR | O_CREAT | O_EXCL, 0600);
+    assert(kotux_disk_fd >= 0 && !ftruncate(kotux_disk_fd, 1 << 20));
+    crowded = true;
+    kotux_disk_read_ahead(4096);
+    assert(!wakers && !ahead.started);
+    crowded = false;
+    hold_hints = true;
+    kotux_disk_read_ahead(4096);
+    while (hints < 1) usleep(100);
+    assert(hint == 4096 && wakers == 1);
+    for (int i = 2; i < 10; i++) kotux_disk_read_ahead(i * 4096);
+    returned = false;
+    assert(wakers == 2 && !pthread_create(&thread, NULL, wait_for, (void *)end));
+    usleep(20000);
+    assert(!returned && hints == 1);
+    hold_hints = false;
+    pthread_join(thread, NULL);
+    assert(hints == 2 && hint == 9 * 4096 && !wakers);
+    assert(!close(kotux_disk_fd) && !unlink("hints"));
+    kotux_disk_fd = -1;
 }
 
 // Whoever holds this for writing has stopped the vCPUs.
@@ -738,6 +776,7 @@ int main(int argc, char **argv) {
     assert(argc == 2 && !chdir(argv[1]));
     alarm(300); // Some mistakes would let it wait forever.
     flush_tests();
+    hint_tests();
     request_tests();
     map_tests();
     puts("PASS flushes and requests of the disk image, and access to it after a save and a suspend");

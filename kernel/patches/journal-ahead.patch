@@ -1,0 +1,75 @@
+Kotux changes on 2026-12-25, 2026-12-27
+Let the host read the journal ahead.
+
+The host caches the disk image in pages of 16 KiB. To change 4 KiB of a page
+that is not in memory, it first reads the rest from storage. ext4 writes its
+journal in order, block by block, and every fsync() waited for such a read at
+each fourth block. After a commit, ask the host to read the next 256 KiB of the
+journal, and again when the next commit starts. This is a hint. Nothing is
+written, flushed or ordered differently.
+
+diff --git a/arch/ish/drivers/ivd.c b/arch/ish/drivers/ivd.c
+--- a/arch/ish/drivers/ivd.c
++++ b/arch/ish/drivers/ivd.c
+@@ -30,6 +30,7 @@
+ extern void kotux_disk_start(int place, bool write, loff_t offset);
+ extern int kotux_disk_result(int place);
+ extern void kotux_disk_give_back(int place);
++extern void kotux_disk_read_ahead(loff_t offset);
+ extern void machine_disk_failed(void);
+ extern void kotux_irq_lock(void);
+ extern void kotux_irq_unlock(void);
+@@ -165,10 +166,41 @@
+ 	return state == 1;
+ }
+ 
++/* The host caches the disk image in pages of 16 KiB. Before it changes part of a
++ * page that is not in memory it reads the rest from storage. The blocks of a commit
++ * go out one by one, so jbd2 and whoever waits for it wait for such a read at every
++ * fourth of them. The journal is written in order. So let the host read what comes
++ * next: when a commit is done, for the next one, and again when that one begins, in
++ * case the host has dropped the pages meanwhile. This is a hint and changes nothing
++ * that is written. Remember sectors, because byte offsets can look like an address.
++ */
++#define IVD_JOURNAL (REQ_META | REQ_SYNC | REQ_IDLE)	/* JBD2_JOURNAL_REQ_FLAGS */
++static unsigned long ivd_next_commit;
++
++static bool ivd_journal(const struct bio *bio)
++{
++	return bio_op(bio) == REQ_OP_WRITE && (bio->bi_opf & IVD_JOURNAL) == IVD_JOURNAL;
++}
++
++static void ivd_read_ahead(unsigned long sector)
++{
++	kotux_disk_read_ahead((loff_t)sector << SECTOR_SHIFT);
++}
++
+ static void ivd_submit_bio(struct bio *bio)
+ {
+-	unsigned long done, size;
++	unsigned long done, size, next = 0;
+ 
++	if (ivd_journal(bio)) {
++		const unsigned long sector = bio->bi_iter.bi_sector;
++
++		if (sector && sector == READ_ONCE(ivd_next_commit)) {
++			WRITE_ONCE(ivd_next_commit, 0);
++			ivd_read_ahead(sector);
++		}
++		if (bio->bi_opf & REQ_FUA)
++			next = sector + bio_sectors(bio);
++	}
+ 	if (bio_op(bio) == REQ_OP_FLUSH || bio->bi_opf & REQ_PREFLUSH) {
+ 		if (!ivd_flush())
+ 			bio->bi_status = BLK_STS_IOERR;
+@@ -193,6 +225,10 @@
+ 	if (bio->bi_opf & REQ_FUA && !bio->bi_status && !ivd_flush())
+ 		bio->bi_status = BLK_STS_IOERR;
+ 	bio_endio(bio);
++	if (next) {
++		WRITE_ONCE(ivd_next_commit, next);
++		ivd_read_ahead(next);
++	}
+ }
+ 
+ static struct block_device_operations ivd_fops = {

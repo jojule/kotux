@@ -134,6 +134,13 @@ Only one flush runs at a time. So several programs that flush small writes all t
 time get less done than with a flush on each vCPU. But then the OS could report an error
 to one of these flushes only, and another program would believe that its data is stored.
 
+The OS caches the image in pages of 16 KiB. To change 4 KiB of a page that is not in
+memory it first reads the rest from storage. ext4 writes its journal in order, block
+by block, so every fourth block waited for such a read, and with it each program that
+called `fsync()`. After a commit the driver therefore names the place of the next one,
+and again when that begins. A host thread asks the OS to read 256 KiB from there. This
+is only a hint, and nothing waits for it but the end of the service.
+
 An interrupt wakes the task. It goes to the vCPU on which the task fell asleep.
 The task also looks again by itself after 48 ms, because no interrupt comes from
 a service process that is gone. A restored guest doesn't expect an answer from

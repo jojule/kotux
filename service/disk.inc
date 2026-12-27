@@ -5,7 +5,7 @@
 // task sleeps in Linux, and a host thread waits.
 
 extern void kotux_disk_wake(void); // Linux looks again whether it can go on
-static atomic_int wakers;          // threads that may still call it
+static atomic_int wakers;          // threads that may still call it, or use the disk
 
 // A file and its clone share one block map, and APFS copies it before the next write
 // to either of them. For a large or fragmented disk that takes tens to hundreds of
@@ -374,6 +374,43 @@ static void finish_requests(void) {
     }
     pthread_mutex_unlock(&requests.lock);
     while (requests.begun) usleep(100);
+}
+
+// What the guest will write next. If the OS has the pages around it in memory, it needn't read
+// them from storage first. Nobody waits for this, but the call can wait for the file like any
+// other. So it has a thread of its own, and only the last wish counts.
+enum { AHEAD = 256 << 10 };
+static struct {
+    pthread_mutex_t lock;
+    pthread_cond_t request;
+    bool started;
+    off_t offset; // or 0
+} ahead = {.lock = PTHREAD_MUTEX_INITIALIZER, .request = PTHREAD_COND_INITIALIZER};
+
+static void *read_ahead(void *unused) {
+    (void)unused;
+    pthread_mutex_lock(&ahead.lock);
+    for (;;) {
+        while (!ahead.offset) pthread_cond_wait(&ahead.request, &ahead.lock);
+        struct radvisory range = {.ra_offset = ahead.offset, .ra_count = AHEAD};
+        ahead.offset = 0;
+        pthread_mutex_unlock(&ahead.lock);
+        (void)fcntl(kotux_disk_fd, F_RDADVISE, &range);
+        wakers--;
+        pthread_mutex_lock(&ahead.lock);
+    }
+    return NULL;
+}
+
+void kotux_disk_read_ahead(off_t offset) {
+    pthread_mutex_lock(&ahead.lock);
+    if (!ahead.started) ahead.started = start_thread(read_ahead, NULL);
+    if (ahead.started) {
+        if (!ahead.offset) wakers++;
+        ahead.offset = offset;
+        pthread_cond_signal(&ahead.request);
+    }
+    pthread_mutex_unlock(&ahead.lock);
 }
 
 // When the vCPUs have stopped for good: no thread uses the disk or wakes Linux after this.
