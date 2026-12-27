@@ -86,7 +86,7 @@ p { color: var(--body); font-size: 18px; line-height: 1.6; letter-spacing: .002e
 
 .spotlight {
   position: relative; isolation: isolate; overflow: hidden; border-radius: 15px;
-  background: #0e0b09; color: #faf9f5; margin-bottom: clamp(40px,5vw,72px);
+  background: #0e0b09; color: #faf9f5;
 }
 .spotlight a { color: inherit; text-decoration: none }
 .spotlight img { display: block }
