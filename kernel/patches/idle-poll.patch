@@ -1,0 +1,96 @@
+Kotux changes on 2026-12-23
+Wait in WFE for a moment before blocking an idle CPU.
+
+Waking a host thread takes longer than most answers over a pipe, socket or
+futex. An idle CPU waits for 5 to 50 microseconds first, as long as short
+waits keep paying off. Long sleeps turn it off.
+
+diff --git a/arch/ish/kernel/irq_user.c b/arch/ish/kernel/irq_user.c
+--- a/arch/ish/kernel/irq_user.c
++++ b/arch/ish/kernel/irq_user.c
+@@ -4,8 +4,10 @@
+ #include <setjmp.h>
+ #include <signal.h>
+ #include <stdatomic.h>
++#include <stdbool.h>
+ #include <stdint.h>
+ #include <stdlib.h>
++#include <time.h>
+ #include <unistd.h>
+ #include <errno.h>
+ 
+@@ -82,6 +84,7 @@
+ 
+ static struct {
+ 	int should_wakeup;
++	unsigned int patience;	/* nanoseconds, used by its own CPU only */
+ 	pthread_mutex_t lock;
+ 	pthread_cond_t cond;
+ } wakeup[NR_CPUS];
+@@ -113,13 +116,63 @@
+ 	emu_poke_cpu(cpu);
+ }
+ 
+-void arch_cpu_idle(void)
+-{
+-	int cpu = get_smp_processor_id();
++static void wait_for_wakeup(int cpu)
++{
+ 	pthread_mutex_lock(&wakeup[cpu].lock);
+ 	while (!__atomic_exchange_n(&wakeup[cpu].should_wakeup, 0, __ATOMIC_SEQ_CST))
+ 		pthread_cond_wait(&wakeup[cpu].cond, &wakeup[cpu].lock);
+ 	pthread_mutex_unlock(&wakeup[cpu].lock);
++}
++
++/*
++ * Waking a sleeping host thread takes longer than a peer needs to answer over
++ * a pipe or a socket. Stay awake for a moment while that keeps paying off, as
++ * the haltpoll governor does. A CPU that sleeps for long stops trying.
++ */
++#define IDLE_WAIT_MIN_NS 5000
++#define IDLE_WAIT_MAX_NS 50000
++
++static inline uint64_t raw_nanos(void)
++{
++	return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++}
++
++static bool idle_poll(int cpu, uint64_t start, unsigned int patience)
++{
++	int *word = &wakeup[cpu].should_wakeup, seen;
++
++	do {
++		for (int i = 0; i < 16; i++)
++			if (__atomic_load_n(word, __ATOMIC_RELAXED))
++				return true;
++#ifdef __aarch64__
++		/* Sleep until the word is written, or an event or interrupt. */
++		__asm__ __volatile__("ldaxr %w0, [%1]\n\tcbnz %w0, 1f\n\twfe\n1:"
++				     : "=&r" (seen) : "r" (word) : "memory");
++#endif
++	} while (raw_nanos() - start < patience);
++	return false;
++}
++
++void arch_cpu_idle(void)
++{
++	int cpu = get_smp_processor_id();
++	unsigned int patience = wakeup[cpu].patience;
++	uint64_t start = raw_nanos();
++
++	if (!patience || !idle_poll(cpu, start, patience)) {
++		wait_for_wakeup(cpu);
++		if (raw_nanos() - start >= IDLE_WAIT_MAX_NS)
++			patience = patience / 2 < IDLE_WAIT_MIN_NS ? 0 : patience / 2;
++		else if (!patience)
++			patience = IDLE_WAIT_MIN_NS;
++		else if (patience < IDLE_WAIT_MAX_NS)
++			patience *= 2;
++		wakeup[cpu].patience = patience;
++		return;
++	}
++	/* Read the word again. This acquires what every trigger so far wrote. */
++	__atomic_exchange_n(&wakeup[cpu].should_wakeup, 0, __ATOMIC_SEQ_CST);
+ }
+ 
+ void user_init_IRQ(void)
