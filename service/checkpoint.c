@@ -94,6 +94,8 @@ static struct {
     int sync_error; // from flushing files before the pause
     uint64_t last_cut, saved_cut, deadline, activity;
     unsigned idle;
+    uint64_t rest, due; // when the rest ends, and when a save was first due after the cut
+    size_t written;     // by the last save
 } store = { .lock = -1 };
 static pthread_mutex_t irq = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t transaction = PTHREAD_MUTEX_INITIALIZER;
@@ -138,10 +140,14 @@ static void record_phase(unsigned event, unsigned detail) {
 static unsigned interaction_wait(uint64_t now) {
     if (!server_machine || pressure || request) return 0;
     struct kotux_interaction *s = &server_machine->interaction;
+    // A save can still avoid input when it becomes due long after the last cut.
+    // A retry can't be put off.
+    const uint64_t due = !lastError && store.due > store.last_cut ? store.due - SECOND : 0;
     if (!interaction_enabled(s))
-        return desktop_save_deferred(now, store.last_cut, atomic_load(&desktop_input))
+        return desktop_save_deferred(now, store.last_cut, MAX(store.last_cut, due), atomic_load(&desktop_input))
             ? KOTUX_NAVIGATION : 0;
-    return lastError ? 0 : interaction_delay(s, now, atomic_load(&published_cut));
+    const uint64_t cut = atomic_load(&published_cut);
+    return lastError ? 0 : interaction_delay(s, now, cut, MAX(cut, due));
 }
 
 void machine_desktop_input(void) {
@@ -151,8 +157,8 @@ void machine_desktop_input(void) {
 
 void machine_input(void) { atomic_store(&input_pending, true); }
 
-// Use instructions as well as terminal / network input so builds keep
-// getting one-second saves. Ignore small amounts of housekeeping.
+// Use instructions as well as terminal / network input, so that a build counts
+// as activity. Ignore small amounts of housekeeping.
 static bool cpu_active(void) {
     return machine_instructions() - store.activity >= BURST_WORK;
 }
@@ -165,6 +171,7 @@ static void reset_schedule(void) {
     duplex_since_cut = false;
     store.last_cut = RAW_NOW();
     store.deadline = store.last_cut + SECOND;
+    store.rest = store.due = 0;
     store.idle = 4;
 }
 static void schedule_after(uint64_t start, uint64_t finish, int error) {
@@ -172,6 +179,10 @@ static void schedule_after(uint64_t start, uint64_t finish, int error) {
     // A slow save must never start a backlog of automatic checkpoints.
     uint64_t quiet = finish - start >= SECOND ? 2 * SECOND : SECOND / 10;
     store.deadline = finish + (error ? 15 * SECOND : quiet);
+    store.rest = error ? 0 : finish + save_rest(store.written);
+#ifdef KOTUX_TESTING
+    if (getenv("KOTUX_NO_REST")) store.rest = 0;
+#endif
 }
 
 void kotux_irq_lock(void) { pthread_mutex_lock(&irq); }
@@ -798,6 +809,7 @@ static int commit(bool background) {
     store.slot = slot;
     store.force_full = store.failed = false;
     store.shared = shared;
+    store.written = r->bytes + batch.count * (size_t)PAGE;
     close_cut(&batch);
     if (published > 0) return fail(EIO);
     // Keep two generations: this one and its fallback. The older one goes
@@ -1538,7 +1550,10 @@ static int save_due(uint64_t now, bool active, bool deferred) {
         if (duplex_save_deferred(now, store.last_cut, duplex)) return 0;
         goto sync; // The post-call cut has its own deadline.
     }
+    if (!pressure && store.due <= store.last_cut && save_resting(now, store.rest, burst.moved)) return 0;
     if (!active && now < store.last_cut + store.idle * SECOND) return 0;
+    // Due now. The rest is over and can't begin again before the next cut.
+    if (store.due <= store.last_cut) store.due = now;
     if (deferred && !pressure) return 0;
     unsigned delay = interaction_wait(now);
     if (delay) {

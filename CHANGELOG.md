@@ -8,6 +8,10 @@
   Guest RAM now lies in files of 256 MiB, which are too small to fill their lists,
   and is flushed every ten seconds. A client that can map several files says so in
   `START`, see the [protocol](docs/protocol.md). Others still get a single file.
+- Rest between automatic saves while the guest works, for 3 to 10 seconds depending on
+  how much the last one wrote. They used to follow each other about once a second.
+  If a busy guest ends without a suspend, up to about 15 seconds of work can be lost.
+  Finished work is still saved within a few seconds, and a suspend saves everything.
 - After a failed save, write a complete new base also if little has changed. Small
   saves and suspends kept building on the previous generation, and kept failing if
   one of its files was damaged or missing.

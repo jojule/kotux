@@ -196,16 +196,34 @@ See [release compatibility](releases.md) for upgrades.
 
 ### Bursts of guest work
 
-Automatic saves are at least one second apart. The guest polls ten times per
-second. If work starts after a pause, the last cut already holds everything
-from before it, so the save waits for the first poll that finds the guest
-quiet, or for one second. A short command finishes without being stopped. A
+The guest polls ten times per second whether a save is due. If work starts after
+a pause, the last cut already holds everything from before it, so the save waits
+for the first poll that finds the guest quiet, or for one second. A short command
+finishes without being stopped. A
 flush of guest RAM that is running by then can delay the save a little more.
 Under steady load the second counts from the last cut and the interval
 between saves does not change. The work that a crash can lose is bounded as
 under steady load.
 
 Explicit requests, memory pressure and audio scheduling do not wait.
+
+### Rest between automatic saves
+
+A busy guest changes the same pages again and again, and each save writes them all.
+Even a save with few changes writes several megabytes, mostly for the state of the
+kernel. So while the guest works, automatic saves rest after each save for as long
+as the bytes that it wrote take at 5 MB/s, but for 3 seconds at least and 10 at most.
+
+The rest ends early once the guest has been quiet for two seconds. Finished work is
+then saved within a few seconds. After a failed save the next attempt waits 15
+seconds. Suspends, explicit saves, memory pressure and saves around a call do not
+wait for the rest.
+
+If a guest that works is ended without a suspend, the rest and the time of two saves
+with their preparation can be lost, usually less than 15 seconds of work. Input
+can add two seconds, a failed save adds its own time and 15 seconds, and a save that
+gives up adds more, see above. A client must not take the age of the last generation
+as a sign of a problem before that.
 
 ### Interaction-aware scheduling
 
@@ -222,11 +240,11 @@ Unclassified traffic still counts toward ordinary save eligibility. Policy
 zero keeps legacy desktop scheduling.
 
 All three windows end three seconds after the capture start of the last
-successful publication. Cold starts, restarts and failed saves cannot defer
-the next eligible attempt for typing. The service allows one post-sync veto
-before parking. Requests, pressure, manual mode, duplex scheduling and retry
-backoff retain priority. This bounds input deferral only. It cannot bound
-publication latency.
+successful publication, or two seconds after a save was first due if that is
+later. Cold starts, restarts and failed saves cannot defer the next eligible
+attempt for typing. The service allows one post-sync veto before parking.
+Requests, pressure, manual mode, duplex scheduling and retry backoff retain
+priority. This bounds input deferral only. It cannot bound publication latency.
 
 `KOTUX_PREFLUSH` records the start of the preparation, `KOTUX_SKIPPED` a veto or a
 save that gave up. `control->interaction.preflush` has no effect any more.
