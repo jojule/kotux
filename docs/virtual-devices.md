@@ -52,6 +52,12 @@ For example, `/bin/echo\0hello\0\0` supplies two arguments. The supervisor
 passes arguments directly. On slots 0–8 it opens an interactive shell
 when the command finishes.
 
+The built-in supervisor opens the terminal read/write for stdout and
+duplicates it to stderr. This lets programs such as Neovim read keys
+from stderr when stdin comes from a pipe. The change takes effect on a
+fresh boot, with no changes to terminal messages or disk contents.
+Suspended machines still require their matching kernel to resume.
+
 `TERMINALS` with `value[0] = 0` returns a mask of active slots 0–8.
 Use 1 for an extended poll. Bits 0–17 represent active slots. Bits
 24, 25 and 26 indicate desktop channel support, completed profile
