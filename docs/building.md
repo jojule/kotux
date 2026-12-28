@@ -313,6 +313,32 @@ cc -O2 -Wall -Wextra -Werror signal-frame.c -o signal-frame
 It takes a signal on a stack with a known pattern and checks which bytes the
 kernel changed. Require the PASS line. Linux on ARM64 passes too.
 
+## Check registers, rights and fresh memory
+
+Three programs check shortcuts of the kernel that no other test looks at. Compile them in
+an ARM64 guest with at least four vCPUs and run them as an ordinary user.
+
+```sh
+cc -O2 -Wall -Wextra -Werror -pthread vectors.c -o vectors
+cc -nostdlib -static first-registers.S -o first-registers
+cc -O2 -Wall -Wextra -Werror access-rights.c -o access-rights
+cc -O2 -Wall -Wextra -Werror -pthread fresh-memory.c -o fresh-memory
+./vectors 20 ./first-registers
+./access-rights
+./fresh-memory 20
+```
+
+- [vectors.c](../tests/vectors.c) keeps values in all vector registers over system calls,
+  page faults, signals, forks and moves to another CPU. With
+  [first-registers.S](../tests/first-registers.S) it also starts 200 programs, which must
+  not see the registers of the last one.
+- [access-rights.c](../tests/access-rights.c) changes the rights of a page and tries to
+  read, write and run it, also through system calls.
+- [fresh-memory.c](../tests/fresh-memory.c) checks that new memory is zero and that no
+  page that another thread has written is replaced.
+
+Require a PASS line from each.
+
 ## Check forwarded connections that are half closed
 
 Copy [half-closed.py](../tests/half-closed.py) to a disposable guest with Python and
