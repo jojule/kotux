@@ -15,6 +15,9 @@
 - After a failed save, write a complete new base also if little has changed. Small
   saves and suspends kept building on the previous generation, and kept failing if
   one of its files was damaged or missing.
+- Check the disk image with four threads when a machine is restored. A single one read
+  and hashed all of its data, which took most of the time of a restore. Every block is
+  still compared with its saved digest.
 - Delete the files of a failed save at once. On a nearly full volume they kept the
   space that the next save needed, and saves could fail until the guest was halted.
 - Use checkpoint format 8, which records the size of the files of guest RAM. A backup

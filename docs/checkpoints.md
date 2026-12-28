@@ -19,6 +19,9 @@ cloning, durable synchronization, locking and atomic replacement.
    fallback. A third exists only while a save runs. Never infer publication from
    filenames. Restoration verifies the marker, records, RAM, disk and
    kernel executable identity before using saved state.
+   It reads all data of the disk image for that, in up to four threads. If
+   several blocks are damaged, the error of the first one counts, as with a
+   single thread. A save runs beside the guest and hashes the disk in one.
 4. After a successful suspend, STATUS returns 4. A failed final checkpoint
    leaves state 5. Keep the instance alive for retry or continuation.
    The normal foreground path can cancel an unclaimed quiesce, also while the

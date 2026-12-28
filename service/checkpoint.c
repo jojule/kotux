@@ -464,43 +464,8 @@ void machine_disk_write(uint64_t offset, size_t size) {
     for (size_t i = offset / BLOCK; i <= (offset + size - 1) / BLOCK; i++)
         store.blocks[i] = 1;
 }
-static int disk_hash(int fd, struct record *r, bool checking) {
-    unsigned char *buf = malloc(BLOCK);
-    if (!buf) return -1;
-    int rc = 0;
-    Digest zero;
-    memset(buf, 0, BLOCK);
-    CC_SHA256(buf, BLOCK, zero);
-    off_t data = 0;
-    unsigned blocks = r->disk_bytes / BLOCK;
-    for (unsigned i = 0; i < blocks; i++) {
-        if (i % 8 == 0) machine_progress = 0.5 + 0.4 * i / blocks;
-        if (!checking && store.last && !store.frozen[i]) {
-            memcpy(r->disk[i], store.last->disk[i], sizeof(Digest));
-            continue;
-        }
-        // Holes have the digest of a zero block, even if an exported
-        // image subsequently materializes the zeros on another volume.
-        off_t offset = (off_t)i * BLOCK;
-        if (data <= offset) {
-            data = lseek(fd, offset, SEEK_DATA);
-            if (data < 0) {
-                if (errno == ENXIO) data = r->disk_bytes;
-                else { rc = -1; break; }
-            }
-        }
-        Digest sum;
-        if (data >= offset + BLOCK) memcpy(sum, zero, sizeof sum);
-        else {
-            if (full_io(fd, buf, BLOCK, offset, false)) { rc = -1; break; }
-            CC_SHA256(buf, BLOCK, sum);
-        }
-        if (!checking) memcpy(r->disk[i], sum, sizeof sum);
-        else if (memcmp(r->disk[i], sum, sizeof sum)) { rc = fail(EBADMSG); break; }
-    }
-    free(buf);
-    return rc;
-}
+
+#include "diskhash.inc"
 
 #define TEST(bits,i) ((bits)[(i) >> 3] & (1 << ((i) & 7)))
 #define SET(bits,i) ((bits)[(i) >> 3] |= (1 << ((i) & 7)))
