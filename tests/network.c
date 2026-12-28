@@ -4,6 +4,7 @@
 #include <assert.h>
 #include <signal.h>
 #include <stdio.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include "../service/network.c"
 
@@ -116,6 +117,21 @@ int main(void) {
     for (int i = 0; i < 100 && none == -11; i++) if ((none = kotux_accept()) == -11) usleep(1000);
     assert(none == -1 && kotux_accept() == -11);
     puts("PASS visitors from elsewhere");
+
+    // Without a free descriptor Darwin drops the visitor whose turn it is. Linux must come
+    // back soon then, because the listener doesn't tell it again about those behind it.
+    services[FIRST_PORT].address = services[FIRST_PORT].mask = 0;
+    struct rlimit files;
+    assert(!getrlimit(RLIMIT_NOFILE, &files));
+    const int unlucky = visit(&services[FIRST_PORT]), next = visit(&services[FIRST_PORT]);
+    assert(!setrlimit(RLIMIT_NOFILE, &(struct rlimit){0, files.rlim_max}));
+    none = -11;
+    for (int i = 0; i < 100 && none == -11; i++) if ((none = kotux_accept()) == -11) usleep(1000);
+    char end;
+    assert(none == -1 && read(unlucky, &end, 1) <= 0);
+    assert(!setrlimit(RLIMIT_NOFILE, &files) && accepted() == 8080 && works(SSH_CLIENTS, next));
+    kotux_disconnect(clients[SSH_CLIENTS].fd - 1);
+    puts("PASS visitors while no descriptor is free");
 
     // Linux hears about a port that is opened while it runs.
     kotux_pause_network();
