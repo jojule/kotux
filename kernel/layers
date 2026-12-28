@@ -19,3 +19,4 @@ exact-timers.patch
 old-relays.patch
 relay-destination.patch
 journal-ahead.patch
+half-closed.patch

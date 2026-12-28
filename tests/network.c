@@ -22,14 +22,16 @@ static int connection(int slot, struct service *owner) {
     clients[slot] = (typeof(clients[0])){pair[0] + 1, owner};
     return pair[1];
 }
+static int received(int fd, char *c) {
+    int n = -11; // Linux EAGAIN: over TCP it can take a moment
+    for (int i = 0; i < 100 && n == -11; i++) if ((n = kotux_receive(fd, c, 1)) == -11) usleep(1000);
+    return n;
+}
 static bool works(int slot, int peer) {
     char c = 0;
     const int fd = clients[slot].fd - 1;
     if (kotux_send(fd, "a", 1) != 1 || read(peer, &c, 1) != 1 || c != 'a') return false;
-    if (write(peer, "b", 1) != 1) return false;
-    int n = -11; // Linux EAGAIN: over TCP it can take a moment
-    for (int i = 0; i < 100 && n == -11; i++) if ((n = kotux_receive(fd, &c, 1)) == -11) usleep(1000);
-    return n == 1 && c == 'b';
+    return write(peer, "b", 1) == 1 && received(fd, &c) == 1 && c == 'b';
 }
 
 static bool refused(int slot, int peer) {
@@ -130,4 +132,48 @@ int main(void) {
     kotux_network_opened(); // nothing new
     assert(opened == 1);
     puts("PASS news about ports");
+
+    // A visitor that has sent everything still gets the answer, and the other way round.
+    kotux_pause_network();
+    listen_as(&services[FIRST_PORT], 8080);
+    char c = 0;
+    for (int guest_first = 0; guest_first < 2; guest_first++) {
+        const int visitor = visit(&services[FIRST_PORT]);
+        assert(accepted() == 8080 && works(SSH_CLIENTS, visitor));
+        const int fd = clients[SSH_CLIENTS].fd - 1;
+        if (guest_first) {
+            assert(!kotux_finish(fd) && read(visitor, &c, 1) == 0);
+            assert(write(visitor, "c", 1) == 1 && received(fd, &c) == 1 && c == 'c');
+        }
+        assert(!shutdown(visitor, SHUT_WR) && received(fd, &c) == 0 && kotux_receive(fd, &c, 1) == 0);
+        if (!guest_first) assert(kotux_send(fd, "d", 1) == 1 && read(visitor, &c, 1) == 1 && c == 'd');
+        kotux_disconnect(fd);
+        close(visitor);
+    }
+    // The end of the port ends both directions, whichever had ended before. The guest gets
+    // nothing more of what had arrived, and the visitor nothing new.
+    for (int ended = 0; ended < 4; ended++) {
+        const int visitor = visit(&services[FIRST_PORT]);
+        assert(accepted() == 8080 && works(SSH_CLIENTS, visitor));
+        const int fd = clients[SSH_CLIENTS].fd - 1;
+        if (ended & 1) assert(!kotux_finish(fd));
+        assert(write(visitor, "late", 4) == 4);
+        if (ended & 2) assert(!shutdown(visitor, SHUT_WR));
+        assert(received(fd, &c) == 1 && c == 'l'); // so the rest has arrived as well
+        if (ended & 2) usleep(10000);              // and the end
+        close_service(&services[FIRST_PORT]);
+        assert(kotux_receive(fd, &c, 1) == -1 && kotux_send(fd, "e", 1) == -1 && !kotux_destination(fd));
+        assert(read(visitor, &c, 1) == 0);
+        kotux_disconnect(fd);
+        close(visitor);
+        listen_as(&services[FIRST_PORT], 8080);
+    }
+    // Whoever still waits in line when the port ends never gets in.
+    const int late = visit(&services[FIRST_PORT]);
+    assert(write(late, "late", 4) == 4);
+    usleep(10000);
+    close_service(&services[FIRST_PORT]);
+    listen_as(&services[FIRST_PORT], 8080);
+    assert(!accepted() && read(late, &c, 1) <= 0);
+    puts("PASS connections that are half closed");
 }

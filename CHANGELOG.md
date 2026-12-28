@@ -13,6 +13,9 @@
 - Wake the port forwarding when there is something to do. It used to look for data and
   for new connections at every tick, so an answer over a forwarded port took 12 ms
   instead of 0.15, and each open port cost CPU time all day.
+- Keep a forwarded connection open until both sides have ended. A visitor that closes its
+  sending side after the request got no answer. If nothing moves for 60 seconds after the
+  first end, it is closed.
 - Never use the host's number of a forwarded connection from before a restore. It could
   belong to a new connection by then, which then stood still or could get old bytes.
 - Map up to 16 pages at once for a program that fills fresh memory from one end to the

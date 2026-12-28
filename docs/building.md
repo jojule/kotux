@@ -313,6 +313,22 @@ cc -O2 -Wall -Wextra -Werror signal-frame.c -o signal-frame
 It takes a signal on a stack with a known pattern and checks which bytes the
 kernel changed. Require the PASS line. Linux on ARM64 passes too.
 
+## Check forwarded connections that are half closed
+
+Copy [half-closed.py](../tests/half-closed.py) to a disposable guest with Python and
+start the server there. Forward the port on loopback, then run the visitors on the host.
+
+```sh
+python3 half-closed.py serve 8123
+python3 -B tests/half-closed.py visit 8123
+```
+
+It takes about two minutes. 64 visitors at once close their sending side and wait for an
+answer, then the server closes its side first and has to read the rest. After that 64
+connections to a server that never answers must end after about 60 seconds and leave
+room for new ones. If the service has an SSH port, 8 places are kept for that. Then add
+`56` as the number of visitors. Require the PASS line.
+
 ## Check concurrent receive integrity
 
 Use Node.js on the Mac and in a disposable guest with at least two vCPUs.

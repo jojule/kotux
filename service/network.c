@@ -109,7 +109,9 @@ static void close_service(struct service *s) {
     for (int i = 0; i < CLIENTS; ++i) {
         if (clients[i].owner == s) {
             clients[i].owner = NULL;
-            shutdown(clients[i].fd - 1, SHUT_RDWR);
+            // Darwin does nothing for both directions at once if one has already ended.
+            shutdown(clients[i].fd - 1, SHUT_WR);
+            shutdown(clients[i].fd - 1, SHUT_RD);
         }
     }
     *s = (struct service){0};
@@ -336,12 +338,20 @@ static bool access_ended(int fd) {
     pthread_mutex_unlock(&network);
     return ended;
 }
+// 0 if the visitor has sent everything. It may still wait for the answer. After the end of
+// its port nothing counts any more. Darwin still hands out what had arrived before, if the
+// visitor had also ended its side.
 int kotux_receive(int fd, void *data, size_t n) {
     machine_ram_output(data, n);
     int count = access_ended(fd) ? -1 : relay_result(recv(fd, data, n, 0));
+    if (!kotux_destination(fd)) return -1;
     if (count > 0) machine_input();
     return count;
 }
 int kotux_send(int fd, const void *data, size_t n) {
     return access_ended(fd) ? -1 : relay_result(send(fd, data, n, 0));
+}
+// The guest has sent everything. It still reads what the visitor sends.
+int kotux_finish(int fd) {
+    return access_ended(fd) ? -1 : relay_result(shutdown(fd, SHUT_WR));
 }

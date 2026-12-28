@@ -1,0 +1,117 @@
+Kotux changes on 2026-12-27
+Go on with half of a forwarded connection after the other half has ended.
+
+A visitor that sends everything, closes its sending side and waits for the answer
+never got one: the relay ended both directions at the first end. The same went for
+a server that ends its answer before it has read everything. Pass each end on, and
+close the connection when both directions have ended.
+
+A visitor that has gone for good looks the same as one that waits. If neither side
+sends anything for 60 seconds after the first end, close the connection. Otherwise a
+server that doesn't notice the end would keep one of the 64 places for good.
+
+diff --git a/arch/ish/drivers/kotux_ssh.c b/arch/ish/drivers/kotux_ssh.c
+--- a/arch/ish/drivers/kotux_ssh.c
++++ b/arch/ish/drivers/kotux_ssh.c
+@@ -14,13 +14,15 @@
+ 
+ extern int kotux_accept(void);
+ extern void kotux_disconnect(int);
++extern int kotux_finish(int);
+ extern int kotux_receive(int, void *, size_t);
+ extern int kotux_send(int, const void *, size_t);
+ extern unsigned short kotux_destination(int);
+ 
+ struct buffer {
+ 	int length, offset;
+-	char data[8192 - 2 * sizeof(int)];	/* so that two fill 16 KB */
++	int ended;	/* The sender has said that nothing more comes. */
++	char data[8192 - 3 * sizeof(int)];	/* so that two fill 16 KB */
+ };
+ 
+ /* Old host descriptors may already have been reused. Associate each
+@@ -35,14 +37,19 @@
+ 	if (!b->length) {
+ 		n = into_linux ? kotux_receive(fd, b->data, io.iov_len) :
+ 			kernel_recvmsg(sock, &msg, &io, 1, io.iov_len, MSG_DONTWAIT);
+-		if (n == -EAGAIN) return 0;
+-		if (n <= 0) return -1;
++		/* After its end, look on. It can still break. */
++		if (n == -EAGAIN || (!n && b->ended)) return 0;
++		if (n < 0) return -1;
++		b->ended = !n;
+ 		b->length = n;
+ 		b->offset = 0;
+ 	}
+ 	/* Linux's sockets can sleep, and a restore can come meanwhile. Then fd
+ 	 * belongs to somebody else. Nothing sleeps between here and its use. */
+ 	if (incarnation != generation) return -1;
++	/* The other side gets to know, and may still have an answer. */
++	if (b->ended)
++		return (into_linux ? kernel_sock_shutdown(sock, SHUT_WR) : kotux_finish(fd)) ? -1 : 1;
+ 	io.iov_base = b->data + b->offset;
+ 	io.iov_len = b->length;
+ 	n = into_linux ? kernel_sendmsg(sock, &msg, &io, 1, io.iov_len) :
+@@ -100,14 +107,24 @@
+ 	relay_wake(relay);
+ }
+ 
+-static void relay_sleep(struct relay *relay, long timeout)
++/* 0 if the time is over */
++static long relay_sleep(struct relay *relay, long timeout)
+ {
+ 	set_current_state(TASK_INTERRUPTIBLE);
+ 	if (!xchg(&relay->event, 0))
+-		schedule_timeout(timeout);
++		timeout = schedule_timeout(timeout);
+ 	__set_current_state(TASK_RUNNING);
++	return timeout;
+ }
+ 
++/*
++ * One side has sent everything and waits for the rest of the other. Or it has gone
++ * for good, which looks the same. If nothing moves for that long, give up, or a
++ * server that doesn't care would keep the place. Linux waits as long for the other
++ * end of a connection that a program has closed.
++ */
++#define HALF_OPEN (60 * HZ)
++
+ static void relay_task(struct relay *relay, struct task_struct *task)
+ {
+ 	spin_lock_irq(&wake_lock);
+@@ -165,6 +182,7 @@
+ 	struct relay *relay = arg;
+ 	unsigned long generation = relay->incarnation;
+ 	int fd = relay->fd;
++	unsigned long moved = jiffies;
+ 	struct socket *sock = NULL;
+ 	struct buffer *buf = kcalloc(2, sizeof(*buf), GFP_KERNEL);
+ 
+@@ -185,11 +203,13 @@
+ 	 * a watch would then take the events from the new owner of the number. */
+ 	if (incarnation != generation || fd_watch(fd, false, &relay->host))
+ 		goto unwatch;
+-	while (incarnation == generation) {
++	while (incarnation == generation && !(buf[0].ended && buf[1].ended)) {
++		long timeout = MAX_SCHEDULE_TIMEOUT;
+ 		int sent = pump(sock, fd, generation, &buf[0], true);
+ 		int received = pump(sock, fd, generation, &buf[1], false);
+ 		if (sent < 0 || received < 0) break;
+ 		if (sent || received) {
++			moved = jiffies;
+ 			cond_resched();
+ 			continue;
+ 		}
+@@ -197,7 +217,11 @@
+ 		 * has checked fd and has not slept since. */
+ 		if (buf[1].length && fd_watch(fd, true, &relay->host))
+ 			break;
+-		relay_sleep(relay, MAX_SCHEDULE_TIMEOUT);
++		/* With data on its way, TCP finds out whether the reader is gone. */
++		if ((buf[0].ended || buf[1].ended) && !buf[0].length && !buf[1].length)
++			timeout = max_t(long, moved + HALF_OPEN - jiffies, 1);
++		if (!relay_sleep(relay, timeout))
++			break;
+ 	}
+ unwatch:
+ 	remove_wait_queue(sk_sleep(sock->sk), &relay->guest);
