@@ -4,6 +4,8 @@ set -euo pipefail
 if [[ $# -gt 1 ]]; then echo "Usage: $0 [ext4-image]" >&2; exit 2; fi
 if [[ $# == 1 ]]; then disk=$(realpath "$1"); fi
 cd "$(dirname "$0")/.."
+bash -n kernel/local-init
+python3 tests/terminal.py
 mkdir -p .build
 work=$(mktemp -d "$PWD/.build/check.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
