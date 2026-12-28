@@ -75,6 +75,15 @@ or a revoked access right. `kotux_translate()` relies on this when it walks the
 page tables without a lock, and so do copies to and from user memory. Code that
 runs inside a slice must neither sleep nor wait for another CPU.
 
+## Layout of a program
+
+A program has 512 GiB of addresses. The stack lies at the top, and `mmap()` searches
+downwards from it. A position-independent program lies at two thirds, with its heap after
+it. That leaves 341 GiB below it for one large reservation. Except for the start of the
+stack, no address is random. A program that starts with an unlimited stack, or after
+`sysctl vm.legacy_va_layout=1`, gets the old layout: `mmap()` searches upwards from one
+third, and no reservation can be larger than 170 GiB.
+
 ## Disk access
 
 The disk driver reads and writes the image with one host call for up to 1 MB of a

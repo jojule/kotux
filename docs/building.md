@@ -141,6 +141,14 @@ read it, directly and through system calls. Repeat it several times. A kernel
 that sends the TLB flush but does not wait for the other CPUs failed 9 of 13
 runs.
 
+## Check large mappings
+
+Build [large-mappings.c](../tests/large-mappings.c) on ARM64 Linux with `gcc -O2 -Wall
+-Wextra -Werror -o large-mappings tests/large-mappings.c`, copy it to a guest and run it.
+It reserves 256 GiB in one piece, like the .NET runtime, and checks with several stack
+limits that the heap, the stack and other mappings keep their places. Require the PASS
+line. Up to Kotux 1.0.9 the reservation fails. Linux on ARM64 passes too.
+
 ## Check atomic operations
 
 Linux can test its own atomic operations while it boots. Add

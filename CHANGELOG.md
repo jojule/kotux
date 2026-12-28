@@ -24,6 +24,9 @@
   `mprotect()` used to wait until all of them had trapped, usually for the next tick.
 - Leave idle virtual CPUs alone when a mapping changes. They compare a counter when
   they return to the program, and drop their translations only if something changed.
+- Let programs reserve up to 341 GiB of addresses in one piece instead of 170. .NET ended
+  with "GC heap initialization failed" unless its heap was limited. `mmap()` now searches
+  downwards from the stack, as on other 64-bit ports.
 - Describe the 32 pages around an address when a client asks for one, if it wants that
   (`KOTUX_FEATURE_NEARBY`). About a sixth of the questions is left. Older clients work
   as before.
