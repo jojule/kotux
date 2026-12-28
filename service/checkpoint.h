@@ -14,8 +14,10 @@ extern atomic_int kotux_state;
 extern _Atomic double machine_progress;
 extern int kotux_resume_kernel(long delta);
 
-int machine_ram_fd(void);
-int attach_processors(const char *disk, int ram, char hostname[KOTUX_HOSTNAME_BYTES]);
+// Can the client of the next start map guest RAM from several files?
+void machine_client_parts(bool supported);
+unsigned machine_ram_files(int fds[KOTUX_RAM_PARTS_MAX], uint64_t *part);
+int attach_processors(const char *disk, char hostname[KOTUX_HOSTNAME_BYTES]);
 int machine_prepare(const char *disk, const char *key, bool *resume, long *delta);
 void machine_release(void);
 int machine_halted(void);

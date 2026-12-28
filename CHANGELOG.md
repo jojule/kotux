@@ -2,6 +2,19 @@
 
 ## 1.1.0-dev · Unreleased
 
+- Write far less to storage while the guest works. iPadOS and iOS keep a short list
+  of changed areas for each mapped file. So that it never filled up, guest RAM was
+  flushed up to ten times a second, which wrote the same pages again and again.
+  Guest RAM now lies in files of 256 MiB, which are too small to fill their lists,
+  and is flushed every ten seconds. A client that can map several files says so in
+  `START`, see the [protocol](docs/protocol.md). Others still get a single file.
+- After a failed save, write a complete new base also if little has changed. Small
+  saves and suspends kept building on the previous generation, and kept failing if
+  one of its files was damaged or missing.
+- Delete the files of a failed save at once. On a nearly full volume they kept the
+  space that the next save needed, and saves could fail until the guest was halted.
+- Use checkpoint format 8, which records the size of the files of guest RAM. A backup
+  still holds guest RAM in one file. Making one now copies the used RAM.
 - Run user code without holding the mmap lock, and page faults with the lock of their
   own mapping only. In a program with several busy threads, `mmap()`, `munmap()` and
   `mprotect()` used to wait until all of them had trapped, usually for the next tick.

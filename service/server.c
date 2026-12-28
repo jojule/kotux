@@ -18,7 +18,7 @@ uint64_t kotux_display_stage(uint64_t previous);
 int kotux_display_close(uint64_t revision);
 int kotux_display_input(uint64_t revision, unsigned type, unsigned a, unsigned b);
 static int connection;
-int attach_processors(const char *disk, int ram, char hostname[KOTUX_HOSTNAME_BYTES]) {
+int attach_processors(const char *disk, char hostname[KOTUX_HOSTNAME_BYTES]) {
     char temp[PATH_MAX];
     if (snprintf(temp, sizeof temp, "%s.XXXXXX", disk) >= sizeof temp) return ENAMETOOLONG;
     int fd = mkstemp(temp);
@@ -35,8 +35,16 @@ int attach_processors(const char *disk, int ram, char hostname[KOTUX_HOSTNAME_BY
     msg.value[2] = KOTUX_SERVICES;
     msg.value[3] = KOTUX_FEATURES;
     msg.value[4] = KOTUX_ABI_VERSION;
-    if (!header(connection, &msg, true, (int[]){fd, ram}) ||
-        !header(connection, &msg, false, NULL) || msg.op != ATTACH || msg.length) _exit(74);
+    int files[KOTUX_ATTACH_MAX] = {fd};
+    unsigned count = machine_ram_files(files + 1, &msg.value[0]);
+    if (!count++) {
+        rc = errno;
+        munmap(m, MACHINE_BYTES);
+        goto done;
+    }
+    bool sent = attach_header(MACHINE_ABI, connection, &msg, true, files, &count);
+    while (count > 1) close(files[--count]);
+    if (!sent || !header(connection, &msg, false, NULL) || msg.op != ATTACH || msg.length) _exit(74);
     rc = msg.value[0];
     // The fresh control mapping is zero-filled for clients without a name.
     // Never read shared memory again after validating the private snapshot.
@@ -85,6 +93,7 @@ static bool dispatch(struct message *m, int fds[2]) {
     switch (m->op) {
         case START:
             if (v[4] > 1) return false;
+            machine_client_parts(m->reserved & KOTUX_START_PARTS);
             result = kotux_start_device(body.paths.first, body.paths.second, v[0], fds[0], fds[1],
                                          (struct kotux_device){v[1],v[2],v[3],v[4]});
             if (result) { close(fds[0]); close(fds[1]); }

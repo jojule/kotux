@@ -34,7 +34,7 @@ _Static_assert((uint64_t)MAX_PAGES * PAGE == (uint64_t)KOTUX_MAX_MIB * BLOCK, "R
 #define BLOCKS (DISK_MAX / BLOCK)
 #define RAM_HINT ((void *)0x1800000000ULL)
 #define MARKER_FORMAT 3  // Preserve halted disks and offline raw disk recovery.
-#define RECORD_FORMAT 7  // Larger fixed bitmaps for 4 GiB machines.
+#define RECORD_FORMAT 8  // Guest RAM in several files.
 #define MAX_FRAMES 60
 #define MAX_BATCH (16 * BLOCK / PAGE)
 #define MAX_ENTRIES (32 * BLOCK / PAGE)
@@ -64,6 +64,7 @@ struct record {
     Digest ram_hash;
     uint32_t frames, entries;
     struct frame journal[MAX_FRAMES];
+    uint32_t part_mib, reserved; // the size of the files that hold guest RAM
     // Signed kernel globals follow. Restore regenerates the page hashes
     // from the snapshot and verifies their signed root.
     unsigned char globals[];
@@ -73,7 +74,9 @@ struct marker {
 };
 static struct {
     char directory[PATH_MAX], disk[PATH_MAX];
-    int lock, ram, slot;
+    int lock, slot;
+    size_t part; // of guest RAM in each file, all of it if there is only one
+    struct { dev_t device; ino_t inode; } live[KOTUX_RAM_PARTS_MAX]; // files behind it
     uint64_t disk_bytes;
     atomic_int disk_error;
     unsigned char key[32], uuid[16];
@@ -85,13 +88,13 @@ static struct {
     struct record *last;
     atomic_uchar blocks[BLOCKS];
     unsigned char frozen[BLOCKS];
-    bool force_full, shared; // the newest base shares extents with working.ram
+    bool force_full, shared; // the newest base shares extents with live RAM
     bool failed;             // the last save did, so don't build on the one before
     uint64_t rewrite;        // when a base may next be written out in full
     int sync_error; // from flushing files before the pause
     uint64_t last_cut, saved_cut, deadline, activity;
     unsigned idle;
-} store = { .lock = -1, .ram = -1 };
+} store = { .lock = -1 };
 static pthread_mutex_t irq = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t transaction = PTHREAD_MUTEX_INITIALIZER;
 // Higher priority requests take precedence over a concurrent periodic save.
@@ -284,8 +287,8 @@ static int full_io(int fd, void *bytes, size_t size, off_t offset, bool writing)
 // Each save reads and writes hundreds of MB of its files once. In the page cache
 // they would push out guest RAM, which the guest then has to read back.
 static void uncached(int fd) { (void)fcntl(fd, F_NOCACHE, 1); }
-static int exact(const char *path, size_t length) {
-    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+static int exact(const char *path, size_t length, int flags) {
+    int fd = open(path, flags | O_NOFOLLOW | O_NONBLOCK);
     if (fd < 0) return -1;
     struct stat st;
     if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size != (off_t)length) {
@@ -309,7 +312,7 @@ static int write_file(const char *path, void *p, size_t n, bool sign) {
     return rc;
 }
 static int read_file(const char *path, void *p, size_t n, bool sign) {
-    int fd = exact(path, n + (sign ? sizeof(Digest) : 0));
+    int fd = exact(path, n + (sign ? sizeof(Digest) : 0), O_RDONLY);
     if (fd < 0) return -1;
     int rc = full_io(fd, p, n, 0, false);
     if (sign && !rc) {
@@ -387,6 +390,21 @@ static int clone_fd(int src, const char *dest) {
     if (unlink(dest) && errno != ENOENT) return -1;
     return fclonefileat(src, AT_FDCWD, dest, 0);
 }
+
+static int inject(const char *stage) {
+    (void)stage;
+#ifdef KOTUX_TESTING
+    const char *where = getenv("KOTUX_FAULT");
+    if (where && !strcmp(stage, where)) {
+        if (!strcmp(stage, "full")) return fail(ENOSPC);
+        _exit(77);
+    }
+#endif
+    return 0;
+}
+
+#include "repair.inc"
+#include "parts.inc"
 
 // Only upgrade a cold 768 MiB Kotux image. Preserve the original before
 // Linux replays its journal and runs ext4 online resize. If interrupted,
@@ -498,7 +516,7 @@ static int ram_root(struct record *r, const struct digest_table *table, bool che
 #define RANGE_PAGES (8 * BLOCK / PAGE)
 _Static_assert(RANGE_PAGES % 8 == 0 && (256 * BLOCK / PAGE) % RANGE_PAGES == 0, "hash ranges");
 struct hash_work {
-    int fd;
+    const char *set;
     struct record *record;
     struct digest_table *table;
     bool checking;
@@ -508,7 +526,7 @@ struct hash_work {
 static void *hash_ranges(void *arg) {
     struct hash_work *work = arg;
     struct record *r = work->record;
-    int fd = work->fd;
+    struct part_file files = part_set(work->set, ram_bytes(r), O_RDONLY);
     unsigned char *buf = calloc(1, BLOCK);
     if (!buf) { work->error = ENOMEM; return NULL; }
     Digest zero;
@@ -521,10 +539,12 @@ static void *hash_ranges(void *arg) {
             if (i >= bytes_total / PAGE) break;
             stop = i + RANGE_PAGES;
         }
+        // A range lies in one file. There is a hole on both sides of its window.
         off_t offset = (off_t)i * PAGE;
-        off_t data = lseek(fd, offset, SEEK_DATA);
+        int fd = part_fd(&files, offset);
+        off_t data = fd < 0 ? -1 : lseek(fd, offset, SEEK_DATA);
         if (data < 0) {
-            if (errno == ENXIO) data = bytes_total;
+            if (fd >= 0 && errno == ENXIO) data = bytes_total;
             else { work->error = errno; break; }
         }
         bool hole = data > offset;
@@ -557,18 +577,19 @@ static void *hash_ranges(void *arg) {
             atomic_fetch_add_explicit(&machine_progress, 0.4 * RANGE_PAGES * PAGE / bytes_total, memory_order_relaxed);
     }
     atomic_fetch_add(&work->dirty, dirty);
+    part_close(&files);
     free(buf);
     return NULL;
 }
 
-static int scan_hash(int fd, struct record *r, struct digest_table *table, bool checking) {
+static int scan_hash(const char *set, struct record *r, struct digest_table *table, bool checking) {
     if (open_table(table)) return -1;
-    struct hash_work work = {.fd = fd, .record = r, .table = table, .checking = checking};
+    struct hash_work work = {.set = set, .record = r, .table = table, .checking = checking};
     // Bound concurrency on the phone. The writer can process all ranges
     // itself for a small image or if a helper cannot be started.
-    struct stat st;
+    const struct part_file files = part_set(set, ram_bytes(r), O_RDONLY);
     pthread_t helper;
-    bool parallel = !fstat(fd, &st) && st.st_blocks >= 128 * BLOCK / 512 &&
+    bool parallel = part_blocks(&files) >= 128 * BLOCK / 512 &&
                     !pthread_create(&helper, NULL, hash_ranges, &work);
     hash_ranges(&work);
     if (parallel) pthread_join(helper, NULL);
@@ -582,12 +603,15 @@ static int scan_hash(int fd, struct record *r, struct digest_table *table, bool 
 static bool tracked_cut(void) { return store.last && tracker.mode != SCAN; }
 
 static int file_hash(int slot, struct record *r, bool ram, bool check) {
+    if (ram) {
+        const struct part_file files = part_set(slot_set(check ? 0 : slot), ram_bytes(r), O_RDONLY);
+        return scan_hash(files.set, r, &pending_hashes, check) || (!check && sync_parts(&files)) ? -1 : 0;
+    }
     char file[PATH_MAX];
-    if (ram && check) path(file, -1, "working.ram");
-    else path(file, slot, ram ? "ram" : "ext4");
-    int fd = exact(file, ram ? ram_bytes(r) : r->disk_bytes);
+    path(file, slot, "ext4");
+    int fd = exact(file, r->disk_bytes, O_RDONLY);
     if (fd < 0) return -1;
-    int rc = ram ? scan_hash(fd, r, &pending_hashes, check) : disk_hash(fd, r, check);
+    int rc = disk_hash(fd, r, check);
     if (!rc && !check) rc = durable(fd);
     close(fd);
     return rc;
@@ -595,23 +619,11 @@ static int file_hash(int slot, struct record *r, bool ram, bool check) {
 
 // Split verification evenly between RAM and disk. Leave room for staging
 // and final publication or resume. Only the machine state signals success.
-static int verify_pair(int slot, struct record *r, bool check, const struct cut *cut) {
+static int verify_pair(int slot, struct record *r, bool check, struct cut *cut) {
     machine_progress = 0.1;
     if (cut && cut->tracked ? tracked_hash(cut, r) : file_hash(slot, r, true, check)) return -1;
     if (file_hash(slot, r, false, check)) return -1;
     machine_progress = 0.9;
-    return 0;
-}
-
-static int inject(const char *stage) {
-    (void)stage;
-#ifdef KOTUX_TESTING
-    const char *where = getenv("KOTUX_FAULT");
-    if (where && !strcmp(stage, where)) {
-        if (!strcmp(stage, "full")) return fail(ENOSPC);
-        _exit(77);
-    }
-#endif
     return 0;
 }
 
@@ -632,11 +644,9 @@ static void unfreeze(void) {
     pthread_mutex_unlock(&staging);
 }
 
-int machine_ram_fd(void) { return store.ram; }
 static void finish_ram_flush(void);
 static bool storage_busy(void);
 #include "disk.inc"
-#include "repair.inc"
 #include "journal.inc"
 
 // Neither published recovery point uses this slot.
@@ -648,12 +658,25 @@ static int spare_slot(const struct marker *m) {
 
 // Best effort. The next save replaces anything that remains.
 static void discard_slot(int slot) {
-    static const char *files[] = {"state", "journal", "ram", "ext4"};
+    static const char *files[] = {"state", "journal", "ext4"};
     char file[PATH_MAX];
     for (unsigned i = 0; i < sizeof files / sizeof *files; i++) {
         path(file, slot, files[i]);
         unlink(file);
     }
+    (void)unlink_parts(slot_set(slot));
+}
+
+// A failed save shares its extents with live RAM and the live disk. As long as its
+// files exist, everything that the guest writes takes new space, and on a full
+// volume no later save would get far enough to replace them. Delete them, unless
+// the marker names them after all.
+static void discard_failed(int slot) {
+    const int error = errno;
+    struct marker m;
+    if (marker(&m, false) ? errno == ENOENT : slot != (int)m.current && slot != (int)m.fallback)
+        discard_slot(slot);
+    errno = error;
 }
 
 // If the guest has not written to its disk since the last cut, the image of
@@ -681,7 +704,7 @@ static int commit(bool background) {
     // A flush in the pause may not report this again.
     if (store.sync_error) return fail(store.sync_error);
     struct statfs stats;
-    if (fstatfs(store.ram, &stats)) return -1;
+    if (fstatfs(store.lock, &stats)) return -1;
     if ((uint64_t)stats.f_bavail * stats.f_bsize < store.fixed_size + MAX_BATCH * sizeof(struct entry))
         return fail(ENOSPC);
     struct marker m = {0};
@@ -698,12 +721,13 @@ static int commit(bool background) {
     r->ram = (uintptr_t)kotux_ram;
     r->created = time(NULL);
     r->bytes = store.fixed_size;
+    r->part_mib = store.part / BLOCK;
     memcpy(r->uuid, store.uuid, 16);
     memcpy(r->identity, store.identity, 32);
     kotux_kernel_pages(r->kernel);
     globals(r, false);
     char file[PATH_MAX];
-    struct batch batch = {.background = background, .cut = {.fd = -1, .audit = -1}};
+    struct batch batch = {.background = background, .cut = {.ram.fd = -1}};
     batch.cut.tracked = tracked_cut();
     record_phase(KOTUX_ROTATE, 0);
     if (tracker_cut()) goto done;
@@ -712,6 +736,9 @@ static int commit(bool background) {
     for (unsigned i = 0; i < BLOCKS; ++i)
         store.frozen[i] = atomic_exchange_explicit(&store.blocks[i], 0, memory_order_relaxed);
     if (batch.cut.tracked) choose_candidates(r);
+    // This slot's files change one by one now. They must not look like a save.
+    path(file, slot, "state");
+    if (unlink(file) && errno != ENOENT) goto retry;
     if (capture_ram(slot, r, &batch) || inject("ram")) goto retry;
     record_phase(KOTUX_DISK_SYNC, 0);
     finish_unsharing();
@@ -743,14 +770,12 @@ static int commit(bool background) {
     bool shared = store.shared;
     if (batch.incremental && batch.count <= MAX_BATCH &&
         batch.count <= MAX_ENTRIES - store.last->entries) {
-        // Keep a full cut open while its slot name is replaced with
-        // a clone of the previous base for the new journal.
-        path(file, slot, "ram");
-        if (batch.cut.fd < 0 && (batch.cut.fd = exact(file, ram_bytes(r))) < 0) goto retry;
         if (append_frame(slot, r, &batch.cut, batch.count)) goto retry;
     } else if (!batch.cut.cloned) {
         if (write_base(slot, r, &batch.cut, &shared)) goto retry;
     } else {
+        // Its pages are in storage, but the new files themselves needn't be.
+        if (batch.cut.tracked && sync_parts(&batch.cut.ram)) goto retry;
         path(file, slot, "journal");
         if (unlink(file) && errno != ENOENT) goto retry;
         shared = true;
@@ -761,7 +786,6 @@ static int commit(bool background) {
     if (audit_ram(slot, r, &batch)) goto retry;
 #endif
     path(file, slot, "state");
-    if (unlink(file) && errno != ENOENT) goto retry;
     if (write_file(file, r, r->bytes, true) || sync_dir(store.directory) ||
         inject("state")) goto retry;
     m.current = slot;
@@ -787,6 +811,7 @@ retry:
     // the guest after the cut. Never clear a live bit on failure.
     for (unsigned i = 0; i < BLOCKS; ++i)
         if (store.frozen[i]) store.blocks[i] = 1;
+    discard_failed(slot);
 done:
     close_cut(&batch);
     free(r);
@@ -810,7 +835,8 @@ static int read_record(const char *file, struct record **out) {
         memcmp(r->uuid, store.uuid, 16)) { errno = ENOEXEC; goto bad; }
     if (size != store.fixed_size || r->bytes != size || !machine_valid(r->profile) ||
         r->disk_bytes < DISK_MIN || r->disk_bytes > DISK_MAX || r->disk_bytes % BLOCK ||
-        r->frames > MAX_FRAMES || r->entries > MAX_ENTRIES) {
+        r->frames > MAX_FRAMES || r->entries > MAX_ENTRIES || !r->part_mib || r->part_mib % 8 ||
+        r->profile.ram_mib % r->part_mib || r->profile.ram_mib / r->part_mib > PARTS_MAX) {
         errno = EBADMSG;
         goto bad;
     }
@@ -827,12 +853,15 @@ static int load(int slot, struct record **out, bool check_key) {
     path(file, slot, "state");
     if (read_record(file, &r)) return -1;
     if (check_key && memcmp(r->identity, store.identity, sizeof(Digest))) { errno = EACCES; goto bad; }
-    path(file, -1, "working.ram");
+    store.part = (size_t)r->part_mib * BLOCK;
+    // An archive operation needs no client. Don't touch any file otherwise.
+    if (check_key && !client_parts && store.part < ram_bytes(r)) { errno = EPROTONOSUPPORT; goto bad; }
+    struct part_file live = part_set("working", ram_bytes(r), O_RDWR);
     // Give the guest a contiguous file if this base is in many pieces. The
     // check below reads it all anyway. Nothing depends on it being durable.
-    bool copy = worn_slot(slot, ram_bytes(r)) && room_for_copy(slot) &&
-        !replay(slot, r, file, true);
-    if ((!copy && replay(slot, r, file, false)) || verify_pair(slot, r, true, NULL)) goto bad;
+    bool copy = worn_slot(slot, ram_bytes(r)) && room_for_copy(slot, ram_bytes(r)) &&
+        !replay(slot, r, &live, true);
+    if ((!copy && replay(slot, r, &live, false)) || verify_pair(slot, r, true, NULL)) goto bad;
     store.shared = !copy;
     publish_hashes();
     *out = r;
@@ -868,7 +897,7 @@ static int same_file(int fd, const char *name) {
 }
 
 // A different kernel may have started and exited while we slept. Every
-// boot or restore replaces working.ram, even if the disk name didn't change.
+// boot or restore replaces guest RAM, even if the disk name didn't change.
 // Never resume or export a stale machine. Don't block the UI on another owner.
 static int relock_machine(void) {
     if (flock(store.lock, LOCK_EX | LOCK_NB)) return errno;
@@ -877,8 +906,12 @@ static int relock_machine(void) {
     int error = 0;
     if (same_file(store.lock, file) || flock(kotux_disk_fd, LOCK_EX | LOCK_NB) ||
         same_file(kotux_disk_fd, store.disk)) error = errno;
-    path(file, -1, "working.ram");
-    if (!error && same_file(store.ram, file)) error = errno;
+    const struct part_file live = part_set("working", kotux_ram_bytes(), 0);
+    for (unsigned k = 0; !error && k < live.bytes / live.part; k++) {
+        struct stat st;
+        part_name(file, &live, k);
+        if (lstat(file, &st) || same_part(k, &st)) error = errno;
+    }
     if (error) unlock_machine();
     return error;
 }
@@ -937,7 +970,8 @@ static int prepare_files(const char *disk, const char *key) {
     if (unlink(spare) && errno != ENOENT) return -1;
     CC_SHA256(key, (CC_LONG)strlen(key), store.identity);
     struct marker m;
-    if (marker(&m, false)) {
+    const bool marked = !marker(&m, false);
+    if (!marked) {
         if (errno != ENOENT) return -1;
         m.current = 0;
     }
@@ -954,19 +988,16 @@ static int prepare_files(const char *disk, const char *key) {
         atomic_store(&saved_at, store.last->created);
         atomic_store(&committed, store.last->generation);
     }
-    path(file, -1, "working.ram");
-    // Never truncate a file that a paused predecessor may still have mapped.
-    if (!store.last && unlink(file) && errno != ENOENT) return -1;
-    if (!store.last) store.shared = false;
     store.rewrite = 0;
-    store.ram = open(file, O_RDWR | O_NOFOLLOW | (store.last ? 0 : O_CREAT | O_EXCL), 0600);
-    if (store.ram < 0 || (!store.last && ftruncate(store.ram, kotux_ram_bytes()))) return -1;
-    void *hint = store.last ? (void *)store.last->ram : RAM_HINT;
     store.force_full = store.failed = false;
-    kotux_ram = mmap(hint, kotux_ram_bytes(), PROT_READ | PROT_WRITE,
-                      MAP_SHARED, store.ram, 0);
-    if (kotux_ram == MAP_FAILED) return -1;
-    if (kotux_ram != hint && store.last) return fail(EADDRINUSE);
+    if (!store.last) {
+        // Never truncate a file that a paused predecessor may still have mapped.
+        if (choose_part()) return -1;
+        struct part_file live = part_set("working", kotux_ram_bytes(), O_RDWR);
+        if (create_parts(&live)) return -1;
+        store.shared = false;
+    }
+    if (map_ram()) return -1;
     if (store.last) {
         char src[PATH_MAX];
         path(src, store.slot, "ext4");
@@ -1007,6 +1038,12 @@ static int prepare_files(const char *disk, const char *key) {
         } else if (rename(file, disk)) error = errno;
         if (error) return fail(error);
     }
+    // Remove what an interrupted save or an older version left of guest RAM. The
+    // app can offer the disks of these slots for file recovery, so keep those.
+    (void)unlink_parts("verify");
+    (void)unlink_parts("audit");
+    for (int slot = 1; marked && slot <= 3; slot++)
+        if (slot != (int)m.current && slot != (int)m.fallback) (void)unlink_parts(slot_set(slot));
     return 0;
 }
 #if TARGET_OS_VISION
@@ -1020,7 +1057,7 @@ void machine_reset_checkpoint(void) {
     globals(cold_boot, true);
     machine_reset_vectors();
     memset(&store, 0, sizeof store);
-    store.lock = store.ram = -1;
+    store.lock = -1;
     flushes.lost = false;
     request = lastError = 0;
     clock_offset = changed = duration = pause_ms = capture_wait_ms = 0;
@@ -1061,22 +1098,28 @@ int machine_prepare(const char *disk, const char *key, bool *resume, long *delta
 
 // Must the guest stop as soon as possible? Then nothing but a copy of the changed
 // pages helps before the pause. It flushes RAM in any case, and doing that before
-// as well only costs time.
+// as well only costs time. Under memory pressure this is also true for RAM in a
+// single file, which is flushed all the time. In several files much more can have
+// changed since the last flush, and Linux can go on while that is written.
 static bool urgent(void) {
-    return pressure || REQUEST_OP(request) >= SUSPEND;
+    return REQUEST_OP(request) >= SUSPEND || (pressure && !split_ram());
 }
 
-// For each mapped file, the OS lists the 256 KiB areas that were written to.
-// Once the list is full, a write to another area waits until older ones are in
-// storage, which can stop a vCPU for seconds. On an iPad with less than 8 GB
-// 510 MiB fill the list. Only fsync empties it, msync doesn't. Ordinary saves
-// don't flush RAM, and with automatic saves off nothing else does. An fsync
-// writes a page only once until the next cut, so do it all the time. A page
-// that can't be written stays in memory, and the next flush tries again.
+// A suspend, and a save that clones RAM, need all of it in storage with the vCPUs
+// parked. Ordinary saves don't flush RAM, and with automatic saves off nothing else
+// does, apart from the OS every half minute. So flush it now and then to keep these
+// pauses short. Not more often, because a busy guest changes the same pages again
+// and again, and each flush writes them all. A page that can't be written stays in
+// memory, and the next flush tries again.
+//
+// With RAM in a single file, do it all the time. The OS's list of changed areas can
+// fill up then, see parts.inc, which can stop a vCPU for seconds. Only fsync empties
+// the list, msync doesn't.
 //
 // Linux must not be needed for this. A vCPU that waits for the list also holds
 // up the threads and timers on it. And before a cut Linux writes out its files,
 // which takes much longer with a full list.
+#define FLUSH_SECONDS 10
 static struct {
     pthread_mutex_t lock;
     pthread_cond_t changed;
@@ -1084,6 +1127,8 @@ static struct {
     bool started, held;
     atomic_bool running;
     uint64_t cpu_time; // of this process at the last look
+    bool touched;      // the guest was busy since the last flush
+    uint64_t last;     // when that began
 } flusher = {.lock = PTHREAD_MUTEX_INITIALIZER, .changed = PTHREAD_COND_INITIALIZER};
 
 static void *flush_ram(void *unused) {
@@ -1094,19 +1139,23 @@ static void *flush_ram(void *unused) {
         if (flusher.held) pthread_cond_wait(&flusher.changed, &flusher.lock);
         else pthread_cond_timedwait_relative_np(&flusher.changed, &flusher.lock, &interval);
         if (!flusher.started || flusher.held) continue;
-        const uint64_t cpu_time = clock_gettime_nsec_np(CLOCK_PROCESS_CPUTIME_ID);
-        const bool busy = cpu_time - flusher.cpu_time >= SECOND / 200;
+        const uint64_t now = RAW_NOW(), cpu_time = clock_gettime_nsec_np(CLOCK_PROCESS_CPUTIME_ID);
+        // Also flush once after the guest went idle. The app is often left then.
+        flusher.touched |= cpu_time - flusher.cpu_time >= SECOND / 200;
+        flusher.cpu_time = cpu_time;
+        if (!flusher.touched || (split_ram() && now - flusher.last < FLUSH_SECONDS * SECOND)) continue;
         // While APFS copies the block map of the disk, a flush of RAM can't finish either,
         // and a vCPU that writes to one of the pages being flushed waits for it. So look
         // again later, unless the changes since the cut fill half of the smallest list.
         // A save that has only copied its pages can leave some older ones in it.
-        if (busy && disk_state & (READ_ONLY | CLOSED) && changed_areas() < 1000) continue;
-        flusher.cpu_time = cpu_time;
+        if (disk_state & (READ_ONLY | CLOSED) && (split_ram() || changed_areas() < 1000)) continue;
         // Leave storage alone during a call, as automatic saves do.
-        if (!busy || machine_audio_duplex(RAW_NOW())) continue;
+        if (machine_audio_duplex(now)) continue;
+        flusher.touched = false;
+        flusher.last = now;
         flusher.running = true;
         pthread_mutex_unlock(&flusher.lock);
-        (void)fsync(store.ram);
+        (void)flush_live();
         pthread_mutex_lock(&flusher.lock);
         flusher.running = false;
         pthread_cond_broadcast(&flusher.changed);
@@ -1121,10 +1170,15 @@ static void start_flusher(void) {
     // devices have room for 2 GB at most.
     uint64_t memory = 0;
     size_t size = sizeof memory;
-    if (!sysctlbyname("hw.memsize_usable", &memory, &size, NULL, 0) && memory >= 32ULL << 30) return;
+    bool enough = !sysctlbyname("hw.memsize_usable", &memory, &size, NULL, 0) && memory >= 32ULL << 30;
+#ifdef KOTUX_TESTING
+    if (getenv("KOTUX_FLUSH_ALWAYS")) enough = false;
+#endif
+    if (enough) return;
 #endif
     pthread_mutex_lock(&flusher.lock);
-    flusher.held = false;
+    flusher.held = flusher.touched = false;
+    flusher.last = RAW_NOW();
     if (!flusher.started) flusher.started = !pthread_create(&flusher.thread, NULL, flush_ram, NULL);
     pthread_mutex_unlock(&flusher.lock);
 }
@@ -1209,7 +1263,7 @@ static void flush_all(void) {
     preparation.took = RAW_NOW() - start;
     // A second pass only helps if the guest has not changed as much again.
     const unsigned changed = sampled_changes(0, kotux_ram_bytes());
-    if (ready && !cut_short() && changed <= MAX(preparation.written, 64U) / 2 && fsync(store.ram))
+    if (ready && !cut_short() && changed <= MAX(preparation.written, 64U) / 2 && flush_live())
         store.sync_error = errno;
 }
 
@@ -1273,9 +1327,8 @@ void machine_release(void) {
     if (kotux_ram && kotux_ram != MAP_FAILED) munmap(kotux_ram, kotux_ram_bytes());
     kotux_ram = NULL;
     if (kotux_disk_fd >= 0) close(kotux_disk_fd);
-    if (store.ram >= 0) close(store.ram);
     if (store.lock >= 0) close(store.lock);
-    store.ram = kotux_disk_fd = store.lock = -1;
+    kotux_disk_fd = store.lock = -1;
     free(store.last);
     store.last = NULL;
     close_table(&previous_hashes);
@@ -1350,6 +1403,7 @@ static void *save_worker(void *arg) {
     pthread_mutex_unlock(&staging);
     pthread_mutex_lock(&transaction);
     int error = commit(job.background) ? errno : 0;
+    if (error && pack.size) pack_reset(false); // it can fail before it used the copy
     uint64_t finish = RAW_NOW();
     if (!job.background && !error) reclaim();
     uint64_t cut = job.background && released ? release_time : finish;
@@ -1547,13 +1601,14 @@ int kotux_after_sync(void) {
         if (urgent() || store.sync_error) goto park;
         // The guest goes on writing until it is parked. If that doesn't fit into
         // the copy any more, the pause would clone RAM that is not in storage. The
-        // same goes for a preparation cut short by a request that was cancelled.
-        const bool grown = !preparation.clone && !pack_fits(changed_ram() / 8 * 9);
+        // same goes for memory pressure that came too late for the preparation, and
+        // for a preparation cut short by a request that was cancelled.
+        const bool grown = !preparation.clone && (pressure || !pack_fits(changed_ram() / 8 * 9));
         if (grown || preparation.incomplete) {
             hold_flusher(false);
             if (start_preparation(grown)) return -1;
             hold_flusher(true);
-        } else if (preparation.clone && !request && pause_too_long())
+        } else if (preparation.clone && !request && !pressure && pause_too_long())
             return give_up(MAX(2 * SECOND, preparation.took));
         goto park;
     }
@@ -1573,8 +1628,7 @@ int kotux_after_sync(void) {
     store.sync_error = sync_disk() ? errno : 0;
     pack.ready = false;
     if (!pressure && !(copies_ram() && prepare_ram()) && !hurry && !store.sync_error &&
-        (msync(kotux_ram, kotux_ram_bytes(), MS_SYNC) || fsync(store.ram)))
-        store.sync_error = errno;
+        sync_live()) store.sync_error = errno;
     hold_flusher(true);
     // If the request was cancelled, this is an ordinary save again.
     if (hurry && !urgent()) {
@@ -1725,7 +1779,7 @@ uint64_t kotux_resident(void) {
 // A backup contains a normal ext4 disk and the authenticated continuation.
 // The local authentication key never leaves the original machine directory.
 static const char *backup_names[] = {"disk.ext4", "memory.ram", "execution.state"};
-static const char *suffixes[] = {"ext4", "ram", "state"};
+static const char *suffixes[] = {"ext4", NULL, "state"};
 static int transfer(int slot, const char *dir, bool restore, const struct record *r) {
     if (strlen(dir) > PATH_MAX - 64) return fail(ENAMETOOLONG);
     char temp[PATH_MAX], local[PATH_MAX], backup[PATH_MAX];
@@ -1734,12 +1788,16 @@ static int transfer(int slot, const char *dir, bool restore, const struct record
         if (!mkdtemp(temp)) return -1;
     }
     int error = 0;
+    if (restore) store.part = (size_t)r->part_mib * BLOCK;
     for (int i = 0; i < 3; i++) {
-        path(local, slot, suffixes[i]);
+        if (suffixes[i]) path(local, slot, suffixes[i]);
         snprintf(backup, sizeof backup, "%s/%s", restore ? dir : temp, backup_names[i]);
         size_t n = i == 0 ? r->disk_bytes : i == 1 ? ram_bytes(r) : r->bytes + sizeof(Digest);
-        if (!restore && i == 1) {
-            if (materialize(slot, r, backup)) error = errno;
+        if (i == 1) {
+            // A backup keeps guest RAM in one file.
+            const struct part_file one = part_path(backup, n, restore ? O_RDONLY : O_RDWR);
+            const struct part_file parts = part_set(slot_set(slot), n, O_RDWR);
+            if (restore ? transfer_parts(one, parts) || sync_parts(&parts) : materialize(slot, r, one)) error = errno;
             if (error) break;
             continue;
         }
@@ -1754,19 +1812,23 @@ static int transfer(int slot, const char *dir, bool restore, const struct record
             free(flat);
             break;
         }
-        int fd = exact(restore ? backup : local, n);
+        int fd = exact(restore ? backup : local, n, O_RDONLY);
         if (fd < 0) { error = errno; break; }
         const char *destination = restore ? local : backup;
         if (clone_fd(fd, destination)) error = errno;
         close(fd);
         if (error) break;
-        fd = exact(destination, n);
+        fd = exact(destination, n, O_RDONLY);
         if (fd < 0) { error = errno; break; }
         if (durable(fd)) error = errno;
         close(fd);
         if (error) break;
     }
-    if (restore) return error ? fail(error) : sync_dir(store.directory);
+    if (restore) {
+        // Don't hold on to the space of the backup.
+        if (error) (void)unlink_parts(slot_set(slot));
+        return error ? fail(error) : sync_dir(store.directory);
+    }
     if (!error && (sync_dir(temp) || renamex_np(temp, dir, RENAME_EXCL))) error = errno;
     if (error) {
         for (int i = 0; i < 3; i++) {
@@ -1802,9 +1864,14 @@ static int fork_session(int slot, const char *disk, struct record *r) {
     if (clonefile(source, disk, CLONE_NOFOLLOW)) return -1;
     snprintf(file, sizeof file, "%s/1.ext4", folder);
     if (clonefile(source, file, CLONE_NOFOLLOW)) return -1;
-    path(source, -1, "working.ram"); // materialized and checked by load()
-    snprintf(file, sizeof file, "%s/1.ram", folder);
-    if (clonefile(source, file, CLONE_NOFOLLOW)) return -1;
+    // load() materialized and checked the live files.
+    const struct part_file live = part_set("working", ram_bytes(r), 0);
+    for (unsigned k = 0; k < live.bytes / live.part; k++) {
+        part_name(source, &live, k);
+        if (k) snprintf(file, sizeof file, "%s/1.%u.ram", folder, k);
+        else snprintf(file, sizeof file, "%s/1.ram", folder);
+        if (clonefile(source, file, CLONE_NOFOLLOW)) return -1;
+    }
 
     strlcpy(store.directory, folder, sizeof store.directory);
     arc4random_buf(store.key, sizeof store.key);

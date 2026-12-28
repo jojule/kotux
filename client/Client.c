@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: MIT
 #include <kotux/Client.h>
 #include <kotux/Channel.h>
-#include <sys/mman.h>
-#include <sys/stat.h>
+#include <kotux/Memory.h>
 
 int kotux_map(struct kotux_client *c, int control, int ram) {
+    return kotux_map_parts(c, control, &ram, 1, 0);
+}
+
+int kotux_map_parts(struct kotux_client *c, int control, const int *ram, unsigned count, uint64_t part) {
     if (!c || c->control) return EINVAL;
     struct stat info;
     if (fstat(control, &info) || info.st_size != MACHINE_BYTES) return EPROTO;
@@ -13,14 +16,13 @@ int kotux_map(struct kotux_client *c, int control, int ram) {
     uint64_t n = m->bytes;
     int error = EPROTO;
     if (m->abi == MACHINE_ABI && m->count && m->count <= MACHINE_CPUS &&
-        n && n <= MACHINE_MAX_RAM && !(n % MACHINE_PAGE) &&
-        !fstat(ram, &info) && info.st_size == (off_t)n) {
-        void *mem = mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_SHARED, ram, 0);
-        if (mem != MAP_FAILED) {
+        n && n <= MACHINE_MAX_RAM && !(n % MACHINE_PAGE)) {
+        void *mem;
+        error = kotux_map_ram(&mem, ram, count, n, part);
+        if (!error) {
             *c = (struct kotux_client){.control = m, .ram = mem, .bytes = n};
             return 0;
         }
-        error = errno;
     }
     munmap(m, MACHINE_BYTES);
     return error;
@@ -48,22 +50,21 @@ int kotux_start(struct kotux_client *c, int fd, const char *disk, int in, int ou
         return EINVAL;
     struct paths paths = {0};
     if (strlcpy(paths.first, disk, sizeof paths.first) >= sizeof paths.first) return ENAMETOOLONG;
-    struct message m = {.op = START, .length = sizeof paths,
+    struct message m = {.op = START, .length = sizeof paths, .reserved = KOTUX_START_PARTS,
                         .value = {0, d.family, d.processors, d.memory_bytes, d.prefer_4g}};
-    int files[2] = {-1, -1};
+    int files[KOTUX_ATTACH_MAX];
+    unsigned count;
     configure_socket(fd);
     if (!header(fd, &m, true, (int[]){in, out}) || !transfer_bytes(fd, &paths, sizeof paths, true) ||
-        !header(fd, &m, false, files)) return EPIPE;
+        !attach_header(MACHINE_ABI, fd, &m, false, files, &count)) return EPIPE;
     if (m.op != ATTACH) {
-        if (files[0] >= 0) close(files[0]);
-        if (files[1] >= 0) close(files[1]);
         return !m.op && !m.length && !m.reserved && m.value[0] && m.value[0] <= INT_MAX ?
                (int)m.value[0] : EPROTO;
     }
     int rc = m.length || m.reserved || m.value[1] != KOTUX_OFFER ||
-             (m.value[4] >> 16) != KOTUX_ABI_MAJOR ? EPROTO : kotux_map(c, files[0], files[1]);
-    close(files[0]);
-    close(files[1]);
+             (m.value[4] >> 16) != KOTUX_ABI_MAJOR ? EPROTO :
+             kotux_map_parts(c, files[0], files + 1, count - 1, m.value[0]);
+    while (count) close(files[--count]);
     if (!rc) {
         c->version = m.value[4];
         c->features = m.value[3];

@@ -27,18 +27,28 @@ The wire identifier is `0x54580105` on little-endian ARM64.
 [Protocol.h](../include/kotux/Protocol.h) defines socket messages, [Machine.h](../include/kotux/Machine.h)
 defines the shared layouts and [Channel.h](../include/kotux/Channel.h) defines synchronization.
 
-During `START`, the service sends `ATTACH` with two descriptors via
+During `START`, the service sends `ATTACH` with two or more descriptors via
 `SCM_RIGHTS`, in order.
 
 1. **Control mapping** — `MACHINE_BYTES` bytes containing the machine header,
    one slot per virtual CPU and display staging space.
-2. **Guest RAM** — `machine.bytes` bytes of guest physical memory.
+2. **Guest RAM** — one file with `machine.bytes` bytes of guest physical memory.
+   A client that sets `KOTUX_START_PARTS` in the reserved word of `START` can
+   get 2 to 64 files instead. Then `value[0]` of `ATTACH` is the size of a window
+   in bytes. Each file is `machine.bytes` long, but only file `k` holds the window
+   that starts at `k * value[0]`. Map the first file over the whole range and
+   each other one over its own window with `MAP_FIXED`, at the same file offset.
+   `kotux_map_ram` in [Memory.h](../include/kotux/Memory.h) does this. With one
+   file `value[0]` is zero. Services without `KOTUX_FEATURE_RAM_PARTS` ignore the
+   request.
 
-Validate the ABI, both file sizes, vCPU count (1–6) and RAM size (nonzero,
-4 KiB aligned, at most 4 GiB). Map both files with `MAP_SHARED` and read/write
-access, without host execute permission. The peers can map them at different
-addresses. Prepare a worker for each active vCPU before acknowledging
-`ATTACH`. The final `START` reply follows the acknowledgement.
+The service returns `EPROTONOSUPPORT` if a saved machine has several files and
+the client didn't ask for them. Validate the ABI, all file sizes, vCPU count
+(1–6) and RAM size (nonzero, 4 KiB aligned, at most 4 GiB). Map all files with
+`MAP_SHARED` and read/write access, without host execute permission. The peers
+can map them at different addresses. Close the descriptors after mapping.
+Prepare a worker for each active vCPU before acknowledging `ATTACH`. The final
+`START` reply follows the acknowledgement.
 
 ## Virtual CPU execution
 

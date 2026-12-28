@@ -25,7 +25,7 @@ static bool interrupted;
 static int inject(const char *stage) { (void)stage; errno = EINTR; return interrupted ? -1 : 0; }
 static int durable(int fd) { return fsync(fd); }
 static void uncached(int fd) { (void)fd; }
-static int exact(const char *path, size_t size) { (void)size; return open(path, O_RDONLY | O_NOFOLLOW); }
+static int exact(const char *path, size_t size, int flags) { (void)size; return open(path, flags | O_NOFOLLOW); }
 static int full_io(int fd, void *bytes, size_t size, off_t at, bool writing) {
     return (writing ? pwrite(fd, bytes, size, at) : pread(fd, bytes, size, at)) != (ssize_t)size;
 }
@@ -139,7 +139,7 @@ int main(int argc, char **argv) {
     fd = opened("disk");
     arc4random_buf(data + late, PART);
     assert(!full_io(fd, data + late, PART, late, true) && !close(fd));
-    assert(!removexattr("disk", PIECES, 0) && !repair_disk("disk", "copy"));
+    assert(!removexattr("disk", PIECES_NOTE, 0) && !repair_disk("disk", "copy"));
     assert(said("rewrote a fragmented disk image, "));
     const struct stat from = check("disk", protection), to = check("copy", protection);
     assert(pieces("copy") < worn / 10 && to.st_blocks <= from.st_blocks);

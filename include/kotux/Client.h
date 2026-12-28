@@ -13,6 +13,8 @@ struct kotux_client {
 // All functions return zero or an errno value. The caller owns all descriptors.
 // Serialize socket calls. Zero-initialize before first use. Stop workers before unmapping.
 int kotux_map(struct kotux_client *client, int control, int ram);
+// With KOTUX_FEATURE_RAM_PARTS, "part" is value 0 of ATTACH and "ram" lists its other files.
+int kotux_map_parts(struct kotux_client *client, int control, const int *ram, unsigned count, uint64_t part);
 void kotux_unmap(struct kotux_client *client);
 int kotux_status(int socket, unsigned *state, uint64_t *generation);
 // Start a local disk. The optional callback starts CPU workers before ATTACH is acknowledged.

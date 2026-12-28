@@ -37,7 +37,8 @@ _Static_assert(KOTUX_FEATURE_CAPTURE_WAIT == (1ULL << 4) &&
                !(KOTUX_FEATURES & (1ULL << 5)) &&
                KOTUX_FEATURE_TLB_RANGES == (1ULL << 6) &&
                KOTUX_FEATURE_INTERACTION == (1ULL << 7) &&
-               KOTUX_FEATURE_NEARBY == (1ULL << 8), "independent offers");
+               KOTUX_FEATURE_NEARBY == (1ULL << 8) &&
+               KOTUX_FEATURE_RAM_PARTS == (1ULL << 9) && KOTUX_START_PARTS == 1, "independent offers");
 _Static_assert(sizeof(struct kotux_nearby) == 128 && MACHINE_MAX_RAM == 1ULL << 32, "page offsets have 32 bits");
 _Static_assert(sizeof(struct kotux_tlb_log) == 512 &&
                sizeof(struct kotux_interaction) == 3128 &&

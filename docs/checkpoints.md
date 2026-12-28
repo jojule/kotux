@@ -28,31 +28,42 @@ cloning, durable synchronization, locking and atomic replacement.
    since that cut can be lost. Never start a cold boot over an ambiguous
    or unverified checkpoint. Preserve the original and work on a copy.
 
-Both processes map `working.ram`, but nothing restores it. A clone of it shares
-its extents, so each page that the guest writes later moves to a new one. When
+Live guest RAM and each saved base consist of files of 256 MiB, mapped side by
+side. Every file is as long as guest RAM but holds data only in its own window,
+so a page has the same offset in each of them. The first file is `working.ram` or
+`1.ram`, the next ones are `working.1.ram`, `working.2.ram` and so on. The signed
+state records the size of a window, and a restore uses that. A client that
+can't map several files gets a single one.
+
+Both processes map the live files, but nothing restores them. A clone shares
+their extents, so each page that the guest writes later moves to a new one. When
 every save made a clone, the file was in tens of thousands of pieces after a
 few hundred saves. Flushing it and releasing old clones made each pause longer,
 and restoring cloned the pieces too, so only a real boot helped.
 
 An ordinary save therefore copies the changed pages. If they fit, they go to the
 journal. Otherwise the service builds a new base from the previous generation
-and those pages. A pause copies at most a quarter of guest RAM. It clones
-`working.ram` only
+and those pages. A pause copies at most a quarter of guest RAM. It clones the
+live files only
 
 - for the first save after a boot, which has no write map yet, or after a
   restore at another image address, which has to check every kernel page
 - if more has changed, or the volume lacks room for the copy
-- after a failed save, because the previous generation may be damaged
+- after a failed save, because the previous generation may be damaged. Such a
+  clone becomes the new base even if the changes would fit in the journal
 - for a suspend or under memory pressure, which synchronize RAM in any case
 
-A base that shares extents with `working.ram` is written out again in full once
+A failed save deletes its files at once. They share their space with the live files,
+so everything that the guest writes would take new space as long as they exist.
+
+A base that shares extents with the live files is written out again in full once
 the guest is quiet and no other clone has followed for 20 seconds. The guest
-then overwrites its file in place again. This happens at most once a minute and
+then overwrites its files in place again. This happens at most once a minute and
 only if at least 1 GiB stays free. It reads and writes all of guest RAM, so it
 never runs while the guest is busy. All files of a save bypass the page cache.
 In a busy guest they took up more of it than guest RAM. A restore whose
-base averages less than 128 KiB per extent writes a new `working.ram` instead of
-a clone.
+base averages less than 128 KiB per extent writes new live files instead of
+clones.
 
 Nothing in the pause should wait for storage or for memory. Neither should a
 vCPU before it, because every program with a timer or other work on that vCPU
@@ -71,10 +82,11 @@ have changed since. If it is more than a second plus a twentieth of the time
 since the last good cut, an automatic save gives up. The next attempt starts
 after as long as the flush took, but not before two seconds. The limit grows,
 and two minutes after the last good cut a save goes ahead in any case. Until
-then the last save stays valid. A manual save never gives up. A suspend and a
-save under memory pressure don't wait for the host thread, and they skip this
-flush. They need one in the pause in any case, and another one before only takes
-time. If such a request is cancelled, the preparation starts again.
+then the last save stays valid. A manual save never gives up. A suspend doesn't
+wait for the host thread and skips this flush. It needs one in the pause in any
+case, and another one before only takes time. If the request is cancelled, the
+preparation starts again. With guest RAM in a single file, a save under memory
+pressure skips the flush too.
 
 A suspend has to write out everything that has changed. Programs that go on
 changing files and memory in the meantime can make that take minutes, but iOS
@@ -93,14 +105,21 @@ process at about 35 MiB.
 For each mapped file, the OS lists the 256 KiB areas that were written to. Once
 the list is full, a write to another area waits until older ones are in storage.
 In Apple's public source the list has 2039 entries on devices with less than
-8 GB, so 510 MiB of new or changed guest RAM could stop the guest for seconds.
-Only `fsync` empties the list. While the guest is busy, a host thread therefore
-flushes RAM up to ten times a second, also with automatic saves off. Each flush
-only writes pages that were first written to since the last cut or flush.
-Devices with 8 GB or more have 8179 entries, room for 2 GB, and larger guests can
-still fill them. Only Macs with 32 GB of usable memory or more have 32749, which no
-guest can fill. They leave the flush to the OS, since it can more than double what
-a busy guest writes to storage.
+8 GB, so 510 MiB of new or changed pages in one file could stop the guest for
+seconds. Devices with 8 GB or more have 8179 entries. A file of 256 MiB has 1024
+areas and can't fill either list.
+
+A client that maps a single file needs a different protection. Only `fsync`
+empties the list, so a host thread flushes RAM up to ten times a second while the
+guest is busy. That can write far more to storage than the guest itself. Macs with
+32 GB of usable memory or more have 32749 entries, which no guest can fill. They
+leave the flush to the OS.
+
+With several files that thread only keeps pauses short. A suspend and a save that
+clones RAM need all of it in storage. So while the guest is busy, the thread flushes
+RAM every ten seconds, and once more after the guest went idle, also with automatic
+saves off. More often would only write the pages again that a busy guest keeps
+changing. Under memory pressure, a host thread flushes RAM before the vCPUs stop.
 
 This thread must not depend on Linux. A vCPU that waits for a full list also
 holds up the Linux threads and timers on it. And before a cut Linux writes out
@@ -110,6 +129,16 @@ and a copy of the [disk's block map](#disk-images).
 `fsync` can miss a page that is written to while it runs. Such a page is no
 longer in the list and reaches storage with the next `msync`, at the latest in a
 suspend.
+
+To compare variants on a Mac, set `KOTUX_PART_MIB` to 64, 256 or 0 for a single
+file. This only exists there.
+
+A backup keeps guest RAM in one `memory.ram`. Making one from several files
+copies the used RAM instead of cloning it, which takes longer and needs that much
+more space until the backup is gone. `EXPORT` does so while the guest is
+suspended. An import clones `memory.ram` for each file and frees the rest of each
+clone, so it copies nothing. A start removes RAM files that no saved generation
+uses, but leaves the disks and states of unused slots in place.
 
 Outgoing TCP connections do not outlive the kernel process. After a restore
 in a new process, the next packet that the guest sends on an old connection
