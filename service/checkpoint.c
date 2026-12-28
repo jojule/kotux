@@ -1018,6 +1018,7 @@ extern void finish_cpu(void);
 
 void machine_reset_checkpoint(void) {
     globals(cold_boot, true);
+    machine_reset_vectors();
     memset(&store, 0, sizeof store);
     store.lock = store.ram = -1;
     flushes.lost = false;

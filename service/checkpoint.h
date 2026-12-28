@@ -30,6 +30,7 @@ void machine_ram_translation(uint64_t offset);
 bool machine_ram_marked(uint64_t offset);
 void machine_expire_translations(void);
 void machine_answer_nearby(bool wanted);
+void machine_reset_vectors(void);
 void machine_disk_write(uint64_t offset, size_t size);
 void machine_finish_disk(void);
 uint64_t kotux_monotonic(void);

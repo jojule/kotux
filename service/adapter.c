@@ -63,6 +63,9 @@ void emu_sync_vectors(struct pt_regs *r, bool release) {
     memcpy(r->v, server_machine->cpu[id].regs.simd, sizeof r->v);
     if (release) vectors[id] = NULL;
 }
+// Before another machine starts in this process. Its first task can have its registers at
+// the same address as one of the last machine.
+void machine_reset_vectors(void) { memset(vectors, 0, sizeof vectors); }
 
 // Most programs come back for the pages around the one they ask for. Each
 // question is a round trip between two host threads. So answer for all of them
