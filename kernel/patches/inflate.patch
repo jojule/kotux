@@ -1,0 +1,20 @@
+Kotux changes on 2026-12-23
+Build the inflate device.
+
+--- a/arch/ish/kernel/Makefile
++++ b/arch/ish/kernel/Makefile
+@@ -12,3 +12,4 @@
+ obj-y += code.o resources.o ports.o
++obj-$(CONFIG_KOTUX_INFLATE) += kotux_inflate.o
+ obj-y += setjmp.o
+ 
+--- a/arch/ish/Kconfig
++++ b/arch/ish/Kconfig
+@@ -125,3 +125,7 @@
+ config STDIO_CONSOLE
+ 	bool "Console on stdin/stdout"
+ 	default y
++
++config KOTUX_INFLATE
++	def_bool y
++	select ZLIB_INFLATE

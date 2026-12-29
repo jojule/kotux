@@ -1,0 +1,34 @@
+Kotux changes on 2026-12-23
+Report the program's address to seccomp filters.
+
+seccomp takes the instruction pointer from KSTK_EIP, which on this port is
+where the kernel switched the task out: a host address that has nothing to
+do with the program, and that a filter could pass on. Use the registers of
+the system call, also for the address in the SIGSYS signal. The other uses
+of KSTK_EIP stay as they are.
+
+diff --git a/kernel/seccomp.c b/kernel/seccomp.c
+--- a/kernel/seccomp.c
++++ b/kernel/seccomp.c
+@@ -260,7 +260,8 @@
+ 	sd->args[3] = args[3];
+ 	sd->args[4] = args[4];
+ 	sd->args[5] = args[5];
+-	sd->instruction_pointer = KSTK_EIP(task);
++	/* KSTK_EIP is a kernel address on ish, not the caller's. */
++	sd->instruction_pointer = instruction_pointer(regs);
+ }
+ 
+ /**
+diff --git a/kernel/signal.c b/kernel/signal.c
+--- a/kernel/signal.c
++++ b/kernel/signal.c
+@@ -1873,7 +1873,7 @@
+ 	clear_siginfo(&info);
+ 	info.si_signo = SIGSYS;
+ 	info.si_code = SYS_SECCOMP;
+-	info.si_call_addr = (void __user *)KSTK_EIP(current);
++	info.si_call_addr = (void __user *)instruction_pointer(current_pt_regs());
+ 	info.si_errno = reason;
+ 	info.si_arch = syscall_get_arch(current);
+ 	info.si_syscall = syscall;

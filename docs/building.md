@@ -8,7 +8,7 @@ DEVELOPER_DIR when multiple installations are present.
 ```sh
 git clone https://github.com/jojule/kotux.git
 cd kotux
-git switch --detach v1.0.9
+git switch --detach v1.1.0
 export LLVM_BIN=/opt/homebrew/opt/llvm/bin
 export GMAKE=gmake
 export JOBS=8
@@ -33,8 +33,8 @@ for an iPhone or iPad. Outputs go into separate directories such as
 `.build/device-verify/`. The extra scan can slow saves.
 
 `FAULT_TESTS=1 scripts/build.sh native` also produces separate
-fault and disconnected-socket test executables, and tests the
-kernel's stack walk. These variants are for
+fault and disconnected-socket test executables, and tests the kernel's
+stack walk and its compare and exchange operations. These variants are for
 development. Build one variant of a given SDK at a time.
 
 ## macOS service
@@ -93,7 +93,8 @@ for an offline build. See [releases](releases.md).
 
 [scripts/prepare.sh](../scripts/prepare.sh) extracts a fresh kernel,
 applies the architecture patches in [series](../kernel/series), copies the
-drivers, host-specific headers and guest supervisor, then applies lts.patch.
+drivers, host-specific headers and guest supervisor, then applies lts.patch
+and after it the patches in [layers](../kernel/layers).
 [mark-changes.py](../scripts/mark-changes.py) adds the patch dates to
 the affected files while preserving upstream notices. [AUTHORS](../AUTHORS)
 identifies the additional iSH sources carried in the patches. The cache
@@ -106,10 +107,10 @@ toolchains. Build paths must be usable by Kbuild, including no spaces.
 
 ## Check an actual boot
 
-Use a halted, disposable, sparse ext4 file on APFS with /bin/bash and its
-ARM64 loader. Use a whole filesystem without a partition table, 2–32 GiB,
-a multiple of 1 MiB. Keep the directory writable and allow room for clones.
-The test clones the file before opening it.
+Use a halted, disposable, sparse ext4 file on APFS with /bin/bash, its ARM64
+loader and the directories /proc and /dev. Use a whole filesystem without a
+partition table, 2–32 GiB, a multiple of 1 MiB. Keep the directory writable and allow room for clones.
+The tests clone the file before opening it.
 
 ```sh
 scripts/test.sh /absolute/path/to/test.ext4
@@ -121,6 +122,33 @@ fault to Linux and retry. It prints the first instruction and closes the
 connection. Running guest commands, suspending and resuming require a
 virtual CPU. Do not use the probe on valuable data.
 
+Then [small-copies.c](../tests/small-copies.c) checks for a few seconds that
+another thread never sees half of a 2, 4 or 8-byte value that `pwrite()`,
+`pread()`, `/proc/self/mem` or `/dev/zero` writes, alone or at the end of a
+longer copy. It makes the system calls itself, so it does not need a virtual CPU
+either. Up to Kotux 1.0.9 it finds half-written values of 2 and 4 bytes. It
+leaves out `sendfile()`, `splice()`, `copy_file_range()` and the registered
+buffers of io_uring, where another thread can still see one: they copy with
+Linux's generic code, which calls macOS's `memcpy()`. A value can also be split
+if the copy doesn't start at a multiple of its size.
+
+## Check address space changes
+
+Build `tests/unmap.c` on ARM64 Linux with `gcc -O2 -pthread -static -o unmap
+tests/unmap.c`, copy it to a guest with at least four CPUs and run it. It
+unmaps, protects, moves and replaces memory for 10 seconds while other threads
+read it, directly and through system calls. Repeat it several times. A kernel
+that sends the TLB flush but does not wait for the other CPUs failed 9 of 13
+runs.
+
+## Check large mappings
+
+Build [large-mappings.c](../tests/large-mappings.c) on ARM64 Linux with `gcc -O2 -Wall
+-Wextra -Werror -o large-mappings tests/large-mappings.c`, copy it to a guest and run it.
+It reserves 256 GiB in one piece, like the .NET runtime, and checks with several stack
+limits that the heap, the stack and other mappings keep their places. Require the PASS
+line. Up to Kotux 1.0.9 the reservation fails. Linux on ARM64 passes too.
+
 ## Check atomic operations
 
 Linux can test its own atomic operations while it boots. Add
@@ -128,6 +156,29 @@ Linux can test its own atomic operations while it boots. Add
 and boot a disposable disk. Require `atomic64_test: passed` in the kernel
 log, then remove the line. The test compares the results of 32-bit and
 64-bit operations on one CPU. It does not test memory ordering.
+
+## Check seccomp addresses
+
+Build `tests/seccomp.c` on ARM64 Linux with `gcc -static -o seccomp
+tests/seccomp.c` and run it in a guest. It installs a filter for itself and
+requires that the filter, the signal and the saved context of a trapped call
+all report the address after the program's `svc` instruction.
+
+## Check decompression
+
+Copy [inflate.py](../tests/inflate.py) to a disposable guest with Python 3 and
+at least two vCPUs. No other program may use `/dev/kotux-inflate`. Run it as an
+ordinary user.
+
+```sh
+python3 inflate.py
+```
+
+It compares the device with Python's own zlib: valid streams of many kinds with
+exact, spare and missing room, and streams with random damage for 20 seconds.
+Then it checks requests that make no sense, memory without access, the limit of
+open files and concurrent callers. Pass a number of seconds to try more
+damaged streams. Require the PASS line.
 
 ## Check guest CPU time
 
@@ -191,6 +242,37 @@ the same CPU overwrites 160 MB of cached file data with each write. The test
 fails if more than 1% of the wakeups are over 5 ms late. A busy Mac delays
 wakeups too, so repeat a failure when it is idle.
 
+## Check waits for storage
+
+A task that waits for the disk must not hold up others on its CPU. Copy
+[disk-wait.py](../tests/disk-wait.py) to a directory on the root disk of an
+otherwise idle guest with Python and 100 MB of free space. Run it as an ordinary
+user.
+
+```sh
+python3 disk-wait.py
+```
+
+One program overwrites and flushes a file for 10 seconds. Another one on the same
+CPU never uses the disk. Require the PASS line: it may stand still for at most a
+quarter of the time that the flushes take. Up to Kotux 1.0.9 it stands still for
+almost all of that time.
+
+To see the effect of saves as well, use a [fragmented disk
+image](checkpoints.md#disk-images) with fewer than 20000 pieces and automatic
+saves on.
+
+## Check direct disk access
+
+A program can read and write files directly, past the page cache, with memory at
+any address. Linux then passes the request to the disk driver in parts that begin
+and end within a sector. Run [direct-io.py](../tests/direct-io.py) in a directory
+on the root disk of a guest and require the PASS line.
+
+```sh
+python3 direct-io.py
+```
+
 ## Check copies from and to untouched memory
 
 Linux copies file data with page faults disabled while it holds a page lock.
@@ -238,6 +320,48 @@ cc -O2 -Wall -Wextra -Werror signal-frame.c -o signal-frame
 
 It takes a signal on a stack with a known pattern and checks which bytes the
 kernel changed. Require the PASS line. Linux on ARM64 passes too.
+
+## Check registers, rights and fresh memory
+
+Three programs check shortcuts of the kernel that no other test looks at. Compile them in
+an ARM64 guest with at least four vCPUs and run them as an ordinary user.
+
+```sh
+cc -O2 -Wall -Wextra -Werror -pthread vectors.c -o vectors
+cc -nostdlib -static first-registers.S -o first-registers
+cc -O2 -Wall -Wextra -Werror access-rights.c -o access-rights
+cc -O2 -Wall -Wextra -Werror -pthread fresh-memory.c -o fresh-memory
+./vectors 20 ./first-registers
+./access-rights
+./fresh-memory 20
+```
+
+- [vectors.c](../tests/vectors.c) keeps values in all vector registers over system calls,
+  page faults, signals, forks and moves to another CPU. With
+  [first-registers.S](../tests/first-registers.S) it also starts 200 programs, which must
+  not see the registers of the last one.
+- [access-rights.c](../tests/access-rights.c) changes the rights of a page and tries to
+  read, write and run it, also through system calls.
+- [fresh-memory.c](../tests/fresh-memory.c) checks that new memory is zero and that no
+  page that another thread has written is replaced.
+
+Require a PASS line from each.
+
+## Check forwarded connections that are half closed
+
+Copy [half-closed.py](../tests/half-closed.py) to a disposable guest with Python and
+start the server there. Forward the port on loopback, then run the visitors on the host.
+
+```sh
+python3 half-closed.py serve 8123
+python3 -B tests/half-closed.py visit 8123
+```
+
+It takes about two minutes. 64 visitors at once close their sending side and wait for an
+answer, then the server closes its side first and has to read the rest. After that 64
+connections to a server that never answers must end after about 60 seconds and leave
+room for new ones. If the service has an SSH port, 8 places are kept for that. Then add
+`56` as the number of visitors. Require the PASS line.
 
 ## Check concurrent receive integrity
 

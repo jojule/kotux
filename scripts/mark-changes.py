@@ -8,7 +8,8 @@ import re
 
 def mark_changes(tree, kernel):
     revisions = defaultdict(set)
-    layers = (kernel / "series").read_text().splitlines() + ["lts.patch"]
+    layers = [*(kernel / "series").read_text().splitlines(), "lts.patch",
+              *(kernel / "layers").read_text().splitlines()]
     for layer in layers:
         patch = (kernel / "patches" / layer).read_text()
         header = re.fullmatch(r"Kotux changes on ([0-9, -]+)", patch.splitlines()[0])

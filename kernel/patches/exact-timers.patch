@@ -1,0 +1,76 @@
+Kotux changes on 2026-12-25
+End short waits of programs on time.
+
+The host may let a timeout end late, so that it can wake up for several things at
+once. A sleep of 10 ms ended 1.2 ms late, one of 1 ms 0.3 ms. Development servers
+collect file changes for some milliseconds, and wait for that each time. Ask for
+an exact end of waits up to 20 ms (NOTE_CRITICAL). They belong to work that is
+going on. The host still decides about all longer ones, so that a machine at rest
+wakes up no more often than before. The same sleeps now end 0.1 to 0.2 ms late.
+
+tests/test-timers.c loses timers on purpose, by taking the timeout away from
+kevent(). It has to take the new timer events away as well, or it loses nothing.
+
+diff --git a/arch/ish/kernel/time_user.c b/arch/ish/kernel/time_user.c
+--- a/arch/ish/kernel/time_user.c
++++ b/arch/ish/kernel/time_user.c
+@@ -32,6 +32,32 @@
+ static _Atomic uint64_t deadlines[NR_CPUS];
+ static _Atomic uint64_t wakes_at;
+ 
++/*
++ * The host lets a timeout end late, so that it can wake up for several things at
++ * once: about 0.6 ms for one of 10 ms. A server that collects file changes for
++ * some milliseconds, or a program that sleeps for one, waits for that each time.
++ * Short waits belong to work that is going on. Ask for an exact end of those,
++ * and leave the choice to the host for all others.
++ */
++#define TIMER_EXACT_NS 20000000
++
++static int timer_wait(struct real_poll *poll, struct real_poll_event *event, uint64_t delay)
++{
++	struct timespec timeout = {
++		.tv_sec = delay / 1000000000, .tv_nsec = delay % 1000000000,
++	};
++#if defined(HAVE_KQUEUE) && defined(NOTE_CRITICAL)
++	struct kevent timer;
++
++	if (delay && delay <= TIMER_EXACT_NS) {
++		/* One that is not needed after all ends the next wait too early. */
++		EV_SET(&timer, 1, EVFILT_TIMER, EV_ADD | EV_ONESHOT, NOTE_NSECONDS | NOTE_CRITICAL, delay, NULL);
++		return kevent(poll->fd, &timer, 1, &event->real, 1, NULL);
++	}
++#endif
++	return real_poll_wait(poll, event, 1, delay == UINT64_MAX ? NULL : &timeout);
++}
++
+ static void *timer_thread(void *unused)
+ {
+ 	struct real_poll poll;
+@@ -41,7 +67,6 @@
+ 	real_poll_update(&poll, timer_pipe[0], POLLIN, NULL);
+ 
+ 	for (;;) {
+-		struct timespec timeout;
+ 		struct real_poll_event event;
+ 		uint64_t now = host_monotonic_nanos(), first = UINT64_MAX;
+ 		int res;
+@@ -66,16 +91,10 @@
+ 		}
+ 
+ 		now = host_monotonic_nanos();
+-		if (next != UINT64_MAX) {
+-			uint64_t delay = next > now ? next - now : 0;
+-
+-			timeout.tv_nsec = delay % 1000000000;
+-			timeout.tv_sec = delay / 1000000000;
+-		}
+-		res = real_poll_wait(&poll, &event, 1, next != UINT64_MAX ? &timeout : NULL);
++		res = timer_wait(&poll, &event, next == UINT64_MAX ? UINT64_MAX : next > now ? next - now : 0);
+ 		atomic_store(&wakes_at, 0);
+ 		next = 0;
+-		if (res > 0) {
++		if (res > 0 && rpe_events(&event) & POLLIN) {
+ 			char bytes[64];
+ 
+ 			read(timer_pipe[0], bytes, sizeof(bytes));

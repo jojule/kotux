@@ -1,0 +1,110 @@
+Kotux changes on 2026-12-23
+Compare and copy by the word.
+
+Compare names and hash paths by the word, and let the compiler expand short
+copies and constant lengths. Use bit instructions for ffs, fls and the
+bitmaps. A word that crosses a page boundary is read as it is, because guest
+RAM and the kernel image are mapped without gaps. Only at the end of RAM do
+the missing bytes read as zero.
+
+diff --git a/arch/ish/Kconfig b/arch/ish/Kconfig
+--- a/arch/ish/Kconfig
++++ b/arch/ish/Kconfig
+@@ -15,6 +15,8 @@
+ 	select ARCH_USE_QUEUED_RWLOCKS
+ 	select ARCH_USE_QUEUED_SPINLOCKS
+ 	select NEED_PER_CPU_KM
++	select HAVE_EFFICIENT_UNALIGNED_ACCESS
++	select DCACHE_WORD_ACCESS
+ 
+ choice
+ 	prompt "Link type"
+diff --git a/arch/ish/include/asm/bitops.h b/arch/ish/include/asm/bitops.h
+new file mode 100644
+--- /dev/null
++++ b/arch/ish/include/asm/bitops.h
+@@ -0,0 +1,30 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef __ISH_ASM_BITOPS_H
++#define __ISH_ASM_BITOPS_H
++
++#ifndef _LINUX_BITOPS_H
++#error only <linux/bitops.h> can be included directly
++#endif
++
++#include <linux/irqflags.h>
++#include <linux/compiler.h>
++#include <asm/barrier.h>
++
++/* As on arm64: RBIT and CLZ for the searches, and no spinlock around the
++ * atomic bit operations of ext4. */
++#include <asm-generic/bitops/builtin-__ffs.h>
++#include <asm-generic/bitops/builtin-ffs.h>
++#include <asm-generic/bitops/builtin-__fls.h>
++#include <asm-generic/bitops/builtin-fls.h>
++#include <asm-generic/bitops/ffz.h>
++#include <asm-generic/bitops/fls64.h>
++
++#include <asm-generic/bitops/sched.h>
++#include <asm-generic/bitops/hweight.h>
++#include <asm-generic/bitops/lock.h>
++#include <asm-generic/bitops/atomic.h>
++#include <asm-generic/bitops/non-atomic.h>
++#include <asm-generic/bitops/le.h>
++#include <asm-generic/bitops/ext2-atomic-setbit.h>
++
++#endif
+diff --git a/arch/ish/include/asm/string.h b/arch/ish/include/asm/string.h
+--- a/arch/ish/include/asm/string.h
++++ b/arch/ish/include/asm/string.h
+@@ -42,4 +42,19 @@
+ #define __HAVE_ARCH_MEMSET
+ extern void * memset(void *, int, size_t);
+ 
++/* These replace byte loops in lib/string.c. */
++#define __HAVE_ARCH_MEMCMP
++extern int memcmp(const void *, const void *, size_t);
++
++#define __HAVE_ARCH_STRNLEN
++extern size_t strnlen(const char *, size_t);
++
++/* The kernel is built with -ffreestanding. Without these every copy of a few
++ * bytes, and every strlen of a constant, is a call. */
++#define memcpy(to, from, n)	__builtin_memcpy(to, from, n)
++#define memmove(to, from, n)	__builtin_memmove(to, from, n)
++#define memset(to, c, n)	__builtin_memset(to, c, n)
++#define memcmp(a, b, n)		__builtin_memcmp(a, b, n)
++#define strlen(s)		__builtin_strlen(s)
++
+ #endif
+diff --git a/arch/ish/include/asm/word-at-a-time.h b/arch/ish/include/asm/word-at-a-time.h
+new file mode 100644
+--- /dev/null
++++ b/arch/ish/include/asm/word-at-a-time.h
+@@ -0,0 +1,26 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef __ISH_ASM_WORD_AT_A_TIME_H
++#define __ISH_ASM_WORD_AT_A_TIME_H
++
++#include <asm-generic/word-at-a-time.h>
++#include <asm/page.h>
++
++/*
++ * Load a word that may continue into a page that is not mapped, whose bytes
++ * read as zero. There is no exception table here to recover from a fault. But
++ * kernel pointers lead only to guest RAM and to the kernel's own image, and
++ * each of them is mapped without gaps. Only the last word of RAM can have
++ * nothing after it. Anywhere else return the real bytes: a name can continue
++ * in the next page.
++ */
++static inline unsigned long load_unaligned_zeropad(const void *addr)
++{
++	unsigned long offset = (unsigned long)addr & (sizeof(long) - 1);
++
++	if (unlikely(((unsigned long)addr & ~PAGE_MASK) > PAGE_SIZE - sizeof(long)) &&
++	    ish_phys_base + ish_phys_size - (unsigned long)addr < sizeof(long))
++		return *(const unsigned long *)(addr - offset) >> (8 * offset);
++	return *(const unsigned long __attribute__((aligned(1), may_alias)) *)addr;
++}
++
++#endif

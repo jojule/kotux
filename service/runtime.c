@@ -55,7 +55,7 @@ int kotux_start_device(const char *disk, const char *key, uint16_t port, int inp
     long delta = 0;
     if (machine_prepare(disk, key, &resume, &delta)) goto failure;
     char hostname[KOTUX_HOSTNAME_BYTES];
-    int error = attach_processors(disk, machine_ram_fd(), hostname);
+    int error = attach_processors(disk, hostname);
     if (error) { errno = error; goto failure; }
     if (resume) {
         if (kotux_resume_kernel(delta)) { errno = EAGAIN; goto failure; }

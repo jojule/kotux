@@ -1,0 +1,331 @@
+Kotux changes on 2026-12-25, 2026-12-27
+Wake the port forwarding instead of polling for data.
+
+The threads that forward ports looked for new data at every tick of 4 ms, and
+less often on connections that had been quiet for a while. They looked for new
+connections every second tick. Each request and each answer therefore waited
+for up to 8 ms, and a new connection for up to 12. Now the thread of the host
+that already waits for Linux's other sockets wakes them, and so does their own
+Linux socket. An echo takes 0.15 instead of 12 ms, and nothing runs while nobody
+uses a port, however many connections are open.
+
+Neither side collects small writes any more (TCP_NODELAY), because the sender
+has already decided.
+
+diff --git a/arch/ish/drivers/kotux_ssh.cb/arch/ish/drivers/kotux_ssh.c
+--- a/arch/ish/drivers/kotux_ssh.c
++++ b/arch/ish/drivers/kotux_ssh.c
+@@ -3,10 +3,14 @@
+ #include <linux/init.h>
+ #include <linux/in.h>
+ #include <linux/net.h>
++#include <linux/interrupt.h>
+ #include <linux/kthread.h>
+ #include <linux/slab.h>
++#include <linux/tcp.h>
+ #include <net/net_namespace.h>
++#include <net/sock.h>
+ #include <user/fs.h>
++#include <user/irq.h>
+ 
+ extern int kotux_accept(void);
+ extern void kotux_disconnect(int);
+@@ -43,71 +47,208 @@
+ 	return 1;
+ }
+ 
++/*
++ * Nobody looks for work here. A thread sleeps until the host's poll thread, or
++ * its own Linux socket, says that something may have changed, and then moves
++ * data until both sides have none left. The word "event" is set before the
++ * wakeup, and cleared before the next look, so none gets lost between the two.
++ * One that comes without a reason costs a look.
++ *
++ * The host's poll thread keeps a pointer to a listener. It can deliver an old
++ * event after the socket was closed. So listeners live as long as the kernel,
++ * and an old event only wakes the next user of its place.
++ */
++/* The service accepts no more than CLIENTS (64) at once, see service/network.c.
++ * After a restore, threads for connections from before it can still wait for a
++ * busy server. Leave room for as many new ones.
++ */
++#define RELAYS (2 * 64)
++static struct relay {
++	struct fd_listener host;
++	int event;
++	struct task_struct *task;	/* changes under wake_lock */
++	wait_queue_entry_t guest;
++	/* The accepting thread takes a free place. Its last user gives it back. */
++	bool used;
++	int fd;
++	unsigned long incarnation;	/* of the host process that accepted fd */
++} relays[RELAYS + 1], *const accepting = relays + RELAYS;
++static DEFINE_SPINLOCK(wake_lock);
++
++static void relay_wake(struct relay *relay)
++{
++	unsigned long flags;
++
++	/* The lock keeps the task alive. Waking it is a full barrier. */
++	spin_lock_irqsave(&wake_lock, flags);
++	if (relay->task)
++		wake_up_process(relay->task);
++	spin_unlock_irqrestore(&wake_lock, flags);
++}
++
++static void relay_event(struct relay *relay)
++{
++	/* Whoever takes the event also sees what it is about. */
++	smp_store_release(&relay->event, 1);
++	relay_wake(relay);
++}
++
++static void relay_sleep(struct relay *relay, long timeout)
++{
++	set_current_state(TASK_INTERRUPTIBLE);
++	if (!xchg(&relay->event, 0))
++		schedule_timeout(timeout);
++	__set_current_state(TASK_RUNNING);
++}
++
++static void relay_task(struct relay *relay, struct task_struct *task)
++{
++	spin_lock_irq(&wake_lock);
++	relay->task = task;
++	spin_unlock_irq(&wake_lock);
++}
++
++static irqreturn_t relay_irq(int irq, void *arg)
++{
++	int i;
++
++	for (i = 0; i <= RELAYS; i++)
++		if (READ_ONCE(relays[i].event))
++			relay_wake(relays + i);
++	return IRQ_HANDLED;
++}
++
++/* The Linux socket has data or room, or has ended. May run in any context. */
++static int guest_event(wait_queue_entry_t *wait, unsigned int mode, int flags, void *key)
++{
++	relay_event(container_of(wait, struct relay, guest));
++	return 1;
++}
++
++/* From the host's own threads, with the interrupt lock held: ports have been
++ * opened. */
++void kotux_relay_accept(void)
++{
++	WRITE_ONCE(accepting->event, 1);
++	trigger_irq(RELAY_IRQ);
++}
++
++/* Tell the accepting thread about connections to this socket. */
++int kotux_relay_listen(int fd)
++{
++	return fd_watch(fd, false, &accepting->host);
++}
++
+ /* Old host descriptors may already have been reused. Associate each
+  * accepted fd with the incarnation in which it was accepted. */
+ static unsigned long incarnation;
+-void kotux_relay_rebind(void) { incarnation++; }
++void kotux_relay_rebind(void)
++{
++	int i;
+ 
+-static atomic_t active = ATOMIC_INIT(0);
++	incarnation++;
++	/* Before any CPU runs. The old relays end, and new ports get watched. */
++	for (i = 0; i <= RELAYS; i++)
++		WRITE_ONCE(relays[i].event, 1);
++	trigger_irq(RELAY_IRQ);
++}
++
+ static int forward(void *arg)
+ {
+ 	struct sockaddr_in addr = {
+ 		.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK),
+ 	};
+-	unsigned long generation = (unsigned long)arg >> 32;
+-	int fd = (int)(long)arg, quiet = 0;
++	struct relay *relay = arg;
++	unsigned long generation = relay->incarnation;
++	int fd = relay->fd;
+ 	struct socket *sock = NULL;
+ 	struct buffer *buf = kcalloc(2, sizeof(*buf), GFP_KERNEL);
++
++	relay_task(relay, current);
+ 	if (generation != incarnation || !buf || sock_create_kern(&init_net, AF_INET, SOCK_STREAM, IPPROTO_TCP, &sock))
+ 		goto done;
+ 	addr.sin_port = htons(kotux_destination(fd));
+ 	if (!addr.sin_port || kernel_connect(sock, (struct sockaddr *)&addr, sizeof(addr), 0))
+ 		goto done;
++	/* The sender has decided what goes out now. Never wait for more. */
++	tcp_sock_set_nodelay(sock->sk);
++	init_waitqueue_func_entry(&relay->guest, guest_event);
++	add_wait_queue(sk_sleep(sock->sk), &relay->guest);
++	if (fd_watch(fd, false, &relay->host))
++		goto unwatch;
+ 	while (incarnation == generation) {
+ 		int sent = pump(sock, fd, &buf[0], true);
+ 		int received = pump(sock, fd, &buf[1], false);
+ 		if (sent < 0 || received < 0) break;
+ 		if (sent || received) {
+-			quiet = 0;
+ 			cond_resched();
+ 			continue;
+ 		}
+-		/* Browsers keep many connections open that they don't use. Look at
+-		 * those less often, so that all of them together cost what 16 do.
+-		 */
+-		if (quiet < HZ / 4)
+-			quiet++;
+-		schedule_timeout_interruptible(quiet < HZ / 4 ? 1 :
+-			DIV_ROUND_UP(atomic_read(&active), 16));
++		/* The host has no room. It says once when it has. */
++		if (buf[1].length && fd_watch(fd, true, &relay->host))
++			break;
++		relay_sleep(relay, MAX_SCHEDULE_TIMEOUT);
+ 	}
++unwatch:
++	remove_wait_queue(sk_sleep(sock->sk), &relay->guest);
+ done:
++	relay_task(relay, NULL);
+ 	if (sock) sock_release(sock);
+ 	kfree(buf);
+ 	if (incarnation == generation) kotux_disconnect(fd);
+-	atomic_dec(&active);
++	/* Only now is there room for another connection, here and at the host. */
++	smp_store_release(&relay->used, false);
++	relay_event(accepting);
+ 	return 0;
+ }
+ 
++static struct relay *free_relay(void)
++{
++	int i;
++
++	for (i = 0; i < RELAYS; i++)
++		if (!smp_load_acquire(&relays[i].used))
++			return relays + i;
++	return NULL;
++}
++
+ static int listener(void *arg)
+ {
++	relay_task(accepting, current);
+ 	for (;;) {
+-		int fd = kotux_accept();
+-		if (fd < 0) {
+-			schedule_timeout_interruptible(2);
++		struct relay *relay = free_relay();
++		unsigned long generation = incarnation;
++		int fd = relay ? kotux_accept() : -EAGAIN;
++
++		if (fd == -EAGAIN) {
++			relay_sleep(accepting, MAX_SCHEDULE_TIMEOUT);
+ 			continue;
+ 		}
+-		/* The host accepts no more than it has places for. */
+-		atomic_inc(&active);
+-		if (IS_ERR(kthread_run(forward, (void *)((incarnation << 32) | (unsigned)fd), "local-relay"))) {
+-			atomic_dec(&active);
+-			kotux_disconnect(fd);
++		if (fd < 0) { /* there may be more, but not at once */
++			schedule_timeout_interruptible(1);
++			continue;
+ 		}
++		relay->used = true;
++		relay->fd = fd;
++		relay->incarnation = generation;
++		if (IS_ERR(kthread_run(forward, relay, "local-relay"))) {
++			relay->used = false;
++			if (incarnation == generation)
++				kotux_disconnect(fd);
++		}
+ 	}
+ 	return 0;
+ }
+ 
+ static int __init start_relay(void)
+ {
++	int i, err;
++
++	for (i = 0; i <= RELAYS; i++)
++		relays[i].host = (struct fd_listener){ .irq = RELAY_IRQ, .event = &relays[i].event };
++	err = request_irq(RELAY_IRQ, relay_irq, 0, "local-relay", relays);
++	if (err)
++		return err;
+ 	return PTR_ERR_OR_ZERO(kthread_run(listener, NULL, "local-listen"));
+ }
+ late_initcall(start_relay);
+diff --git a/arch/ish/include/asm/irq.h b/arch/ish/include/asm/irq.h
+--- a/arch/ish/include/asm/irq.h
++++ b/arch/ish/include/asm/irq.h
+@@ -5,7 +5,9 @@
+ #define STDIN_IRQ 1
+ #define HOST_INET_IRQ 2
+ #define GOLP_IRQ 3
++/* 4 belongs to kernel/terminal.c */
+ #define DISK_IRQ 5
++#define RELAY_IRQ 6
+ #define IPI_CALL_FUNC 8
+ #define IPI_RESCHEDULE 9
+ #define CALL_BLOCK_IRQ 10
+diff --git a/arch/ish/include/user/fs.h b/arch/ish/include/user/fs.h
+--- a/arch/ish/include/user/fs.h
++++ b/arch/ish/include/user/fs.h
+@@ -68,8 +68,13 @@
+ 	/* If data is non-NULL, it will be written into pipe */
+ 	void *data;
+ 	int pipe;
++	/* If event is non-NULL, it becomes 1 before the interrupt */
++	int *event;
+ };
+ int fd_listen(int fd, int types, struct fd_listener *listener);
++/* One interrupt after each change of what can be read, or once as soon as
++ * there is room for output. Leaves other events of the descriptor alone. */
++int fd_watch(int fd, int output, struct fd_listener *listener);
+ 
+ int fd_poll(int fd);
+ 
+diff --git a/arch/ish/kernel/irq_user.c b/arch/ish/kernel/irq_user.c
+--- a/arch/ish/kernel/irq_user.c
++++ b/arch/ish/kernel/irq_user.c
+@@ -47,6 +47,14 @@
+ 	return 0;
+ }
+ 
++int fd_watch(int fd, int output, struct fd_listener *listener)
++{
++	struct kevent event;
++
++	EV_SET(&event, fd, output ? EVFILT_WRITE : EVFILT_READ, EV_ADD | (output ? EV_ONESHOT : EV_CLEAR), 0, 0, listener);
++	return kevent(poller.fd, &event, 1, NULL, 0, NULL);
++}
++
+ static void *poll_thread(void *dummy)
+ {
+ 	struct real_poll_event event;
+@@ -61,7 +69,7 @@
+ 			panic("failed real_poll_wait: %d\n", err);
+ 		}
+ 		void *event_data = rpe_data(&event);
+-		int irq;
++		int irq, *event_word = NULL;
+ 		if ((uintptr_t)event_data & 1) {
+ 			int fd = atomic_load(&golp_pipe);
+ 			do {
+@@ -75,8 +83,11 @@
+ 			irq = listener->irq;
+ 			if (listener->data)
+ 				write(listener->pipe, &listener->data, sizeof(listener->data));
++			event_word = listener->event;
+ 		}
+ 		kotux_irq_lock();
++		if (event_word)
++			__atomic_store_n(event_word, 1, __ATOMIC_RELAXED);
+ 		trigger_irq(irq);
+ 		kotux_irq_unlock();
+ 	}

@@ -80,6 +80,40 @@ static inline bool machine_header(unsigned abi, int fd, struct message *m, bool 
     return true;
 }
 
+// ATTACH can carry the control mapping and up to KOTUX_RAM_PARTS_MAX files of guest
+// RAM. "files" always has room for all of them. "count" is the number to send, or
+// becomes the number received. Other replies carry none. Close them after use. A
+// failed receive leaves none open.
+#define KOTUX_ATTACH_MAX (1 + KOTUX_RAM_PARTS_MAX)
+static inline bool attach_header(unsigned abi, int fd, struct message *m, bool send, int *files, unsigned *count) {
+    union { struct cmsghdr align; char data[CMSG_SPACE(KOTUX_ATTACH_MAX*sizeof(int))]; } buf = {0};
+    struct iovec iov = {m, sizeof *m};
+    struct msghdr h = {.msg_iov=&iov, .msg_iovlen=1, .msg_control=buf.data, .msg_controllen=sizeof buf};
+    struct cmsghdr *c = CMSG_FIRSTHDR(&h);
+    if (send) {
+        m->abi = abi;
+        h.msg_controllen = CMSG_SPACE(*count*sizeof(int));
+        c->cmsg_len = CMSG_LEN(*count*sizeof(int));
+        c->cmsg_type = SCM_RIGHTS;
+        c->cmsg_level = SOL_SOCKET;
+        memcpy(CMSG_DATA(c), files, *count*sizeof(int));
+    } else *count = 0;
+    ssize_t n;
+    do n = send ? sendmsg(fd, &h, 0) : recvmsg(fd, &h, 0); while (n < 0 && errno == EINTR);
+    if (n <= 0) return false;
+    bool ok = transfer_bytes(fd, (char *)m+n, sizeof *m-n, send) && m->abi == abi;
+    if (send) return ok;
+    c = CMSG_FIRSTHDR(&h);
+    if (c && c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS) {
+        // Darwin cuts off what does not fit, but leaves the sender's length.
+        while (*count < KOTUX_ATTACH_MAX && CMSG_LEN((*count+1)*sizeof(int)) <= c->cmsg_len) ++*count;
+        memcpy(files, CMSG_DATA(c), *count*sizeof(int));
+    } else if (c) ok = false;
+    if (ok && !(h.msg_flags & MSG_CTRUNC) && (m->op == ATTACH ? *count >= 2 : !*count)) return true;
+    while (*count) close(files[--*count]);
+    return false;
+}
+
 static inline bool header(int fd, struct message *m, bool send, int rights[2]) {
     return machine_header(MACHINE_ABI, fd, m, send, rights);
 }

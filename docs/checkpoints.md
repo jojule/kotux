@@ -19,6 +19,9 @@ cloning, durable synchronization, locking and atomic replacement.
    fallback. A third exists only while a save runs. Never infer publication from
    filenames. Restoration verifies the marker, records, RAM, disk and
    kernel executable identity before using saved state.
+   It reads all data of the disk image for that, in up to four threads. If
+   several blocks are damaged, the error of the first one counts, as with a
+   single thread. A save runs beside the guest and hashes the disk in one.
 4. After a successful suspend, STATUS returns 4. A failed final checkpoint
    leaves state 5. Keep the instance alive for retry or continuation.
    The normal foreground path can cancel an unclaimed quiesce, also while the
@@ -28,31 +31,42 @@ cloning, durable synchronization, locking and atomic replacement.
    since that cut can be lost. Never start a cold boot over an ambiguous
    or unverified checkpoint. Preserve the original and work on a copy.
 
-Both processes map `working.ram`, but nothing restores it. A clone of it shares
-its extents, so each page that the guest writes later moves to a new one. When
+Live guest RAM and each saved base consist of files of 256 MiB, mapped side by
+side. Every file is as long as guest RAM but holds data only in its own window,
+so a page has the same offset in each of them. The first file is `working.ram` or
+`1.ram`, the next ones are `working.1.ram`, `working.2.ram` and so on. The signed
+state records the size of a window, and a restore uses that. A client that
+can't map several files gets a single one.
+
+Both processes map the live files, but nothing restores them. A clone shares
+their extents, so each page that the guest writes later moves to a new one. When
 every save made a clone, the file was in tens of thousands of pieces after a
 few hundred saves. Flushing it and releasing old clones made each pause longer,
 and restoring cloned the pieces too, so only a real boot helped.
 
 An ordinary save therefore copies the changed pages. If they fit, they go to the
 journal. Otherwise the service builds a new base from the previous generation
-and those pages. A pause copies at most a quarter of guest RAM. It clones
-`working.ram` only
+and those pages. A pause copies at most a quarter of guest RAM. It clones the
+live files only
 
 - for the first save after a boot, which has no write map yet, or after a
   restore at another image address, which has to check every kernel page
 - if more has changed, or the volume lacks room for the copy
-- after a failed save, because the previous generation may be damaged
+- after a failed save, because the previous generation may be damaged. Such a
+  clone becomes the new base even if the changes would fit in the journal
 - for a suspend or under memory pressure, which synchronize RAM in any case
 
-A base that shares extents with `working.ram` is written out again in full once
+A failed save deletes its files at once. They share their space with the live files,
+so everything that the guest writes would take new space as long as they exist.
+
+A base that shares extents with the live files is written out again in full once
 the guest is quiet and no other clone has followed for 20 seconds. The guest
-then overwrites its file in place again. This happens at most once a minute and
+then overwrites its files in place again. This happens at most once a minute and
 only if at least 1 GiB stays free. It reads and writes all of guest RAM, so it
 never runs while the guest is busy. All files of a save bypass the page cache.
 In a busy guest they took up more of it than guest RAM. A restore whose
-base averages less than 128 KiB per extent writes a new `working.ram` instead of
-a clone.
+base averages less than 128 KiB per extent writes new live files instead of
+clones.
 
 Nothing in the pause should wait for storage or for memory. Neither should a
 vCPU before it, because every program with a timer or other work on that vCPU
@@ -71,10 +85,11 @@ have changed since. If it is more than a second plus a twentieth of the time
 since the last good cut, an automatic save gives up. The next attempt starts
 after as long as the flush took, but not before two seconds. The limit grows,
 and two minutes after the last good cut a save goes ahead in any case. Until
-then the last save stays valid. A manual save never gives up. A suspend and a
-save under memory pressure don't wait for the host thread, and they skip this
-flush. They need one in the pause in any case, and another one before only takes
-time. If such a request is cancelled, the preparation starts again.
+then the last save stays valid. A manual save never gives up. A suspend doesn't
+wait for the host thread and skips this flush. It needs one in the pause in any
+case, and another one before only takes time. If the request is cancelled, the
+preparation starts again. With guest RAM in a single file, a save under memory
+pressure skips the flush too.
 
 A suspend has to write out everything that has changed. Programs that go on
 changing files and memory in the meantime can make that take minutes, but iOS
@@ -93,18 +108,40 @@ process at about 35 MiB.
 For each mapped file, the OS lists the 256 KiB areas that were written to. Once
 the list is full, a write to another area waits until older ones are in storage.
 In Apple's public source the list has 2039 entries on devices with less than
-8 GB, so 510 MiB of new or changed guest RAM could stop the guest for seconds.
-Only `fsync` empties the list. While the guest is busy, a host thread therefore
-flushes RAM up to ten times a second, also with automatic saves off. Each flush
-only writes pages that were first written to since the last cut or flush.
+8 GB, so 510 MiB of new or changed pages in one file could stop the guest for
+seconds. Devices with 8 GB or more have 8179 entries. A file of 256 MiB has 1024
+areas and can't fill either list.
+
+A client that maps a single file needs a different protection. Only `fsync`
+empties the list, so a host thread flushes RAM up to ten times a second while the
+guest is busy. That can write far more to storage than the guest itself. Macs with
+32 GB of usable memory or more have 32749 entries, which no guest can fill. They
+leave the flush to the OS.
+
+With several files that thread only keeps pauses short. A suspend and a save that
+clones RAM need all of it in storage. So while the guest is busy, the thread flushes
+RAM every ten seconds, and once more after the guest went idle, also with automatic
+saves off. More often would only write the pages again that a busy guest keeps
+changing. Under memory pressure, a host thread flushes RAM before the vCPUs stop.
 
 This thread must not depend on Linux. A vCPU that waits for a full list also
 holds up the Linux threads and timers on it. And before a cut Linux writes out
 its files, which takes much longer with a full list. Only the pause of a save
-stops the thread, after a running flush has finished or two seconds have passed.
+stops the thread, after a running flush has finished or two seconds have passed,
+and a copy of the [disk's block map](#disk-images).
 `fsync` can miss a page that is written to while it runs. Such a page is no
 longer in the list and reaches storage with the next `msync`, at the latest in a
 suspend.
+
+To compare variants on a Mac, set `KOTUX_PART_MIB` to 64, 256 or 0 for a single
+file. This only exists there.
+
+A backup keeps guest RAM in one `memory.ram`. Making one from several files
+copies the used RAM instead of cloning it, which takes longer and needs that much
+more space until the backup is gone. `EXPORT` does so while the guest is
+suspended. An import clones `memory.ram` for each file and frees the rest of each
+clone, so it copies nothing. A start removes RAM files that no saved generation
+uses, but leaves the disks and states of unused slots in place.
 
 Outgoing TCP connections do not outlive the kernel process. After a restore
 in a new process, the next packet that the guest sends on an old connection
@@ -147,7 +184,8 @@ memory that lies within the old image range. That includes numbers which only
 look like such an address, for example a time of 4.3 seconds in nanoseconds.
 Before 1.0.5 every restore worked like this, and a guest could crash soon after
 one. The two numbers that caused these crashes now stay out of the range, but
-others still fall into it, such as the size of an open file of 4.3 GB.
+others still fall into it, such as the size of an open file of 4.3 GB. The disk
+driver itself keeps no such number on its stack while a task sleeps in it.
 
 Code and data are the same memory in both mappings. Constant data is a copy,
 because newer devices protect it in hardware and allow no second writable
@@ -161,16 +199,34 @@ See [release compatibility](releases.md) for upgrades.
 
 ### Bursts of guest work
 
-Automatic saves are at least one second apart. The guest polls ten times per
-second. If work starts after a pause, the last cut already holds everything
-from before it, so the save waits for the first poll that finds the guest
-quiet, or for one second. A short command finishes without being stopped. A
+The guest polls ten times per second whether a save is due. If work starts after
+a pause, the last cut already holds everything from before it, so the save waits
+for the first poll that finds the guest quiet, or for one second. A short command
+finishes without being stopped. A
 flush of guest RAM that is running by then can delay the save a little more.
 Under steady load the second counts from the last cut and the interval
 between saves does not change. The work that a crash can lose is bounded as
 under steady load.
 
 Explicit requests, memory pressure and audio scheduling do not wait.
+
+### Rest between automatic saves
+
+A busy guest changes the same pages again and again, and each save writes them all.
+Even a save with few changes writes several megabytes, mostly for the state of the
+kernel. So while the guest works, automatic saves rest after each save for as long
+as the bytes that it wrote take at 5 MB/s, but for 3 seconds at least and 10 at most.
+
+The rest ends early once the guest has been quiet for two seconds. Finished work is
+then saved within a few seconds. After a failed save the next attempt waits 15
+seconds. Suspends, explicit saves, memory pressure and saves around a call do not
+wait for the rest.
+
+If a guest that works is ended without a suspend, the rest and the time of two saves
+with their preparation can be lost, usually less than 15 seconds of work. Input
+can add two seconds, a failed save adds its own time and 15 seconds, and a save that
+gives up adds more, see above. A client must not take the age of the last generation
+as a sign of a problem before that.
 
 ### Interaction-aware scheduling
 
@@ -187,11 +243,11 @@ Unclassified traffic still counts toward ordinary save eligibility. Policy
 zero keeps legacy desktop scheduling.
 
 All three windows end three seconds after the capture start of the last
-successful publication. Cold starts, restarts and failed saves cannot defer
-the next eligible attempt for typing. The service allows one post-sync veto
-before parking. Requests, pressure, manual mode, duplex scheduling and retry
-backoff retain priority. This bounds input deferral only. It cannot bound
-publication latency.
+successful publication, or two seconds after a save was first due if that is
+later. Cold starts, restarts and failed saves cannot defer the next eligible
+attempt for typing. The service allows one post-sync veto before parking.
+Requests, pressure, manual mode, duplex scheduling and retry backoff retain
+priority. This bounds input deferral only. It cannot bound publication latency.
 
 `KOTUX_PREFLUSH` records the start of the preparation, `KOTUX_SKIPPED` a veto or a
 save that gave up. `control->interaction.preflush` has no effect any more.
@@ -208,18 +264,37 @@ Do not reconstruct exact intervals from a trace with drops.
 ### Disk images
 
 The disk image of a cut is a clone that shares its blocks with the live
-disk. APFS copies the block map of a cloned file when that file is next
-written. For a large or fragmented disk this takes tens to hundreds of
-milliseconds, and the write waits. Kotux keeps that wait out of the guest.
+disk. Both files also share one block map, and APFS copies it before the next
+write to either of them. For a large or fragmented disk this takes tens to
+hundreds of milliseconds. Meanwhile nobody can read or write the file that is
+being written to. No vCPU waits for that. Guest tasks that have to
+[sleep in Linux](architecture.md#disk-access).
 
 - If the guest has not written to its disk since the last published cut, the
   new image is a clone of the previous one. The live disk stays as it is, so
   an idle guest causes none of this work. The save after a failed one always
   clones the live disk.
-- Otherwise the writer rewrites the first 512 bytes of the live disk with
-  their own contents once the vCPUs run again. APFS then copies the map on
-  the writer thread. Guest writes to those bytes wait meanwhile, and so does
-  a suspend request, as for the rest of the save.
+- Otherwise the writer of an ordinary save rewrites the first 512 bytes of the
+  new image with their own contents, before it hashes the image. The image gets
+  the copy, and the live disk keeps the old map for itself. The guest can read
+  its disk all the time. Its writes wait until then, because one of them would
+  start another copy for the live disk. A suspend request waits for the rest of
+  the save in any case.
+- When the guest goes on after a suspend, the image is published, and nothing
+  may write to it any more. A restore starts with a clone too. There the first
+  guest write starts the copy for the live disk on a host thread. Before the copy
+  the thread lets a flush of guest RAM finish, for up to two seconds and only if
+  the guest needn't stop soon. Writes wait all that time, reads only during the
+  copy. The next save waits as well, before it stops the vCPUs. A guest that
+  doesn't write causes no copy.
+
+The background flush of guest RAM pauses during a copy. If the save has cloned
+RAM, the flush can't finish before the copy does, and a vCPU that writes to one
+of the pages being flushed waits for it. Right after a cut these are the pages
+that every vCPU needs first. Once the guest has changed 1000 areas of 256 KiB
+since the cut, the flush goes on anyway, to keep room in the list described
+above. The list can still fill up if the save has only copied its pages and the
+guest changed very much before and after it.
 
 With `KOTUX_AUDIT` set, the fault test executable compares the live disk
 with the recorded hashes before it reuses an image, and then prints
@@ -227,8 +302,8 @@ with the recorded hashes before it reuses an image, and then prints
 
 Every clone makes APFS move the blocks that the guest writes next. The image
 breaks into more pieces with each save and stays that way across boots. The
-block map grows with it, and while APFS copies it, all reads and writes of the
-live disk wait: about 0.2 s with 5000 pieces and 2 s with 130000. An image with
+block map grows with it, and APFS takes longer to copy it: about 0.2 s with 5000
+pieces and 2 s with 130000. An image with
 20000 pieces or more is therefore written out again when a machine starts, if
 free space is at least four times its size. Breaks at holes don't count, since a
 copy would keep them.

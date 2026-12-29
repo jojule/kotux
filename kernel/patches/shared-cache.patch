@@ -1,0 +1,50 @@
+Kotux changes on 2026-12-25
+Tell the scheduler that the virtual CPUs share a cache.
+
+The scheduler looks for an idle CPU only among those that share a cache with the
+one where the task ran. The port never said that any do. So a woken task waited
+behind a busy CPU while others were idle.
+
+diff --git a/arch/ish/kernel/smp.c b/arch/ish/kernel/smp.c
+--- a/arch/ish/kernel/smp.c
++++ b/arch/ish/kernel/smp.c
+@@ -3,6 +3,7 @@
+ #include <linux/sched.h>
+ #include <linux/sched/mm.h>
+ #include <linux/sched/task_stack.h>
++#include <linux/sched/topology.h>
+ #include <linux/smp.h>
+ #include <asm/smp.h>
+ #include <user/user.h>
+@@ -17,6 +18,22 @@
+ 
+ static irqreturn_t ipi_irq(int irq, void *dev);
+ 
++/*
++ * The virtual CPUs are threads of one host process. The host moves them among
++ * its cores, which share a cache. Without a level that says so, Linux takes
++ * each CPU for a cache of its own. It then never looks for an idle CPU when it
++ * wakes a task, and lets the task wait behind the one that runs on its CPU.
++ */
++static int shared_cache(void)
++{
++	return SD_SHARE_LLC;
++}
++
++static struct sched_domain_topology_level topology[] = {
++	SDTL_INIT(tl_pkg_mask, shared_cache, PKG),
++	{ NULL, },
++};
++
+ void __init smp_prepare_cpus(unsigned int max_cpus)
+ {
+ 	unsigned i;
+@@ -26,6 +43,8 @@
+ 	max_cpus = min(max_cpus, nr_cpu_ids);
+ 	for (i = 0; i < max_cpus; i++)
+ 		set_cpu_present(i, true);
++
++	set_sched_topology(topology);
+ 
+ 	irq_set_handler(IPI_RESCHEDULE, handle_percpu_irq);
+ 	irq_set_handler(IPI_CALL_FUNC, handle_percpu_irq);

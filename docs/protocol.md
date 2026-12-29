@@ -27,18 +27,28 @@ The wire identifier is `0x54580105` on little-endian ARM64.
 [Protocol.h](../include/kotux/Protocol.h) defines socket messages, [Machine.h](../include/kotux/Machine.h)
 defines the shared layouts and [Channel.h](../include/kotux/Channel.h) defines synchronization.
 
-During `START`, the service sends `ATTACH` with two descriptors via
+During `START`, the service sends `ATTACH` with two or more descriptors via
 `SCM_RIGHTS`, in order.
 
 1. **Control mapping** — `MACHINE_BYTES` bytes containing the machine header,
    one slot per virtual CPU and display staging space.
-2. **Guest RAM** — `machine.bytes` bytes of guest physical memory.
+2. **Guest RAM** — one file with `machine.bytes` bytes of guest physical memory.
+   A client that sets `KOTUX_START_PARTS` in the reserved word of `START` can
+   get 2 to 64 files instead. Then `value[0]` of `ATTACH` is the size of a window
+   in bytes. Each file is `machine.bytes` long, but only file `k` holds the window
+   that starts at `k * value[0]`. Map the first file over the whole range and
+   each other one over its own window with `MAP_FIXED`, at the same file offset.
+   `kotux_map_ram` in [Memory.h](../include/kotux/Memory.h) does this. With one
+   file `value[0]` is zero. Services without `KOTUX_FEATURE_RAM_PARTS` ignore the
+   request.
 
-Validate the ABI, both file sizes, vCPU count (1–6) and RAM size (nonzero,
-4 KiB aligned, at most 4 GiB). Map both files with `MAP_SHARED` and read/write
-access, without host execute permission. The peers can map them at different
-addresses. Prepare a worker for each active vCPU before acknowledging
-`ATTACH`. The final `START` reply follows the acknowledgement.
+The service returns `EPROTONOSUPPORT` if a saved machine has several files and
+the client didn't ask for them. Validate the ABI, all file sizes, vCPU count
+(1–6) and RAM size (nonzero, 4 KiB aligned, at most 4 GiB). Map all files with
+`MAP_SHARED` and read/write access, without host execute permission. The peers
+can map them at different addresses. Close the descriptors after mapping.
+Prepare a worker for each active vCPU before acknowledging `ATTACH`. The final
+`START` reply follows the acknowledgement.
 
 ## Virtual CPU execution
 
@@ -58,10 +68,14 @@ still works, but it sleeps after 12 µs and Linux then has to wake it.
 | `RUN_USER` | Linux | Load the ARM64 registers, check the translation epoch and begin user execution. |
 | `TRANSLATE` | vCPU | Check the current task's mapping and return a guest RAM page offset or `UINT64_MAX`. |
 | `IDENTIFY` (optional) | vCPU | Verify that an executable address still maps to the supplied RAM page. Return its backing file information if eligible, or `kind = 0`. |
-| `TRAP` | vCPU | Accept the updated registers and exit reason, release the vCPU pin and mapping lock, then handle the event in Linux. |
+| `TRAP` | vCPU | Accept the updated registers and exit reason, take interrupts on this virtual CPU again, then handle the event in Linux. |
 
-Linux holds the task's memory map read lock and pins the virtual CPU for
-the slice. A translation or identification request temporarily hands the
+Linux pins the virtual CPU for the slice and takes no interrupt on it until the
+slice is over. It does not hold the task's memory map lock, so another thread can
+change a mapping meanwhile. Linux then sets `irq` and waits for the end of the slice
+before it frees a page or relies on a revoked access right, and it advances the
+translation epoch before the next slice. So a vCPU that does not yield holds up
+the other thread. A translation or identification request temporarily hands the
 slot back to Linux. Linux fills in the result and hands the same slot back
 to the vCPU, which continues the slice. Only `TRAP` completes a normal slice.
 To read the guest monotonic clock during the slice, add `clock_bias` to
@@ -126,8 +140,19 @@ Apply these rules for every access, including instruction fetches and atomics.
   and suspended guests still require the matching service executable.
   Clients without this offer must continue to discard all grants on any
   epoch change.
+- With the `KOTUX_FEATURE_NEARBY` offer a client can store 1 in
+  `machine.nearby_wanted` before it acknowledges `ATTACH`. Each granted
+  `TRANSLATE`, and each `IDENTIFY` with a nonzero `kind`, then also describes the
+  32 pages of the aligned group around `address` in `machine.nearby[cpu]`, as
+  [Nearby.h](../include/kotux/Nearby.h) says. Such a word is as good as an answer
+  of its own to the same question at that moment. Every rule for a translation
+  holds for it, and expiring a guest page expires its word too. A zero, or a
+  permission that is missing, says nothing. Ask then. Linux offers a writable page
+  only if the next checkpoint looks at that page in any case. After an executable
+  question the words also carry what `IDENTIFY` would answer, and `TRANSLATE` sets
+  `kind` too. Compare the write epoch from before the question for these, as below.
 - Never cache a refusal (`UINT64_MAX`). Ask again on the next access. Linux does
-  not advance the epoch of the other vCPUs when a page becomes present.
+  not advance the epoch when it only maps a page or adds a permission.
 - Exchange guest addresses and offsets. Keep host pointers, callbacks and
   Linux data structures out of protocol messages. The vCPU must treat Linux
   page tables and other kernel storage as opaque.

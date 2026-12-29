@@ -151,7 +151,27 @@ See AUTHORS for the Mach-O, linker and IPv4 listener adaptations.
  #endif
 --- a/arch/ish/include/asm/cmpxchg.h
 +++ b/arch/ish/include/asm/cmpxchg.h
-@@ -84,6 +84,7 @@
+@@ -38,6 +38,9 @@
+ 		: "r"(ptr), "r"(value)                                         \
+ 		: "memory", "cc")
+ 
++// The compare uses a whole register. A small operand, or one of another type,
++// can have garbage in the upper bits. Convert both operands to the type in
++// memory, and promote old.
+ #define __cmpxchg_asm(ptr, t, s, gs, ret, old, new)                    \
+ 	__typeof__(ret) temp;                                              \
+ 	asm volatile("1:\n"                                                \
+@@ -50,7 +53,8 @@
+ 		"cbnz %w1, 1b\n"                                               \
+ 		"dmb ish\n"                                                    \
+ 		: "=&r"(ret), "=&r"(temp)                                      \
+-		: "r"(ptr), "r"(old), "r"(new)                                 \
++		: "r"(ptr), "r"(+(t)(unsigned long)(old)),                     \
++		  "r"((t)(unsigned long)(new))                                 \
+ 		: "memory", "cc")
+ 
+ #define __xchg_op1(op, ptr, ...) __##op##_asm(ptr, u8, b, w, ##__VA_ARGS__)
+@@ -84,6 +88,7 @@
  		__size_dispatch((ptr), __xchg_op, xchg, (ptr), __ret);         \
  		__ret;                                                         \
  	})

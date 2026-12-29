@@ -9,7 +9,7 @@
 extern pte_t *virt_to_pte(struct mm_struct *, unsigned long);
 
 /*
- * Called within kotux_slice_begin/end with the mmap lock held. Only accept
+ * Called within kotux_slice_begin/end with the mapping locked. Only accept
  * unmodified private file pages. A COW page may have the same VMA, offset
  * and first instruction as the original. Name is diagnostic only.
  *
@@ -17,20 +17,16 @@ extern pte_t *virt_to_pte(struct mm_struct *, unsigned long);
  * 1 = local ext4 file, cache until a writer opens a file identified here.
  * 3 = other clean file page, must compare again at each entry.
  */
-int kotux_code_page(unsigned long addr, const void *host, unsigned long *offset, char *name)
+static int code_page(struct vm_area_struct *vma, unsigned long addr, const void *host,
+		     unsigned long *offset, char *name)
 {
 	struct mm_struct *mm = current->mm;
-	struct vm_area_struct *vma;
 	struct file *file;
 	struct inode *inode;
 	struct page *page;
 	pte_t *entry, pte;
 
-	if (addr >= TASK_SIZE)
-		return 0;
-	vma = find_vma(mm, addr);
-	if (!vma || addr < vma->vm_start ||
-	    (vma->vm_flags & (VM_EXEC | VM_WRITE | VM_SHARED | VM_SPECIAL)) != VM_EXEC)
+	if ((vma->vm_flags & (VM_EXEC | VM_WRITE | VM_SHARED | VM_SPECIAL)) != VM_EXEC)
 		return 0;
 	file = vma->vm_file;
 	if (!file)
@@ -68,4 +64,21 @@ int kotux_code_page(unsigned long addr, const void *host, unsigned long *offset,
 	    atomic_read(&inode->i_writecount) < 0)
 		return 2;
 	return inode->i_sb->s_magic == EXT4_SUPER_MAGIC ? 1 : 3;
+}
+
+/* If another thread is changing the mapping, answer 0, as for a page that is
+ * not eligible. Its flush will make the client ask again. */
+int kotux_code_page(unsigned long addr, const void *host, unsigned long *offset, char *name)
+{
+	struct vm_area_struct *vma;
+	int kind;
+
+	if (addr >= TASK_SIZE)
+		return 0;
+	vma = lock_vma_under_rcu(current->mm, addr);
+	if (!vma)
+		return 0;
+	kind = code_page(vma, addr, host, offset, name);
+	vma_end_read(vma);
+	return kind;
 }

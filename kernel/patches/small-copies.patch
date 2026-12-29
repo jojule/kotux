@@ -1,0 +1,105 @@
+Kotux changes on 2026-12-24, 2026-12-25
+Copy aligned values of 2, 4 and 8 bytes to and from programs at once.
+
+--- /dev/null
++++ b/arch/ish/include/asm/cacheflush.h
+@@ -0,0 +1,13 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _ISH_CACHEFLUSH_H
++#define _ISH_CACHEFLUSH_H
++
++extern void copy_whole(void *to, const void *from, unsigned long len);
++
++/* For /proc/PID/mem and ptrace() */
++#define copy_to_user_page(vma, page, vaddr, dst, src, len) copy_whole(dst, src, len)
++#define copy_from_user_page(vma, page, vaddr, dst, src, len) copy_whole(dst, src, len)
++
++#include <asm-generic/cacheflush.h>
++
++#endif
+--- a/arch/ish/include/asm/tlb.h
++++ b/arch/ish/include/asm/tlb.h
+@@ -4,7 +4,7 @@
+ #include <linux/mm.h>
+ 
+ #include <asm/tlbflush.h>
+-#include <asm-generic/cacheflush.h>
++#include <asm/cacheflush.h>
+ #include <asm-generic/tlb.h>
+ 
+ #endif
+--- a/arch/ish/kernel/uaccess.c
++++ b/arch/ish/kernel/uaccess.c
+@@ -1,6 +1,7 @@
+ #include <linux/mm.h>
+ #include <linux/slab.h>
+ #include <linux/uaccess.h>
++#include <asm/cacheflush.h>
+ #include <emu/kernel.h>
+ 
+ /* TODO: put this in a header */
+@@ -153,11 +154,40 @@
+ 	return remain;
+ }
+ 
++/*
++ * Copy to or from memory that programs share. Another thread can read or change
++ * an aligned value at the same time. Neither side may see half of it if the copy
++ * starts at a multiple of its size. Below 64 bytes, macOS copies the last 1 to 7
++ * bytes one by one. Copy 8, 4, 2 and 1 bytes at once instead.
++ */
++void copy_whole(void *to, const void *from, unsigned long len)
++{
++#define COPY(type) do { \
++	WRITE_ONCE(*(type *)to, READ_ONCE(*(const type *)from)); \
++	to += sizeof(type); \
++	from += sizeof(type); \
++} while (0)
++
++	if (len >= 64) {
++		memcpy(to, from, len);
++		return;
++	}
++	for (; len >= 8; len -= 8)
++		COPY(u64);
++	if (len & 4)
++		COPY(u32);
++	if (len & 2)
++		COPY(u16);
++	if (len & 1)
++		COPY(u8);
++#undef COPY
++}
++
+ static int copy_chunk_from_user(unsigned long from, int len, void *arg)
+ {
+ 	unsigned long *to_ptr = arg, to = *to_ptr;
+ 
+-	memcpy((void *) to, (void *) from, len);
++	copy_whole((void *) to, (void *) from, len);
+ 	*to_ptr += len;
+ 	return 0;
+ }
+@@ -177,7 +207,7 @@
+ {
+ 	unsigned long *from_ptr = arg, from = *from_ptr;
+ 
+-	memcpy((void *) to, (void *) from, len);
++	copy_whole((void *) to, (void *) from, len);
+ 	*from_ptr += len;
+ 	return 0;
+ }
+@@ -243,7 +273,12 @@
+ 
+ static int clear_chunk(unsigned long addr, int len, void *unused)
+ {
+-	memset((void *) addr, 0, len);
++	static const u64 zeros[8];
++
++	if (len < sizeof(zeros))
++		copy_whole((void *) addr, zeros, len);
++	else
++		memset((void *) addr, 0, len);
+ 	return 0;
+ }
+ 

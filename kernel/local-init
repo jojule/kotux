@@ -16,6 +16,26 @@ initial_hostname=${1:-kotux}
 # always boots our own kernel and PID 1, so cloud-init and systemd never run.
 if [[ ! -e /etc/kotux-initialized && -d /etc/cloud ]] && ! id dev >/dev/null 2>&1; then
     useradd -m -s /bin/bash dev || { echo 'Kotux initialization failed'; exec /bin/bash; }
+    # Explain the locked account in the very first interactive shell. Only
+    # the newly created user's Bash profile is touched. Leave scripts, sudo
+    # itself and custom authentication policies alone.
+    cat >>/home/dev/.bashrc <<'PROFILE'
+
+# Kotux: a stock cloud image has no password for dev. Recheck on each
+# invocation so setting up administrator access works in this same tab.
+if [[ $- == *i* && $USER == dev && -t 0 ]] && command -v sudo >/dev/null; then
+    sudo() {
+        if [[ ! -e /etc/sudoers.d/90-tuxigami && $(id -Gn) == dev &&
+              $(passwd -S 2>/dev/null) == "dev L "* ]] &&
+           [[ $(ls -A /etc/sudoers.d 2>/dev/null) == README ]]; then
+            printf '%s\n' 'sudo: No administrator access is configured for dev.' \
+                'Enable sudo in Settings → Secrets or open a root terminal (⇧⌘T).' >&2
+            return 1
+        fi
+        command sudo "$@"
+    }
+fi
+PROFILE
     printf '%s\n' "$initial_hostname" >/etc/hostname
     printf '127.0.0.1 localhost %s\n' "$initial_hostname" >/etc/hosts
     rm -f /etc/resolv.conf
@@ -122,8 +142,19 @@ fi
             cd "$home" || cd /
             if [[ "$request" == [j-r] ]]; then
                 (( ${#args[@]} )) || exit 1
-            elif (( ${#args[@]} )); then
-                args=(/bin/bash -c '"$@"; exec /bin/bash -il' kotux "${args[@]}")
+            elif [[ $account == dev ]]; then
+                # setpriv --reset-env sets SHELL from passwd. Resolve and
+                # execute it only after dropping to dev, including after an
+                # optional argv launch. Never evaluate argv as shell text.
+                args=(/bin/bash -c '
+                    if (( $# )); then "$@"; fi
+                    if [[ $SHELL == /* && -f $SHELL && -x $SHELL ]]; then
+                        exec -l "$SHELL" -i
+                    fi
+                    echo "Login shell unavailable. Starting Bash." >&2
+                    export SHELL=/bin/bash
+                    exec /bin/bash -il
+                ' kotux "${args[@]}")
             else
                 args=(/bin/bash -il)
             fi

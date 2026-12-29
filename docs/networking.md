@@ -41,6 +41,11 @@ Use a zero duration on subsequent `FORWARD` requests to keep that deadline.
 | END_SESSION | Revoke all timed forwards while the guest continues. |
 | PAUSE_NETWORK | Close the boot listener and all timed forwards. |
 
+Each direction of a forwarded connection ends by itself. So a visitor can close its
+sending side and still get the answer. After the first end the other direction may be
+silent for up to 60 seconds, then the connection is closed. A port that is revoked ends
+both directions at once.
+
 A listener ID changes when a listening socket is replaced. Never transfer
 an old grant solely because the new process has the same port number.
 Resolve interface identity and ask for any host permissions before sharing.

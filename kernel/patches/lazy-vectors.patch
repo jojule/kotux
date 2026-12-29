@@ -1,0 +1,88 @@
+Kotux changes on 2026-12-24
+Copy the vector registers only when somebody needs them.
+
+Leave them in the shared slot of the CPU until another task runs there or
+the kernel needs them: at a switch, fork, signal, sigreturn or exec. Most
+traps copied 512 bytes out and in again for nothing. A checkpoint switches
+every CPU to a stop thread first, which stores them.
+
+diff --git a/arch/ish/include/asm/elf.h b/arch/ish/include/asm/elf.h
+--- a/arch/ish/include/asm/elf.h
++++ b/arch/ish/include/asm/elf.h
+@@ -5,7 +5,13 @@
+ typedef elf_greg_t elf_gregset_t[ELF_NGREG];
+ typedef unsigned long elf_fpregset_t[66];
+ #define elf_check_arch(x) ((x)->e_machine == EM_AARCH64)
+-#define ELF_PLAT_INIT(r, addr) memset((r), 0, sizeof(*(r)))
++/* A new program starts with clear registers, wherever the old values are. */
++struct pt_regs;
++extern void emu_sync_vectors(struct pt_regs *regs, bool release);
++#define ELF_PLAT_INIT(r, addr) do {					\
++	emu_sync_vectors((r), true);					\
++	memset((r), 0, sizeof(*(r)));					\
++} while (0)
+ #define ELF_CLASS ELFCLASS64
+ #define ELF_DATA ELFDATA2LSB
+ #define ELF_ARCH EM_AARCH64
+diff --git a/arch/ish/include/emu/exec.h b/arch/ish/include/emu/exec.h
+--- a/arch/ish/include/emu/exec.h
++++ b/arch/ish/include/emu/exec.h
+@@ -18,6 +18,11 @@
+ 
+ extern void emu_run(struct emu *emu);
+ extern void emu_poke_cpu(int cpu);
++/* The vector registers of the task that ran last may still be in the shared
++ * slot of this CPU only. Store them in regs before anyone reads or replaces
++ * them there. With release set, the next slice loads them from regs. */
++struct pt_regs;
++extern void emu_sync_vectors(struct pt_regs *regs, _Bool release);
+ extern int emu_cpu_in_user(int cpu);
+ extern void emu_finish_fork(struct emu *emu);
+ extern void emu_destroy(struct emu *emu);
+diff --git a/arch/ish/kernel/process.c b/arch/ish/kernel/process.c
+--- a/arch/ish/kernel/process.c
++++ b/arch/ish/kernel/process.c
+@@ -133,6 +133,7 @@
+ {
+ 	unsigned long clone_flags = args->flags, usp = args->stack, tls = args->tls;
+ 
++	emu_sync_vectors(current_pt_regs(), false);
+ 	*task_pt_regs(p) = *current_pt_regs();
+ 	task_pt_regs(p)->x[0] = 0;
+ 	if (clone_flags & CLONE_SETTLS)
+@@ -165,6 +166,8 @@
+ 	struct task_struct *last;
+ 
+ 	BUG_ON(!from);
++	/* From here on the task can run on another CPU, or be traced. */
++	emu_sync_vectors(task_pt_regs(from), true);
+ 	__set_current(to);
+ 	last = (void *) ksetjmp(from->thread.kernel_regs);
+ 	if (last == NULL)
+diff --git a/arch/ish/kernel/signal.c b/arch/ish/kernel/signal.c
+--- a/arch/ish/kernel/signal.c
++++ b/arch/ish/kernel/signal.c
+@@ -6,6 +6,7 @@
+ #include <linux/uaccess.h>
+ #include <asm/syscall.h>
+ #include <asm/unistd.h>
++#include <emu/exec.h>
+ 
+ /* ARM64 rt_sigframe. Reserve the standard 4 KiB extension area.
+  * The CPU client recognizes the return trampoline above TASK_SIZE. */
+@@ -32,6 +33,7 @@
+ 	sigset_t mask;
+ 	u32 magic, size;
+ 	current->restart_block.fn = do_no_restart_syscall;
++	emu_sync_vectors(r, true);
+ 	r->syscall_nr = -1;
+ 	if ((r->sp & 15) || copy_from_user(&mask, &f->mask, sizeof(mask)) ||
+ 	    copy_from_user(r->x, f->x, sizeof(r->x)) ||
+@@ -54,6 +56,7 @@
+ 	unsigned long sp = sigsp(r->sp, k);
+ 	struct frame __user *f = (void __user *)round_down(sp - sizeof(*f), 16);
+ 	struct fp_record __user *fp = (void __user *)f->records;
++	emu_sync_vectors(r, false);
+ 	/*
+ 	 * Clear only what is in use and the end mark. Like Linux, leave the rest of
+ 	 * the reserved area alone. It lies just below the old stack pointer, and

@@ -6,10 +6,15 @@ The host application supplies a root filesystem and a virtual CPU (vCPU)
 that executes ARM64 guest programs. Those programs use the Linux ARM64
 system call ABI.
 
-**[Kotux 1.0.9](https://github.com/jojule/kotux/releases/tag/v1.0.9)** · Linux 6.18.68 · checkpoint format 7.
-The [complete source archive](https://github.com/jojule/kotux/releases/download/v1.0.9/kotux-1.0.9-source.tar.gz)
+**Stable release · [Kotux 1.1.0](https://github.com/jojule/kotux/releases/tag/v1.1.0)** · Linux 6.18.68 · checkpoint format 8.
+The [complete source archive](https://github.com/jojule/kotux/releases/download/v1.1.0/kotux-1.1.0-source.tar.gz)
 includes Linux and iSH. Build the macOS service from source. The release
 also provides unsigned extensions for iPhone, iPad and the ARM64 iOS Simulator.
+
+[Kotux 1.1.0](CHANGELOG.md) speeds up restores and port forwarding, reduces
+writes to storage and supports the large address reservations used by .NET.
+To upgrade a suspended machine, resume it with the exact kernel that saved it,
+save your work and shut down. Start the halted disk with the new kernel.
 
 Created by [Joonas Lehtinen](https://jole.fi/). The [kotux.org website](Website/README.md)
 is built from the documentation in this repository.

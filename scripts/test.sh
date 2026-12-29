@@ -26,9 +26,16 @@ codesign -f -s - -o runtime --entitlements tests/image.entitlements "$work/image
 "$work/image" protected
 "${cc[@]}" tests/repair.c -o "$work/repair"
 "$work/repair" "$work"
+"${cc[@]}" -O2 tests/diskhash.c -o "$work/diskhash"
+"$work/diskhash" "$work"
+"${cc[@]}" tests/network.c -o "$work/network"
+"$work/network"
+"${cc[@]}" tests/disk.c -o "$work/disk-test"
+"$work/disk-test" "$work"
 "${cc[@]}" tests/test-profiles.c service/resources.c -o "$work/profiles"
 "${cc[@]}" tests/services.c -o "$work/services"
 "${cc[@]}" tests/cpu.c client/Client.c -o "$work/cpu"
+"${cc[@]}" -O2 tests/small-copies.c client/Client.c -o "$work/small-copies"
 "$work/profiles"
 "$work/services"
 echo "PASS hardware profiles, desktop save timing, service limits, duplex and reset"
@@ -37,4 +44,6 @@ if [[ $# == 1 ]]; then
     [[ -x .build/native/boot && -x .build/native/kotux ]] || { echo "Run scripts/build.sh native first" >&2; exit 1; }
     cp -c "$disk" "$work/test.ext4"
     .build/native/boot .build/native/kotux "$work/test.ext4"
+    cp -c "$disk" "$work/copies.ext4"
+    "$work/small-copies" .build/native/kotux "$work/copies.ext4"
 fi

@@ -1,0 +1,97 @@
+Kotux changes on 2026-12-24
+Exchange with single instructions.
+
+xchg() and cmpxchg() still were exclusive load and store loops with a full
+barrier. Use SWP and CAS in the order that the caller asks for. Small
+operands are converted to the type in memory. An acquiring exchange that
+takes a lock is then a CASA, which like LDAR waits for an earlier STLR. Give
+the allocator its fast path without masked interrupts.
+
+diff --git a/arch/ish/include/asm/cmpxchg.h b/arch/ish/include/asm/cmpxchg.h
+--- a/arch/ish/include/asm/cmpxchg.h
++++ b/arch/ish/include/asm/cmpxchg.h
+@@ -3,6 +3,77 @@
+ 
+ #include <linux/build_bug.h>
+ 
++#if defined(__aarch64__) && defined(__ARM_FEATURE_ATOMICS)
++/*
++ * CAS and SWP, in the forms arm64 uses with LSE. CASAL and SWPAL are fully
++ * ordered without a separate barrier. The generic code derives a relaxed,
++ * acquire or release operation from the full one unless it is defined here.
++ * tests/cmpxchg.c includes this without the kernel's compiler headers.
++ */
++#define __ISH_XCHG(name, order)						\
++static inline __attribute__((__always_inline__)) unsigned long		\
++__ish_xchg##name(volatile void *ptr, unsigned long x, int size)		\
++{									\
++	switch (size) {							\
++	case 1: return __atomic_exchange_n((volatile unsigned char *)ptr, (unsigned char)x, order);	\
++	case 2: return __atomic_exchange_n((volatile unsigned short *)ptr, (unsigned short)x, order);	\
++	case 4: return __atomic_exchange_n((volatile unsigned int *)ptr, (unsigned int)x, order);	\
++	case 8: return __atomic_exchange_n((volatile unsigned long *)ptr, x, order);	\
++	default: BUILD_BUG();						\
++	}								\
++	unreachable();							\
++}
++__ISH_XCHG(, __ATOMIC_SEQ_CST)
++__ISH_XCHG(_acquire, __ATOMIC_ACQUIRE)
++__ISH_XCHG(_release, __ATOMIC_RELEASE)
++__ISH_XCHG(_relaxed, __ATOMIC_RELAXED)
++
++#define __ISH_CAS(ptr, old, new, type, order) ({			\
++	type __prev = (type)(old);					\
++	__atomic_compare_exchange_n((volatile type *)(ptr), &__prev,	\
++				    (type)(new), 0, order, __ATOMIC_RELAXED); \
++	__prev;								\
++})
++#define __ISH_CMPXCHG(name, order)					\
++static inline __attribute__((__always_inline__)) unsigned long		\
++__ish_cmpxchg##name(volatile void *ptr, unsigned long old, unsigned long new, int size) \
++{									\
++	switch (size) {							\
++	case 1: return __ISH_CAS(ptr, old, new, unsigned char, order);		\
++	case 2: return __ISH_CAS(ptr, old, new, unsigned short, order);		\
++	case 4: return __ISH_CAS(ptr, old, new, unsigned int, order);		\
++	case 8: return __ISH_CAS(ptr, old, new, unsigned long, order);		\
++	default: BUILD_BUG();						\
++	}								\
++	unreachable();							\
++}
++__ISH_CMPXCHG(, __ATOMIC_SEQ_CST)
++__ISH_CMPXCHG(_acquire, __ATOMIC_ACQUIRE)
++__ISH_CMPXCHG(_release, __ATOMIC_RELEASE)
++__ISH_CMPXCHG(_relaxed, __ATOMIC_RELAXED)
++
++#define __ish_xchg_wrap(name, ptr, x)					\
++	((__typeof__(*(ptr)))__ish_xchg##name((ptr), (unsigned long)(x), sizeof(*(ptr))))
++#define __ish_cmpxchg_wrap(name, ptr, o, n)				\
++	((__typeof__(*(ptr)))__ish_cmpxchg##name((ptr), (unsigned long)(o), \
++						 (unsigned long)(n), sizeof(*(ptr))))
++
++#define arch_xchg(ptr, x)		__ish_xchg_wrap(, ptr, x)
++#define arch_xchg_acquire(ptr, x)	__ish_xchg_wrap(_acquire, ptr, x)
++#define arch_xchg_release(ptr, x)	__ish_xchg_wrap(_release, ptr, x)
++#define arch_xchg_relaxed(ptr, x)	__ish_xchg_wrap(_relaxed, ptr, x)
++#define arch_cmpxchg(ptr, o, n)		__ish_cmpxchg_wrap(, ptr, o, n)
++#define arch_cmpxchg_acquire(ptr, o, n)	__ish_cmpxchg_wrap(_acquire, ptr, o, n)
++#define arch_cmpxchg_release(ptr, o, n)	__ish_cmpxchg_wrap(_release, ptr, o, n)
++#define arch_cmpxchg_relaxed(ptr, o, n)	__ish_cmpxchg_wrap(_relaxed, ptr, o, n)
++#define arch_cmpxchg64			arch_cmpxchg
++#define arch_cmpxchg64_acquire		arch_cmpxchg_acquire
++#define arch_cmpxchg64_release		arch_cmpxchg_release
++#define arch_cmpxchg64_relaxed		arch_cmpxchg_relaxed
++#define arch_cmpxchg_local		arch_cmpxchg_relaxed
++#define arch_cmpxchg64_local		arch_cmpxchg_relaxed
++
++#else
+ #if defined(__x86_64__)
+ #define __xchg_asm(ptr, t, s, gs, ret)                                 \
+ 	asm volatile("xchg" #s " %" #gs "0, %1\n"                          \
+@@ -97,4 +168,6 @@
+ 		__ret;                                                         \
+ 	})
+ 
++#endif /* LSE */
++
+ #endif

@@ -18,9 +18,33 @@ __attribute__((format(printf, 1, 2))) static void report(const char *format, ...
     (void)write(kotux_output_fd, line, n);
 }
 
+// Keep the file protection. With a stricter one, the guest would lose the file
+// while the device is locked. Do it first, as a later change moves the data.
+static int same_protection(int in, int out) {
+    const int protection = fcntl(in, F_GETPROTECTIONCLASS);
+    return fcntl(out, F_GETPROTECTIONCLASS) != protection &&
+        (fcntl(out, F_SETPROTECTIONCLASS, protection) || fcntl(out, F_GETPROTECTIONCLASS) != protection) ? -1 : 0;
+}
+
+// Copy a range of a file through a buffer of BLOCK bytes. Holes stay holes.
+static int copy_range(int in, int out, void *buf, off_t at, off_t limit) {
+    while (at < limit) {
+        at = lseek(in, at, SEEK_DATA);
+        if (at < 0) return errno == ENXIO ? 0 : -1;
+        off_t end = lseek(in, at, SEEK_HOLE);
+        if (end < 0) return -1;
+        for (end = MIN(end, limit); at < end;) {
+            size_t n = end - at < BLOCK ? end - at : BLOCK;
+            if (full_io(in, buf, n, at, false) || full_io(out, buf, n, at, true)) return -1;
+            at += n;
+        }
+    }
+    return 0;
+}
+
 // Write the file out again, so that the copy shares no extents with it.
 static int copy_file(const char *from, const char *to, size_t size) {
-    int in = exact(from, size), out = -1, rc = -1;
+    int in = exact(from, size, O_RDONLY), out = -1, rc = -1;
     if (in < 0) return -1;
     unsigned char *buf = malloc(BLOCK);
     if (!buf || (unlink(to) && errno != ENOENT)) goto done;
@@ -29,25 +53,9 @@ static int copy_file(const char *from, const char *to, size_t size) {
     if (fsync(in)) goto done;
     out = open(to, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
     if (out < 0) goto done;
-    // Keep the file protection. With a stricter one, the guest would lose its disk
-    // while the device is locked. Do it first, as a later change moves the data.
-    const int protection = fcntl(in, F_GETPROTECTIONCLASS);
-    if (fcntl(out, F_GETPROTECTIONCLASS) != protection &&
-        (fcntl(out, F_SETPROTECTIONCLASS, protection) || fcntl(out, F_GETPROTECTIONCLASS) != protection)) goto done;
-    if (ftruncate(out, size)) goto done;
+    if (same_protection(in, out) || ftruncate(out, size)) goto done;
     uncached(out);
-    for (off_t at = 0; at < (off_t)size;) {
-        at = lseek(in, at, SEEK_DATA);
-        if (at < 0 && errno == ENXIO) break;
-        off_t end = at < 0 ? -1 : lseek(in, at, SEEK_HOLE);
-        if (end < 0) goto done;
-        while (at < end) {
-            size_t n = end - at < BLOCK ? end - at : BLOCK;
-            if (full_io(in, buf, n, at, false) || full_io(out, buf, n, at, true)) goto done;
-            at += n;
-        }
-    }
-    rc = 0;
+    rc = copy_range(in, out, buf, 0, size);
 done: {
     int error = errno;
     free(buf);
@@ -99,7 +107,7 @@ static long file_pieces(int fd, size_t size, long limit) {
 // long to start. So note the number of pieces on the image, before each attempt
 // and after a successful one. After that, or after three failures, only try
 // again when it has doubled.
-#define PIECES "org.kotux.pieces"
+#define PIECES_NOTE "org.kotux.pieces"
 enum { WORN_DISK = 20000 };
 struct pieces { uint32_t count, failed; };
 static int repair_disk(const char *from, const char *to) {
@@ -108,7 +116,7 @@ static int repair_disk(const char *from, const char *to) {
     int in = open(from, O_RDONLY | O_NOFOLLOW), out = -1, rc = -1;
     if (in < 0) return -1;
     struct pieces noted;
-    if (fgetxattr(in, PIECES, &noted, sizeof noted, 0, 0) != sizeof noted) noted = (struct pieces){0};
+    if (fgetxattr(in, PIECES_NOTE, &noted, sizeof noted, 0, 0) != sizeof noted) noted = (struct pieces){0};
     long worn = WORN_DISK;
 #ifdef KOTUX_TESTING
     if (getenv("KOTUX_WORN_DISK")) worn = atol(getenv("KOTUX_WORN_DISK"));
@@ -137,12 +145,12 @@ static int repair_disk(const char *from, const char *to) {
     }
     const uint32_t before = noted.count = (uint32_t)file_pieces(in, st.st_size, UINT32_MAX);
     noted.failed++;
-    if (setxattr(from, PIECES, &noted, sizeof noted, 0, XATTR_NOFOLLOW) || copy_file(from, to, st.st_size) ||
+    if (setxattr(from, PIECES_NOTE, &noted, sizeof noted, 0, XATTR_NOFOLLOW) || copy_file(from, to, st.st_size) ||
         (out = open(to, O_RDWR | O_NOFOLLOW)) < 0) goto failed;
     // Some attributes of the system can't be copied. They don't matter.
     (void)fcopyfile(in, out, NULL, COPYFILE_METADATA);
     noted = (struct pieces){(uint32_t)file_pieces(out, st.st_size, UINT32_MAX), 0};
-    if (fsetxattr(out, PIECES, &noted, sizeof noted, 0, 0) || inject("repair") || durable(out)) goto failed;
+    if (fsetxattr(out, PIECES_NOTE, &noted, sizeof noted, 0, 0) || inject("repair") || durable(out)) goto failed;
     report("rewrote a fragmented disk image, %u instead of %u pieces", noted.count, before);
     rc = 0;
 failed:

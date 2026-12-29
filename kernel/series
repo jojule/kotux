@@ -31,5 +31,9 @@ relocation.patch
 resched.patch
 barriers.patch
 fault-flush.patch
-boot-sector.patch
 stack-walk.patch
+inflate.patch
+small-copies.patch
+disk-waits.patch
+relays.patch
+ended-sockets.patch

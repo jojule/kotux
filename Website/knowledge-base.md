@@ -4,7 +4,7 @@
 
 ## What is Kotux?
 
-Kotux is an open source port of the Linux kernel to Apple silicon. Kotux 1.0.9 supports iOS, iPadOS and macOS. Native visionOS support is experimental. All four platforms use the same kernel port and Kotux Machine ABI 1.0.
+Kotux is an open source port of the Linux kernel to Apple silicon. Kotux 1.1.0 supports iOS, iPadOS and macOS. Native visionOS support is experimental. All four platforms use the same kernel port and Kotux Machine ABI 1.0.
 
 Linux runs as native code inside a Darwin process. The Apple operating system continues to run the device. Inside the guest, Linux schedules tasks, manages memory, mounts filesystems, drives virtual devices and handles Linux system calls. The embedding application supplies a virtual CPU (vCPU) to execute ARM64 userspace instructions and a disk containing the guest programs.
 
@@ -50,24 +50,30 @@ Each service hosts one Linux machine. Native visionOS shares the host's address 
 
 ### Which version does this guide describe?
 
-This guide covers [Kotux 1.0.9](https://github.com/jojule/kotux/releases/tag/v1.0.9). Check the version and commit of the checkout you are using when comparing behavior.
+This guide covers [Kotux 1.1.0](https://github.com/jojule/kotux/releases/tag/v1.1.0). Check the version and commit of the checkout you are using when comparing behavior.
 
 | Identifier | Value in this revision |
 | --- | --- |
-| Kotux project version | `1.0.9` (stable) |
+| Kotux project version | `1.1.0` (stable) |
 | Linux kernel | `6.18.68` |
 | Kotux Machine ABI | `1.0` |
 | Wire identifier | `0x54580105` |
-| Checkpoint record format | `7` |
+| Checkpoint record format | `8` |
 | Publication marker format | `3` |
 
 The project version, Linux version and ABI have independent meanings. A matching version number alone cannot identify the executable required to resume a saved machine. See [releases and compatibility](https://kotux.org/docs/releases/).
 
-### What changed in Kotux 1.0.9?
+### What changed in Kotux 1.1.0?
+
+A restore verifies the saved disk with four threads. Clients can opt into 256 MiB RAM files to reduce writes to storage. Automatic saves are further apart while Linux is busy. Suspend the machine before closing it to keep the latest work.
+
+The kernel can reserve 341 GiB of contiguous virtual address space for a program, so .NET can start with its default heap settings. Port forwarding wakes on activity and handles up to 64 active connections. Guest programs can use `/dev/kotux-inflate` for native zlib decompression.
+
+### What changed in earlier versions?
 
 Kotux 1.0.9 shortens the time in which programs stand still during a save. A host thread now waits for storage before a save, no longer a virtual CPU. On slow storage, an automatic save that would stop the guest for long is put off, for two minutes at most. A disk image that many saves have broken into pieces is written out again when the machine starts. Linux and the virtual CPUs also hand over to each other faster. Kotux 1.0.8 fixed three errors that can cost work, so don't use earlier versions: suspended guests that could not be restored, a report about a stalled CPU that never ended, and memory that Linux threw away although a program had written to it. Kotux 1.0.7 fixed locks that had lost some of their memory ordering, a hang of programs that write a file from its own mapping, system calls that stopped halfway during a fork, and signals that replaced the arguments of a function that Python calls through libffi. Kotux 1.0.6 made work after a pause faster. Kotux 1.0.5 fixed crashes after a restore and three ways in which networking could stop the kernel. See the [changes](https://kotux.org/docs/releases/).
 
-Existing Machine ABI 1.0 clients can use 1.0.9 without changes. A halted disk can boot directly on the new version. A suspended guest needs its original kernel executable until it shuts down.
+Existing Machine ABI 1.0 clients can use 1.1.0 without changes. A halted disk can boot directly on the new version. A suspended guest needs its original kernel executable until it shuts down.
 
 ### Why did `time` report almost all CPU time as system time?
 
@@ -77,7 +83,7 @@ Kotux 1.0.0 classified guest userspace execution as kernel work when accounting 
 
 Yes. The standalone macOS service is a supported way to embed Kotux in an application on a Mac with Apple silicon. Build it from source with `scripts/build.sh native` and [launch it as a separate process](https://kotux.org/docs/embedding/#macos). The executable is `.build/native/kotux`. The example client is `.build/native/boot`.
 
-The [1.0.9 release](https://github.com/jojule/kotux/releases/tag/v1.0.9) provides the [complete source archive](https://github.com/jojule/kotux/releases/download/v1.0.9/kotux-1.0.9-source.tar.gz) with Linux and iSH for offline builds. There is no prebuilt macOS service in this release. The unsigned extension downloads target iPhone, iPad and the ARM64 iOS Simulator. They are not Mac executables.
+The [1.1.0 release](https://github.com/jojule/kotux/releases/tag/v1.1.0) provides the [complete source archive](https://github.com/jojule/kotux/releases/download/v1.1.0/kotux-1.1.0-source.tar.gz) with Linux and iSH for offline builds. There is no prebuilt macOS service in this release. The unsigned extension downloads target iPhone, iPad and the ARM64 iOS Simulator. They are not Mac executables.
 
 ## Getting started on a Mac
 
@@ -88,7 +94,7 @@ Use a Mac with Apple silicon, Xcode, its command line tools, Git, Python 3, LLVM
 ```sh
 git clone https://github.com/jojule/kotux.git
 cd kotux
-git switch --detach v1.0.9
+git switch --detach v1.1.0
 scripts/build.sh native
 scripts/test.sh
 ```
@@ -142,7 +148,7 @@ If the SDK cannot be located, check that the selected Xcode includes the target 
 
 Kotux overlays the pinned iSH `arch/ish` port on Linux, applies patches and adds its drivers and supervisor. [AUTHORS](https://github.com/jojule/kotux/blob/main/AUTHORS) describes additional adapted code and its origins. The build verifies both upstream archives by SHA-256 on every build.
 
-For offline use, extract the [complete 1.0.9 source archive](https://github.com/jojule/kotux/releases/download/v1.0.9/kotux-1.0.9-source.tar.gz). It includes both matching archives in `.build/downloads/`. The exact filenames and checksums are in [linux.sha256](https://github.com/jojule/kotux/blob/main/kernel/linux.sha256) and [ish.sha256](https://github.com/jojule/kotux/blob/main/kernel/ish.sha256). The iSH input is a Git archive of `arch/ish`, `COPYING` and `LICENSES` at the pinned revision, created with `tar.umask=0002`. A generic repository download can have different contents or metadata. If verification fails, obtain the matching input and check it again. Keep the pinned checksums intact.
+For offline use, extract the [complete 1.1.0 source archive](https://github.com/jojule/kotux/releases/download/v1.1.0/kotux-1.1.0-source.tar.gz). It includes both matching archives in `.build/downloads/`. The exact filenames and checksums are in [linux.sha256](https://github.com/jojule/kotux/blob/main/kernel/linux.sha256) and [ish.sha256](https://github.com/jojule/kotux/blob/main/kernel/ish.sha256). The iSH input is a Git archive of `arch/ish`, `COPYING` and `LICENSES` at the pinned revision, created with `tar.umask=0002`. A generic repository download can have different contents or metadata. If verification fails, obtain the matching input and check it again. Keep the pinned checksums intact.
 
 ## Guest disks, startup and consoles
 
@@ -350,7 +356,7 @@ A successful `REQUEST` reply means the request was accepted. Send `REQUEST` with
 
 ### Why did a periodic save appear to pause?
 
-Keyboard and click activity can defer a periodic save until 650 ms after input, with a limit of three seconds from the last cut. On slow storage, a periodic save whose pause would take long is put off, for two minutes at most. Simultaneous playback and capture can also defer periodic cuts. Each direction expires after three seconds of inactivity. Explicit suspension and memory pressure take precedence.
+While the guest works, periodic saves are 3 to 10 seconds apart, or more if a save takes long. Keyboard and click activity can defer one until 650 ms after input. This ends three seconds after the last cut, or two seconds after the save was first due if that is later. On slow storage, a periodic save whose pause would take long is put off, for two minutes at most. Simultaneous playback and capture can also defer periodic cuts. Each direction expires after three seconds of inactivity. Explicit suspension and memory pressure take precedence.
 
 Check `GENERATION` and `SAVED` for the generation and capture time. `DURATION` measures save time in milliseconds and `PAUSE_MS` measures frozen time. `CHANGED` counts changed 4 KiB RAM pages. `PROGRESS` is a fraction encoded as double bits and is negative when unmeasured. [Device activity](https://kotux.org/docs/virtual-devices/) · [Control reference](https://kotux.org/docs/machine-interface/)
 

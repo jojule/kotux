@@ -31,6 +31,14 @@ void machine_ram_translation(uint64_t offset) {
     if (tracker.armed) mark_page(tracker.live.user, offset / PAGE);
 }
 
+// Is the page already among those that can differ from the last cut? Then one
+// more writable translation of it changes nothing for the next one.
+bool machine_ram_marked(uint64_t offset) {
+    const unsigned page = offset / PAGE;
+    return !tracker.armed ||
+        (atomic_load_explicit(tracker.live.user + page/64, memory_order_relaxed) >> page % 64 & 1);
+}
+
 // Linux executes C and assembly directly on guest stacks. Make the entire
 // Darwin page writable and include all of its guest pages in this epoch.
 // Simultaneous first writers can take the same fault. Both must be able
@@ -95,14 +103,14 @@ void machine_cpu_stack(void) {
 }
 
 // The bytes of one cut, taken while every CPU is parked: either a clone of
-// working.ram, or packed, with only the candidate pages, one after another
+// live guest RAM, or packed, with only the candidate pages, one after another
 // in ascending order.
 struct cut {
-    int fd;
+    struct part_file ram; // the clone, unless it is packed
     bool tracked; // the candidates say which pages can differ
     bool packed;
     bool cloned;  // the slot already holds a clone that can be the new base
-    int audit;    // a full clone for the verifying tracker, else -1
+    const char *audit; // a full clone for the verifying tracker, or NULL
 };
 
 // Holds the pages of a packed cut. The file has no name. It is written
@@ -116,6 +124,11 @@ static struct {
     bool ready;  // the pages for the next cut are in memory
     bool held;   // some of them stay there after a cut
 } pack = {.fd = -1};
+
+static int cut_read(struct cut *cut, void *bytes, size_t size, off_t packed, off_t offset) {
+    return cut->packed ? full_io(pack.fd, bytes, size, packed, false)
+                       : part_io(&cut->ram, bytes, size, offset, false);
+}
 
 static void pack_close(void) {
     if (pack.size) munmap(pack.map, pack.size);
@@ -132,7 +145,7 @@ static void pack_open(void) {
     char file[PATH_MAX];
     path(file, -1, "cut.XXXXXX");
     // Copying more than this can take longer than flushing and cloning. It also
-    // has to fit in the OS's list of changed areas, see flush_ram().
+    // has to fit in the OS's list of changed areas, see parts.inc.
     const size_t size = MIN(tracker.bytes / 4, (size_t)500 << 20);
     pack.fd = mkstemp(file);
     if (pack.fd < 0) return;
@@ -272,7 +285,7 @@ static void choose_candidates(const struct record *r) {
     }
 }
 
-// Copy the candidates out of guest RAM. Cloning working.ram instead would
+// Copy the candidates out of guest RAM. Cloning the live files instead would
 // give every page that the guest writes later a new extent. Flushing and
 // releasing the file then takes longer with each save.
 static size_t candidate_bytes(const struct record *r) {
@@ -284,7 +297,6 @@ static void pack_ram(const struct record *r, struct cut *cut) {
     const unsigned pages = ram_bytes(r) / PAGE;
     char *to = pack.map;
     cut->packed = true;
-    cut->fd = pack.fd;
     for (unsigned i = 0; i < pages;) {
         if (!tracker.candidates[i/8]) { i = (i/8+1)*8; continue; }
         if (!TEST(tracker.candidates, i)) { i++; continue; }
@@ -304,6 +316,13 @@ static size_t changed_ram(void) {
     size_t pages = 0;
     for (unsigned i = 0; i < tracker.bytes/PAGE/64; i++) pages += __builtin_popcountll(changed_word(i));
     return pages * PAGE;
+}
+
+// How many areas of 256 KiB contain changed pages? See flush_ram().
+static unsigned changed_areas(void) {
+    unsigned areas = 0;
+    for (unsigned i = 0; i < tracker.bytes/PAGE/64; i++) areas += !!changed_word(i);
+    return areas;
 }
 
 // Will the next ordinary save copy the changed pages, or clone RAM?
@@ -343,7 +362,7 @@ static void tracker_retry(void) {
 }
 
 // Reuse page digests only from the preceding authenticated generation.
-static int tracked_hash(const struct cut *cut, struct record *r) {
+static int tracked_hash(struct cut *cut, struct record *r) {
     struct record *last = store.last;
     const unsigned pages = ram_bytes(r) / PAGE;
     if (open_table(&pending_hashes)) return -1;
@@ -361,7 +380,7 @@ static int tracked_hash(const struct cut *cut, struct record *r) {
             if (!TEST(tracker.candidates, i)) { i++; continue; }
             unsigned start = i;
             do { i++; } while (i < limit && TEST(tracker.candidates, i));
-            if (full_io(cut->fd, buf, (i-start)*PAGE, (off_t)(cut->packed ? packed : start)*PAGE, false)) {
+            if (cut_read(cut, buf, (i-start)*PAGE, (off_t)packed*PAGE, (off_t)start*PAGE)) {
                 free(buf);
                 return -1;
             }

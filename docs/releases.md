@@ -2,9 +2,27 @@
 
 Kotux uses semantic versioning independently of Linux. [VERSION](../VERSION)
 is the project version. The current stable release is
-[Kotux 1.0.9](https://github.com/jojule/kotux/releases/tag/v1.0.9).
-Use the [complete source archive](https://github.com/jojule/kotux/releases/download/v1.0.9/kotux-1.0.9-source.tar.gz)
+[Kotux 1.1.0](https://github.com/jojule/kotux/releases/tag/v1.1.0).
+Use the [complete source archive](https://github.com/jojule/kotux/releases/download/v1.1.0/kotux-1.1.0-source.tar.gz)
 for an offline build. It includes the pinned Linux and iSH archives.
+
+Kotux 1.1.0 keeps Machine ABI 1.0 and uses checkpoint format 8.
+
+- **Storage and recovery.** Clients can negotiate guest RAM in 256 MiB
+  files. Busy guests write less often. If a busy guest ends without a
+  suspend, recent work can be lost. Suspend before closing the machine.
+  A restore checks the saved disk with four threads. Every block still
+  has to match its digest. See [checkpoints](checkpoints.md).
+- **Applications.** A program can reserve a contiguous 341 GiB range of
+  virtual addresses. This lets .NET reserve its heap with the default
+  settings. The kernel also supports native zlib decompression through
+  `/dev/kotux-inflate`.
+- **Networking.** Port forwarding wakes on activity and handles up to 64
+  active connections. Programs can finish sending a request and still
+  receive the response.
+- **Clients.** Existing clients can continue to use one RAM file. A client
+  can opt into receiving information about nearby pages in one request.
+  See the [protocol](protocol.md) and the full [changelog](../CHANGELOG.md).
 
 Kotux 1.0.9 shortens the time in which programs stand still during a save, and
 Linux and the virtual CPUs work together faster:
@@ -58,7 +76,7 @@ The [changelog](../CHANGELOG.md) also lists the faster work after a pause in
 1.0.6, and the fixes in 1.0.5 for crashes after a restore and for networking.
 
 Existing Machine ABI 1.0 clients work unchanged. Halted disks can boot on
-1.0.9. Resume a suspended machine with its original executable, save work and
+1.1.0. Resume a suspended machine with its original executable, save work and
 shut down before switching to the new executable.
 
 For macOS, [build the native service from source](building.md#macos-service).
@@ -66,12 +84,12 @@ The prebuilt downloads are unsigned extensions for iPhone, iPad and the
 ARM64 iOS Simulator. The [experimental visionOS adapter](embedding.md#native-visionos)
 builds from source and runs in the host process.
 
-| Property | Release v1.0.9 | What it identifies |
+| Property | Release v1.1.0 | What it identifies |
 | --- | --- | --- |
-| Project release | 1.0.9 | Versioned source and documented client contract |
+| Project release | 1.1.0 | Versioned source and documented client contract |
 | Upstream Linux | 6.18.68 | Guest kernel baseline, independently upgraded |
 | [Kotux Machine ABI](machine-interface.md) | 1.0 | Interface for virtual CPUs, guest memory and virtual devices |
-| Checkpoint format | 7 | Record layout. Publication marker format is 3 |
+| Checkpoint format | 8 | Record layout. Publication marker format is 3 |
 | Build identity | Mach-O UUID | Exact linked kernel executable or framework for a platform |
 | Source identity | Git commit and SHA-256 | Commit and checksum of the complete source archive |
 
@@ -79,7 +97,7 @@ builds from source and runs in the host process.
 
 Keep each unsigned `LinuxKernel` executable with its matching `Kotux.json`.
 The manifest records the source commit, target platform, executable SHA-256
-and Mach-O UUID. The [release notes](https://github.com/jojule/kotux/releases/tag/v1.0.9)
+and Mach-O UUID. The [release notes](https://github.com/jojule/kotux/releases/tag/v1.1.0)
 list the UUID for each download.
 
 ## Change policy

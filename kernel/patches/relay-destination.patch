@@ -1,0 +1,26 @@
+Kotux changes on 2026-12-26
+Never ask an old host descriptor where a forwarded connection goes to.
+
+A thread that forwards a connection first allocates memory and creates a socket.
+Both can sleep. If the machine is saved meanwhile and goes on in a new process,
+its number for the host's side belongs to another connection or to none, and the
+thread connected to the port of that one in Linux. The checks of
+old-relays.patch then kept it from moving any data, but the program at that port
+saw a connection that nobody had made. Check the incarnation after both.
+
+diff --git a/arch/ish/drivers/kotux_ssh.c b/arch/ish/drivers/kotux_ssh.c
+--- a/arch/ish/drivers/kotux_ssh.c
++++ b/arch/ish/drivers/kotux_ssh.c
+@@ -164,8 +164,11 @@ static int forward(void *arg)
+ 	struct buffer *buf = kcalloc(2, sizeof(*buf), GFP_KERNEL);
+ 
+ 	relay_task(relay, current);
+-	if (generation != incarnation || !buf || sock_create_kern(&init_net, AF_INET, SOCK_STREAM, IPPROTO_TCP, &sock))
++	if (!buf || sock_create_kern(&init_net, AF_INET, SOCK_STREAM, IPPROTO_TCP, &sock))
+ 		goto done;
++	/* Both can sleep, and a restore can come meanwhile. */
++	if (incarnation != generation)
++		goto done;
+ 	addr.sin_port = htons(kotux_destination(fd));
+ 	if (!addr.sin_port || kernel_connect(sock, (struct sockaddr *)&addr, sizeof(addr), 0))
+ 		goto done;

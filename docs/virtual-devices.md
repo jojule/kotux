@@ -99,8 +99,9 @@ bytes. Copy from `left` inclusive to `right` exclusive. Pointer positions
 are normalized to 0–65535.
 Desktop events include secondary button down/up and next-window.
 Focus and visibility are independent. Keyboard input and clicks can
-delay an ordinary periodic save until 650 ms after input, at most three
-seconds from the last cut. Explicit suspension and pressure take priority.
+delay an ordinary periodic save until 650 ms after input. This ends three
+seconds after the last cut, or two seconds after the save was first due if that
+is later. Explicit suspension and pressure take priority.
 
 ## Optional services
 
@@ -133,6 +134,20 @@ bindings. Discard stale work on replacement, reset and restore.
   direction expires after three seconds without activity. A stale STOP
   cannot end a newer stream. Explicit saves and memory pressure override
   this deferral.
+
+## Decompression
+
+Guest programs can pass complete zlib streams to `/dev/kotux-inflate`. Linux's
+own inflater decodes them at native speed and verifies their checksums. The
+client has no part in this. [kotux_inflate.h](../kernel/kotux_inflate.h)
+defines the only operation.
+
+Each call decodes one stream from memory to memory, at most 32 MiB each way,
+and leaves nothing behind. A save can happen at any time. A call that a restore
+interrupts may return `EAGAIN`. After any error, discard the output and use a
+library instead. Do the same if the device is missing or `EBUSY`. Any user can
+open it, 32 files at most in total. Each file decodes one stream at a time, so
+threads need one each. Presets, gzip and raw streams are not supported.
 
 ## Files
 

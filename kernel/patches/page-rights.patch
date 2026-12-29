@@ -1,0 +1,90 @@
+Kotux changes on 2026-12-24
+Keep the read and execute rights of a mapping in the page table entry.
+
+Answering a translation request then takes no VMA lookup. mprotect rewrites
+all entries with pte_modify, which now replaces these bits as well. A write
+still needs an entry that is dirty, so that the first one to a clean page
+takes a fault.
+
+diff --git a/arch/ish/include/asm/pgtable.h b/arch/ish/include/asm/pgtable.h
+--- a/arch/ish/include/asm/pgtable.h
++++ b/arch/ish/include/asm/pgtable.h
+@@ -31,7 +31,11 @@
+ #define _PAGE_DIRTY	(1 << 2)
+ #define _PAGE_WRITE	(1 << 3)
+ #define _PAGE_NOACCESS (1 << 4)
+-#define _PAGE_CHG_MASK	(~(_PAGE_PRESENT | _PAGE_ACCESSED | _PAGE_DIRTY | _PAGE_WRITE | _PAGE_NOACCESS))
++/* What the VMA lets a program do. kotux_translate then needs no VMA. */
++#define _PAGE_READ	(1 << 5)
++#define _PAGE_EXEC	(1 << 7)
++#define _PAGE_CHG_MASK	(~(_PAGE_PRESENT | _PAGE_ACCESSED | _PAGE_DIRTY | _PAGE_WRITE | _PAGE_NOACCESS | \
++			   _PAGE_READ | _PAGE_EXEC))
+ 
+ #define pte_none(x)	(pte_val(x) == 0)
+ #define pte_present(x)	(pte_val(x) & _PAGE_PRESENT)
+diff --git a/arch/ish/kernel/mem.c b/arch/ish/kernel/mem.c
+--- a/arch/ish/kernel/mem.c
++++ b/arch/ish/kernel/mem.c
+@@ -28,7 +28,15 @@
+ 
+ pgprot_t vm_get_page_prot(vm_flags_t flags)
+ {
+-	if ((flags & (VM_SHARED | VM_WRITE)) == (VM_SHARED | VM_WRITE))
+-		return PAGE_SHARED;
+-	return (flags & (VM_READ | VM_WRITE | VM_EXEC)) ? PAGE_READONLY : PAGE_NONE;
++	unsigned long prot;
++
++	if (!(flags & (VM_READ | VM_WRITE | VM_EXEC)))
++		return PAGE_NONE;
++	prot = pgprot_val((flags & (VM_SHARED | VM_WRITE)) == (VM_SHARED | VM_WRITE) ?
++			  PAGE_SHARED : PAGE_READONLY);
++	if (flags & VM_READ)
++		prot |= _PAGE_READ;
++	if (flags & VM_EXEC)
++		prot |= _PAGE_EXEC;
++	return __pgprot(prot);
+ }
+diff --git a/arch/ish/kernel/process.c b/arch/ish/kernel/process.c
+--- a/arch/ish/kernel/process.c
++++ b/arch/ish/kernel/process.c
+@@ -207,25 +207,27 @@
+ extern pte_t *virt_to_pte(struct mm_struct *, unsigned long);
+ void *kotux_translate(unsigned long addr, unsigned int access)
+ {
+-	struct vm_area_struct *vma;
++	unsigned long need = _PAGE_PRESENT;
+ 	pte_t *entry, pte;
+-	if (addr >= TASK_SIZE)
+-		return NULL;
+-	vma = find_vma(current->mm, addr);
+-	if (!vma || addr < vma->vm_start || !(vma->vm_flags & access))
+-		return NULL;
+-	entry = virt_to_pte(current->mm, addr);
+-	if (!entry)
+-		return NULL;
+-	pte = READ_ONCE(*entry);
+-	if (!pte_present(pte))
+-		return NULL;
++
++	/* The page table entry carries the rights of the VMA. mprotect rewrites
++	 * it, and munmap clears it, with the mmap lock held for writing. */
++	if (access & VM_READ)
++		need |= _PAGE_READ;
+ 	/*
+ 	 * Nothing sets the dirty bit when a client writes. A clean entry, as
+ 	 * MADV_FREE or a read from swap leaves it, needs a fault that sets it.
+ 	 * Otherwise reclaim drops the page with everything written since.
+ 	 */
+-	if (access == VM_WRITE && (!pte_write(pte) || !pte_dirty(pte)))
++	if (access & VM_WRITE)
++		need |= _PAGE_WRITE | _PAGE_DIRTY;
++	if (access & VM_EXEC)
++		need |= _PAGE_EXEC;
++	entry = virt_to_pte(current->mm, addr);
++	if (!entry)
++		return NULL;
++	pte = READ_ONCE(*entry);
++	if ((pte_val(pte) & (need | _PAGE_NOACCESS)) != need)
+ 		return NULL;
+ 	return pfn_to_virt(pte_pfn(pte));
+ }

@@ -53,9 +53,9 @@ int main(void) {
     assert(service_reply(key, NULL, 0, 0) == ESTALE);
     assert(service_take(&message, &bytes) == EAGAIN);
     assert(service_gpu_read(key, 0, NULL, 0) == ESTALE);
-    assert(desktop_save_deferred(1500000000, 0, 1400000000));
-    assert(!desktop_save_deferred(2050000000, 0, 1400000000));
-    assert(!desktop_save_deferred(3000000000, 0, 2900000000));
+    assert(desktop_save_deferred(1500000000, 0, 0, 1400000000));
+    assert(!desktop_save_deferred(2050000000, 0, 0, 1400000000));
+    assert(!desktop_save_deferred(3000000000, 0, 0, 2900000000));
     struct kotux_interaction hints = {0};
     assert(!interaction_enabled(&hints));
     hints.policy = UINT32_MAX;
@@ -63,20 +63,20 @@ int main(void) {
     hints.policy = KOTUX_FEEDBACK;
     assert(interaction_enabled(&hints));
     hints.typing = 1200000000;
-    assert(!interaction_delay(&hints, 1300000000, 0));
-    assert(interaction_delay(&hints, 1399999999, 1000000000) == KOTUX_TYPING);
-    assert(!interaction_delay(&hints, 1400000000, 1000000000));
+    assert(!interaction_delay(&hints, 1300000000, 0, 0));
+    assert(interaction_delay(&hints, 1399999999, 1000000000, 1000000000) == KOTUX_TYPING);
+    assert(!interaction_delay(&hints, 1400000000, 1000000000, 1000000000));
     hints.navigation = 1300000000;
-    assert(interaction_delay(&hints, 1949999999, 1000000000) == KOTUX_NAVIGATION);
-    assert(!interaction_delay(&hints, 1950000000, 1000000000));
+    assert(interaction_delay(&hints, 1949999999, 1000000000, 1000000000) == KOTUX_NAVIGATION);
+    assert(!interaction_delay(&hints, 1950000000, 1000000000, 1000000000));
     hints.response = 1300000000;
-    assert(interaction_delay(&hints, 3099999999, 1000000000) == KOTUX_RESPONSE);
-    assert(!interaction_delay(&hints, 3100000000, 1000000000));
+    assert(interaction_delay(&hints, 3099999999, 1000000000, 1000000000) == KOTUX_RESPONSE);
+    assert(!interaction_delay(&hints, 3100000000, 1000000000, 1000000000));
     hints.typing = hints.response = hints.navigation = 3999999999;
-    assert(!interaction_delay(&hints, 4000000000, 1000000000));
-    assert(!interaction_delay(&hints, 4000000000, 3999999999));
+    assert(!interaction_delay(&hints, 4000000000, 1000000000, 1000000000));
+    assert(!interaction_delay(&hints, 4000000000, 3999999999, 3999999999));
     hints.policy = KOTUX_CLASSIFIED;
-    assert(interaction_delay(&hints, 3999999998, 1000000000) == KOTUX_NAVIGATION);
+    assert(interaction_delay(&hints, 3999999998, 1000000000, 1000000000) == KOTUX_NAVIGATION);
     hints.tracing = 1;
     for (unsigned i = 0; i < KOTUX_TRACE_COUNT + 1; i++)
         kotux_record(&hints, i, 1, KOTUX_CAPTURE, 0);
@@ -103,6 +103,29 @@ int main(void) {
     // Input without work does not defer a save.
     burst = (struct burst){.work = work};
     assert(!burst_save_deferred(&burst, idle, second, work, true));
+    // A rest writes 5 MB/s on average, and takes between 3 and 10 seconds.
+    const uint64_t mb = 1000000;
+    assert(save_rest(0) == 3 * second && save_rest(15 * mb) == 3 * second && save_rest(30 * mb) == 6 * second);
+    assert(save_rest(50 * mb) == 10 * second && save_rest(UINT64_MAX) == 10 * second);
+    // Only a busy guest rests.
+    const uint64_t end = idle + 10 * second;
+    assert(save_resting(idle, end, idle) && save_resting(end - 1, end, end - second) && !save_resting(end, end, end));
+    assert(save_resting(idle + 2 * second - 1, end, idle) && !save_resting(idle + 2 * second, end, idle));
+    // Polls keep the time of the last work, not of housekeeping.
+    burst = (struct burst){.work = work};
+    burst_save_deferred(&burst, idle, second, work += BURST_WORK, true);
+    burst_save_deferred(&burst, idle + tick, second, work += BURST_WORK - 1, true);
+    assert(burst.moved == idle);
+    // A save that is first due 5 seconds after its cut still avoids input, for
+    // up to 2 seconds. Input from before the cut doesn't count.
+    const uint64_t due = 10 * second, from = due - second, before = 5 * second;
+    assert(desktop_save_deferred(due, before, from, due - tick));
+    assert(desktop_save_deferred(due + 2 * second - 1, before, from, due + 2 * second - tick));
+    assert(!desktop_save_deferred(due + 2 * second, before, from, due + 2 * second - tick));
+    assert(!desktop_save_deferred(due, due - tick, due - tick, due - 2 * tick));
+    hints = (struct kotux_interaction){.policy = KOTUX_CLASSIFIED, .navigation = due - tick};
+    assert(interaction_delay(&hints, due, before, from) == KOTUX_NAVIGATION);
+    assert(!interaction_delay(&hints, due, before, before) && !interaction_delay(&hints, due, 0, from));
     const uint64_t cut = 1234567890, limit = cut + 30000000000ULL;
     // A stop may take a second, and longer the older the last cut is. After two
     // minutes no estimate can hold up a save.

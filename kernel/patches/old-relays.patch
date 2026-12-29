@@ -1,0 +1,72 @@
+Kotux changes on 2026-12-25, 2026-12-27
+Never use a host descriptor of a forwarded connection after a restore.
+
+A thread that forwards a connection can sleep while it connects to a server
+in Linux whose queue is full, or while it uses Linux's own socket. If the
+machine is saved meanwhile and goes on in a new process, its number for the
+host's side belongs to another connection. It then took over the events of that
+one, whose own thread slept forever, or could have sent old bytes to it. Check
+the incarnation after everything that can sleep, right before the number is
+used.
+
+diff --git a/arch/ish/drivers/kotux_ssh.cb/arch/ish/drivers/kotux_ssh.c
+--- a/arch/ish/drivers/kotux_ssh.c
++++ b/arch/ish/drivers/kotux_ssh.c
+@@ -23,7 +23,11 @@
+ 	char data[8192 - 2 * sizeof(int)];	/* so that two fill 16 KB */
+ };
+ 
+-static int pump(struct socket *sock, int fd, struct buffer *b, bool into_linux)
++/* Old host descriptors may already have been reused. Associate each
++ * accepted fd with the incarnation in which it was accepted. */
++static unsigned long incarnation;
++
++static int pump(struct socket *sock, int fd, unsigned long generation, struct buffer *b, bool into_linux)
+ {
+ 	struct msghdr msg = { .msg_flags = MSG_DONTWAIT | MSG_NOSIGNAL };
+ 	struct kvec io = { .iov_base = b->data, .iov_len = sizeof(b->data) };
+@@ -36,6 +40,9 @@
+ 		b->length = n;
+ 		b->offset = 0;
+ 	}
++	/* Linux's sockets can sleep, and a restore can come meanwhile. Then fd
++	 * belongs to somebody else. Nothing sleeps between here and its use. */
++	if (incarnation != generation) return -1;
+ 	io.iov_base = b->data + b->offset;
+ 	io.iov_len = b->length;
+ 	n = into_linux ? kernel_sendmsg(sock, &msg, &io, 1, io.iov_len) :
+@@ -138,9 +145,6 @@
+ 	return fd_watch(fd, false, &accepting->host);
+ }
+ 
+-/* Old host descriptors may already have been reused. Associate each
+- * accepted fd with the incarnation in which it was accepted. */
+-static unsigned long incarnation;
+ void kotux_relay_rebind(void)
+ {
+ 	int i;
+@@ -173,17 +177,20 @@
+ 	tcp_sock_set_nodelay(sock->sk);
+ 	init_waitqueue_func_entry(&relay->guest, guest_event);
+ 	add_wait_queue(sk_sleep(sock->sk), &relay->guest);
+-	if (fd_watch(fd, false, &relay->host))
++	/* A busy server lets this wait for long. A restore can come meanwhile, and
++	 * a watch would then take the events from the new owner of the number. */
++	if (incarnation != generation || fd_watch(fd, false, &relay->host))
+ 		goto unwatch;
+ 	while (incarnation == generation) {
+-		int sent = pump(sock, fd, &buf[0], true);
+-		int received = pump(sock, fd, &buf[1], false);
++		int sent = pump(sock, fd, generation, &buf[0], true);
++		int received = pump(sock, fd, generation, &buf[1], false);
+ 		if (sent < 0 || received < 0) break;
+ 		if (sent || received) {
+ 			cond_resched();
+ 			continue;
+ 		}
+-		/* The host has no room. It says once when it has. */
++		/* The host has no room. It says once when it has. The last pump
++		 * has checked fd and has not slept since. */
+ 		if (buf[1].length && fd_watch(fd, true, &relay->host))
+ 			break;
+ 		relay_sleep(relay, MAX_SCHEDULE_TIMEOUT);

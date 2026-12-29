@@ -1,5 +1,93 @@
 # Changes
 
+## [1.1.0](https://github.com/jojule/kotux/releases/tag/v1.1.0) · 2026-12-28
+
+- Write far less to storage while the guest works. iPadOS and iOS keep a short list
+  of changed areas for each mapped file. So that it never filled up, guest RAM was
+  flushed up to ten times a second, which wrote the same pages again and again.
+  Guest RAM now lies in files of 256 MiB, which are too small to fill their lists,
+  and is flushed every ten seconds. A client that can map several files says so in
+  `START`, see the [protocol](docs/protocol.md). Others still get a single file.
+- Rest between automatic saves while the guest works, for 3 to 10 seconds depending on
+  how much the last one wrote. They used to follow each other about once a second.
+  If a busy guest ends without a suspend, up to about 15 seconds of work can be lost.
+  Finished work is still saved within a few seconds, and a suspend saves everything.
+- After a failed save, write a complete new base also if little has changed. Small
+  saves and suspends kept building on the previous generation, and kept failing if
+  one of its files was damaged or missing.
+- Check the disk image with four threads when a machine is restored. A single one read
+  and hashed all of its data, which took most of the time of a restore. Every block is
+  still compared with its saved digest.
+- Delete the files of a failed save at once. On a nearly full volume they kept the
+  space that the next save needed, and saves could fail until the guest was halted.
+- Use checkpoint format 8, which records the size of the files of guest RAM. A backup
+  still holds guest RAM in one file. Making one now copies the used RAM.
+- Run user code without holding the mmap lock, and page faults with the lock of their
+  own mapping only. In a program with several busy threads, `mmap()`, `munmap()` and
+  `mprotect()` used to wait until all of them had trapped, usually for the next tick.
+- Leave idle virtual CPUs alone when a mapping changes. They compare a counter when
+  they return to the program, and drop their translations only if something changed.
+- Let programs reserve up to 341 GiB of addresses in one piece instead of 170. .NET ended
+  with "GC heap initialization failed" unless its heap was limited. `mmap()` now searches
+  downwards from the stack, as on other 64-bit ports.
+- Describe the 32 pages around an address when a client asks for one, if it wants that
+  (`KOTUX_FEATURE_NEARBY`). About a sixth of the questions is left. Older clients work
+  as before.
+- Wake the port forwarding when there is something to do. It used to look for data and
+  for new connections at every tick, so an answer over a forwarded port took 12 ms
+  instead of 0.15, and each open port cost CPU time all day.
+- Keep a forwarded connection open until both sides have ended. A visitor that closes its
+  sending side after the request got no answer. If nothing moves for 60 seconds after the
+  first end, it is closed.
+- Never use the host's number of a forwarded connection from before a restore. It could
+  belong to a new connection by then, which then stood still or could get old bytes.
+- Map up to 16 pages at once for a program that fills fresh memory from one end to the
+  other.
+- Let the scheduler use idle virtual CPUs. It did not know that they share a cache and
+  let a woken task wait behind a busy one.
+- Let an idle virtual CPU wait for up to 50 µs in a low-power state before it sleeps, as
+  long as that pays off, and share its next deadline with the timer thread in memory.
+- End waits of up to 20 ms on time. A sleep of 10 ms ended 1.2 ms late.
+- Read ext4's journal ahead. `fsync()` often waited until the OS had read the old
+  contents of the journal from storage, and the virtual CPU with it.
+- Copy the vector registers only when a task switches or needs them, look up the current
+  task once per function, and use single instructions for atomic exchanges, bit
+  searches and short copies.
+- Report the address of the program to seccomp filters and in `SIGSYS`. They saw an
+  address inside the kernel.
+- Count page faults once in `getrusage()` and `/proc/PID/stat`.
+- Let a guest task sleep in Linux while the disk waits for storage. The disk driver
+  used to wait on a virtual CPU, and every program with a timer or other work on
+  that CPU stood still too: at each flush, while the OS held up writes because a lot
+  of data was on its way to storage, and after each save for as long as APFS copied
+  the block map of the disk image, up to seconds with a fragmented one.
+- Let the guest read its disk while APFS copies the block map after a save. Only
+  writes wait.
+- Read and write up to 1 MB of a disk request with one host call instead of one for
+  every 4 KB, and let other tasks run between the calls. On a Mac this almost doubles
+  the speed at which large files reach storage.
+- Pause the background flush of guest RAM during that copy. After a save that had
+  cloned guest RAM, it could not finish earlier, and a virtual CPU that wrote to
+  one of the pages being flushed waited as well.
+- Leave out the constant flush of guest RAM on Macs with more than 32 GB. Their
+  list of changed areas is long enough for any guest. This more than halves what a
+  busy guest writes to storage there.
+- Decode zlib streams for guest programs. `/dev/kotux-inflate` passes them to
+  Linux's own inflater, which runs natively.
+- Keep connections to the SSH port that a client passes at the start when the time
+  of a session is over. The relay used to end all of them if it noticed the
+  deadline before the session was closed.
+- Serve 64 forwarded connections at once instead of 16, and let 64 more wait in line.
+  A browser keeps up to six for each server, so a page with three of them could load
+  only in part. Idle connections beyond 16 cost no additional CPU time.
+- After a restore, no longer close a descriptor number of the process before. It could
+  stand for any other file by then. This needed a connection that ended within 20 ms
+  before the save while it waited for memory.
+- Copy aligned values of 2 and 4 bytes to and from programs at once, also at the end
+  of a longer copy. Another thread could see half of one, and crash if a `pwrite()`
+  changed code that it was running. `sendfile()` and similar calls that write to a
+  mapped file can still split such values.
+
 ## [1.0.9](https://github.com/jojule/kotux/releases/tag/v1.0.9) · 2026-12-24
 
 - Prepare a save on a host thread while Linux goes on. The save thread used to

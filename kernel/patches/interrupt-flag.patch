@@ -1,0 +1,193 @@
+Kotux changes on 2026-12-23
+Keep the interrupt flag of a CPU in the task that runs there.
+
+Whether interrupts are enabled was a per-CPU variable behind a function
+call, read and written for every spinlock with interrupts off. Keep it in
+thread_info, next to the preemption count, and inline the accessors. Only
+enabling interrupts still calls a function, which then looks at the pending
+word. Every place that delivered interrupts still does.
+
+diff --git a/arch/ish/include/asm/Kbuild b/arch/ish/include/asm/Kbuild
+--- a/arch/ish/include/asm/Kbuild
++++ b/arch/ish/include/asm/Kbuild
+@@ -1,6 +1,5 @@
+ generic-y += cache.h
+ generic-y += extable.h
+-generic-y += irqflags.h
+ generic-y += mcs_spinlock.h
+ generic-y += qrwlock.h
+ generic-y += qspinlock.h
+diff --git a/arch/ish/include/asm/irqflags.h b/arch/ish/include/asm/irqflags.h
+new file mode 100644
+--- /dev/null
++++ b/arch/ish/include/asm/irqflags.h
+@@ -0,0 +1,68 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef __ISH_ASM_IRQFLAGS_H
++#define __ISH_ASM_IRQFLAGS_H
++
++#include <linux/compiler.h>
++#include <asm/current.h>
++
++/*
++ * Whether interrupts are enabled is a property of the CPU. It is kept in the
++ * task that runs there, where it takes one load to find: every switch happens
++ * with interrupts disabled on both sides, and nothing but the task itself
++ * changes it. thread_info is the first member of task_struct. This header is
++ * included too early to know either of them. irq.c checks the offset.
++ */
++#define ISH_TI_IRQS_ENABLED 16
++
++#define ARCH_IRQ_DISABLED 0
++#define ARCH_IRQ_ENABLED 1
++
++void ish_irq_enable(void);
++
++/* Host threads that are not CPUs have no task. */
++static __always_inline unsigned long arch_local_save_flags(void)
++{
++	char *task = (char *)current;
++
++	return task ? READ_ONCE(*(int *)(task + ISH_TI_IRQS_ENABLED)) : 0;
++}
++#define arch_local_save_flags arch_local_save_flags
++
++static __always_inline void arch_local_irq_disable(void)
++{
++	char *task = (char *)current;
++
++	if (task)
++		WRITE_ONCE(*(int *)(task + ISH_TI_IRQS_ENABLED), ARCH_IRQ_DISABLED);
++	/* As on a processor, what follows stays after this. */
++	barrier();
++}
++#define arch_local_irq_disable arch_local_irq_disable
++
++static __always_inline void arch_local_irq_enable(void)
++{
++	ish_irq_enable();
++}
++#define arch_local_irq_enable arch_local_irq_enable
++
++static __always_inline void arch_local_irq_restore(unsigned long flags)
++{
++	if (flags)
++		ish_irq_enable();
++	else
++		arch_local_irq_disable();
++}
++#define arch_local_irq_restore arch_local_irq_restore
++
++static __always_inline unsigned long arch_local_irq_save(void)
++{
++	unsigned long flags = arch_local_save_flags();
++
++	arch_local_irq_disable();
++	return flags;
++}
++#define arch_local_irq_save arch_local_irq_save
++
++#include <asm-generic/irqflags.h>
++
++#endif
+diff --git a/arch/ish/include/asm/thread_info.h b/arch/ish/include/asm/thread_info.h
+--- a/arch/ish/include/asm/thread_info.h
++++ b/arch/ish/include/asm/thread_info.h
+@@ -16,6 +16,7 @@
+ #ifdef CONFIG_SMP
+ 	int			cpu;
+ #endif
++	int			irqs_enabled;	/* see asm/irqflags.h */
+ };
+ #define INIT_THREAD_INFO(tsk) { }
+ 
+diff --git a/arch/ish/kernel/irq.c b/arch/ish/kernel/irq.c
+--- a/arch/ish/kernel/irq.c
++++ b/arch/ish/kernel/irq.c
+@@ -7,24 +7,14 @@
+ #include <user/irq.h>
+ #include "irq_user.h"
+ 
+-static DEFINE_PER_CPU(int, irqs_enabled) = ARCH_IRQ_DISABLED;
++static_assert(offsetof(struct task_struct, thread_info) == 0);
++static_assert(offsetof(struct thread_info, irqs_enabled) == ISH_TI_IRQS_ENABLED);
+ 
+ /* This is used to send messages to other CPUs, so accesses should use
+  * appropriate SMP barriers. */
+ static DEFINE_PER_CPU(unsigned long, irq_pending);
+ 
+-/* This port never preempts kernel code, so a task cannot change CPU between
+- * reading its CPU number and using it. Look up the task once. */
+-unsigned long arch_local_save_flags(void)
+-{
+-	struct task_struct *task = current;
+-
+-	if (!task)
+-		return 0;
+-	return per_cpu(irqs_enabled, task_thread_info(task)->cpu);
+-}
+-
+-void arch_local_irq_restore(unsigned long enabled)
++void ish_irq_enable(void)
+ {
+ 	struct task_struct *task = current;
+ 	int cpu;
+@@ -38,13 +28,15 @@
+ 	 * is still necessary to check. But it's not breaking anything, so I
+ 	 * see no harm in keeping it. Enabling IRQs while in an IRQ is a
+ 	 * strange thing to do anyway. */
+-	BUG_ON(enabled && (task_thread_info(task)->preempt_count & HARDIRQ_MASK));
++	BUG_ON(task_thread_info(task)->preempt_count & HARDIRQ_MASK);
+ 
++	/* This port never preempts kernel code, so a task cannot change CPU
++	 * between reading its CPU number and using it. */
+ 	cpu = task_thread_info(task)->cpu;
+-	WRITE_ONCE(per_cpu(irqs_enabled, cpu), enabled);
++	WRITE_ONCE(task_thread_info(task)->irqs_enabled, ARCH_IRQ_ENABLED);
+ 	/* An interrupt that arrives after this load also pokes the CPU. That
+ 	 * stays set until the CPU next leaves user mode or tries to idle. */
+-	if (enabled && smp_load_acquire(&per_cpu(irq_pending, cpu)))
++	if (smp_load_acquire(&per_cpu(irq_pending, cpu)))
+ 		check_irqs();
+ }
+ 
+@@ -97,17 +89,14 @@
+ 		 * because BUG only works on kernel threads anyway. */
+ 		__builtin_trap();
+ 
+-	enabled_irqs = get_cpu_ptr(&irqs_enabled);
+-	if (!*enabled_irqs) {
+-		put_cpu_ptr(&irqs_enabled);
++	enabled_irqs = &current_thread_info()->irqs_enabled;
++	if (!*enabled_irqs)
+ 		return 0;
+-	}
+ 
+ 	pending = get_cpu_ptr(&irq_pending);
+ 	/* Almost every call finds nothing to do. Do not walk all sources. */
+ 	if (likely(!smp_load_acquire(pending))) {
+ 		put_cpu_ptr(&irq_pending);
+-		put_cpu_ptr(&irqs_enabled);
+ 		return 0;
+ 	}
+ 	do {
+@@ -149,7 +138,6 @@
+ 	} while (loop_got_irq);
+ 
+ 	put_cpu_ptr(&irq_pending);
+-	put_cpu_ptr(&irqs_enabled);
+ 	return got_irq;
+ }
+ 
+diff --git a/arch/ish/kernel/process.c b/arch/ish/kernel/process.c
+--- a/arch/ish/kernel/process.c
++++ b/arch/ish/kernel/process.c
+@@ -144,6 +144,8 @@
+ 		emu_finish_fork(&p->thread.emu);
+ 	}
+ 
++	/* The new task starts where a switch to it ends, in schedule_tail. */
++	task_thread_info(p)->irqs_enabled = ARCH_IRQ_DISABLED;
+ 	KSTK_ESP(p) = (unsigned long) task_stack_page(p) + THREAD_SIZE - sizeof(void *);
+ #ifdef __aarch64__
+ 	// AAPCS requires that that stack is quadword aligned.

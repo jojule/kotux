@@ -23,7 +23,8 @@ slot. `SYSCALL` is a value of the slot's `reason` field.
 [Protocol.h](../include/kotux/Protocol.h)
 defines operation numbers and framing. [Machine.h](../include/kotux/Machine.h)
 defines the shared memory layout. Keep the numeric values and field offsets
-fixed. Set reserved and unused fields to zero.
+fixed. Set reserved and unused fields to zero, except for `KOTUX_START_PARTS` in
+`START`.
 
 ## Connection and startup
 
@@ -51,7 +52,8 @@ in the message values.
    and vCPU count. A zero port and empty key select local boot. See
    [networking](networking.md) for the optional loopback listener.
 2. `START` can fail immediately with an errno. Otherwise the service sends
-   `ATTACH` and two descriptors. Map control and RAM as described in the
+   `ATTACH` and two descriptors, or up to 65 if the request had
+   `KOTUX_START_PARTS`. Map control and RAM as described in the
    [virtual CPU protocol](protocol.md). The service sends `KOTUX_OFFER`
    in `value[1]`, the service mask in `value[2]`, feature bits in
    `value[3]` and `(major << 16) | minor` in `value[4]`. Check the major
@@ -76,6 +78,8 @@ in the message values.
    [invalidation log](protocol.md#guest-address-translation) instead of
    dropping every mapping on each translation epoch change. The existing
    full-flush protocol remains valid. The log does not require a provider.
+   With `KOTUX_FEATURE_NEARBY`, a client may ask Linux to
+   [answer for 32 pages at once](protocol.md#guest-address-translation).
    With `KOTUX_FEATURE_INTERACTION`, a client may opt into
    [interaction-aware autosaves](checkpoints.md#interaction-aware-scheduling).
    Without the offer, leave the interaction area untouched. These offers are
@@ -132,6 +136,6 @@ name in `first`. Leave `second` empty. For `ARCHIVE`, use an idle service
 | `KOTUX_GROW` | Decimal target size in GiB, for example `"24"` | Enlarge a halted disk with no current checkpoint, up to 32 GiB. The filesystem grows at mount. |
 
 `EXPORT` and `KOTUX_BACKUP` create `disk.ext4`, `memory.ram` and
-`execution.state`. The authentication key stays in the original
-`.machine` directory. Preserve that directory and the matching executable
-for [checkpoint recovery](checkpoints.md).
+`execution.state`. The authentication key stays in the original `.machine`
+directory. `memory.ram` always is a single file. Preserve that directory and
+the matching executable for [checkpoint recovery](checkpoints.md).
