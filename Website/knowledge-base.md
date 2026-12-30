@@ -83,7 +83,7 @@ Kotux 1.0.0 classified guest userspace execution as kernel work when accounting 
 
 Yes. The standalone macOS service is a supported way to embed Kotux in an application on a Mac with Apple silicon. Build it from source with `scripts/build.sh native` and [launch it as a separate process](https://kotux.org/docs/embedding/#macos). The executable is `.build/native/kotux`. The example client is `.build/native/boot`.
 
-The [1.1.0 release](https://github.com/jojule/kotux/releases/tag/v1.1.0) provides the [complete source archive](https://github.com/jojule/kotux/releases/download/v1.1.0/kotux-1.1.0-source.tar.gz) with Linux and iSH for offline builds. There is no prebuilt macOS service in this release. The unsigned extension downloads target iPhone, iPad and the ARM64 iOS Simulator. They are not Mac executables.
+The [1.1.0 release](https://github.com/jojule/kotux/releases/tag/v1.1.0) provides the [complete source archive](https://github.com/jojule/kotux/releases/download/v1.1.0/kotux-1.1.0-source.tar.gz) with Linux and iSH for offline builds. Look for a `macosx` package for Apple silicon under release assets. Follow the [Mac instructions](https://kotux.org/docs/building/#macos-service) to verify and sign a copy or build from source. The iOS extension downloads run on iPhone, iPad or the ARM64 iOS Simulator.
 
 ## Getting started on a Mac
 

@@ -79,8 +79,9 @@ Existing Machine ABI 1.0 clients work unchanged. Halted disks can boot on
 1.1.0. Resume a suspended machine with its original executable, save work and
 shut down before switching to the new executable.
 
-For macOS, [build the native service from source](building.md#macos-service).
-The prebuilt downloads are unsigned extensions for iPhone, iPad and the
+For macOS, [build the native service from source](building.md#macos-service)
+or use the unsigned `macosx` package when available. The `iphoneos` and
+`iphonesimulator` packages contain the extensions for iPhone, iPad and the
 ARM64 iOS Simulator. The [experimental visionOS adapter](embedding.md#native-visionos)
 builds from source and runs in the host process.
 
@@ -95,7 +96,8 @@ builds from source and runs in the host process.
 
 ## Extension identity
 
-Keep each unsigned `LinuxKernel` executable with its matching `Kotux.json`.
+Keep each unsigned `LinuxKernel` extension or Mac `kotux` executable with
+its matching `Kotux.json`.
 The manifest records the source commit, target platform, executable SHA-256
 and Mach-O UUID. The [release notes](https://github.com/jojule/kotux/releases/tag/v1.1.0)
 list the UUID for each download.
@@ -151,5 +153,23 @@ published branch.
 
    Keep signing assets and app-specific data outside the release. Verify
    the package checksum from a trusted source before importing a binary.
-5. After review, tag the tested commit and make the matching source and
+5. Build the unsigned Mac service from the same trusted source manifest
+   and its adjacent archive. Run these commands from the packaging checkout.
+
+   ```sh
+   version=$(cat VERSION)
+   manifest=dist/kotux-$version.json
+   python3 -B scripts/macos-release.py "$manifest"
+   python3 -B tests/macos-release.py "$manifest" dist/kotux-"$version"-*-macosx.tar.gz
+   ```
+
+   Include the Mac tarball and its `.sha256` file with the other platforms.
+   Add the tarball digest to SHA256SUMS for new releases. Keep existing
+   tags, source archives and checksums intact when adding a Mac package
+   to 1.0.9 or 1.1.0. Use that release's source manifest and publish the
+   separate checksum. The packager builds in a fresh directory, targets
+   macOS 27.0 and removes the linker signature from a copy. It includes
+   the build instructions and any required target patch in the package.
+   Verify the UUID and executable sections against any shipped helper.
+6. After review, tag the tested commit and make the matching source and
    notices available with the release. A development build is not a tag.

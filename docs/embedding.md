@@ -9,8 +9,8 @@ application lifecycle, permission prompts and platform UI.
 
 ## macOS
 
-On a Mac with Apple silicon, [build the native service](building.md#macos-service)
-from source. Launch `.build/native/kotux` as a separate executable for
+On a Mac with Apple silicon, [build the service or sign a verified copy](building.md#macos-service)
+of the unsigned Mac executable. Launch `kotux` as a separate process for
 each machine. The Mac application owns the client end of the connection.
 
 1. Create a connected Unix stream socket pair with `socketpair(AF_UNIX, SOCK_STREAM, 0, pair)`.

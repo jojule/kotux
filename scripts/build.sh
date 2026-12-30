@@ -12,7 +12,16 @@ platform=${variant%-verify}
 tracking=()
 if [[ $platform != "$variant" ]]; then tracking=(-DKOTUX_VERIFY_DIRTY); fi
 case "$platform" in
-    native) sdk=macosx; target=arm64-apple-macos$(sw_vers -productVersion | cut -d. -f1-2) ;;
+    native)
+        # Kotux changes on 2026-12-29: use a stable minimum across build hosts.
+        sdk=macosx
+        minimum=${MACOSX_DEPLOYMENT_TARGET:-27.0}
+        [[ $minimum =~ ^[0-9]+[.][0-9]+([.][0-9]+)?$ ]] || {
+            echo "Invalid MACOSX_DEPLOYMENT_TARGET: $minimum" >&2
+            exit 2
+        }
+        target=arm64-apple-macos$minimum
+        ;;
     ios) sdk=iphonesimulator; target=arm64-apple-ios26.0-simulator ;;
     device) sdk=iphoneos; target=arm64-apple-ios26.0 ;;
     xrsimulator) sdk=xrsimulator; target=arm64-apple-xros26.0-simulator ;;

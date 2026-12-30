@@ -40,6 +40,19 @@ development. Build one variant of a given SDK at a time.
 ## macOS service
 
 The `native` target builds the standalone kernel service from source.
+On the main branch the deployment target defaults to macOS 27.0. Set
+`MACOSX_DEPLOYMENT_TARGET` explicitly to target a different version. Use a
+fresh build directory when changing targets. The 1.1.0 and 1.0.9 tags
+derive the minimum from the build Mac. For those two releases the Mac
+package includes the exact `macos.patch` for a 27.0 build.
+
+To use an unsigned package, verify its checksum before extracting it.
+Check the SHA-256 of `kotux` against `Kotux.json` and keep both files.
+Follow `BUILD.md` to reproduce the binary from the complete source archive.
+Sign a copy before running it on Apple silicon. For a local test, use
+`codesign --force --sign - ./kotux` on the copy. A host can supply its own
+identity and entitlements when embedding the service.
+
 A Mac application can launch `.build/native/kotux` as a separate process
 and use `.build/native/libKotuxClient.a` to communicate with it.
 See [embedding on macOS](embedding.md#macos) for the socket setup.

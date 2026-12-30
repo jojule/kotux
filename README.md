@@ -8,8 +8,8 @@ system call ABI.
 
 **Stable release · [Kotux 1.1.0](https://github.com/jojule/kotux/releases/tag/v1.1.0)** · Linux 6.18.68 · checkpoint format 8.
 The [complete source archive](https://github.com/jojule/kotux/releases/download/v1.1.0/kotux-1.1.0-source.tar.gz)
-includes Linux and iSH. Build the macOS service from source. The release
-also provides unsigned extensions for iPhone, iPad and the ARM64 iOS Simulator.
+includes Linux and iSH. See [Mac builds and unsigned packages](docs/building.md#macos-service)
+and [extensions for iPhone, iPad and the ARM64 iOS Simulator](docs/building.md#iphone-and-ipad-extensions).
 
 [Kotux 1.1.0](CHANGELOG.md) speeds up restores and port forwarding, reduces
 writes to storage and supports the large address reservations used by .NET.
@@ -39,7 +39,7 @@ You’ll need Xcode, Git, Python 3, LLVM 22 and GNU Make 4.
 ```sh
 git clone https://github.com/jojule/kotux.git
 cd kotux
-git switch --detach v1.0.3
+git switch --detach v1.1.0
 scripts/build.sh native
 scripts/test.sh
 ```
