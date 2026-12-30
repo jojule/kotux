@@ -120,6 +120,14 @@ static int clone_parts(struct part_file *from, const struct part_file *to) {
     part_close(from);
     return rc;
 }
+// Keep the file protection. With a stricter one, the guest would lose the file
+// while the device is locked. Do it first, as a later change moves the data.
+static int same_protection(int in, int out) {
+    const int protection = fcntl(in, F_GETPROTECTIONCLASS);
+    return fcntl(out, F_GETPROTECTIONCLASS) != protection &&
+        (fcntl(out, F_SETPROTECTIONCLASS, protection) || fcntl(out, F_GETPROTECTIONCLASS) != protection) ? -1 : 0;
+}
+
 // Write the pages out again, so that the copy shares no extents. Both sides can
 // have windows of a different size.
 static int copy_parts(struct part_file *from, struct part_file *to) {

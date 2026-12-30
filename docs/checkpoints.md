@@ -64,9 +64,10 @@ the guest is quiet and no other clone has followed for 20 seconds. The guest
 then overwrites its files in place again. This happens at most once a minute and
 only if at least 1 GiB stays free. It reads and writes all of guest RAM, so it
 never runs while the guest is busy. All files of a save bypass the page cache.
-In a busy guest they took up more of it than guest RAM. A restore whose
-base averages less than 128 KiB per extent writes new live files instead of
-clones.
+In a busy guest they took up more of it than guest RAM. A restore clones the
+base, in however many extents it is. Writing out new live files first took 3 to
+7 seconds per GiB on a phone. It happened again at each restore until a save
+wrote a new base, because only the live files were new.
 
 Nothing in the pause should wait for storage or for memory. Neither should a
 vCPU before it, because every program with a timer or other work on that vCPU
@@ -302,23 +303,62 @@ with the recorded hashes before it reuses an image, and then prints
 
 Every clone makes APFS move the blocks that the guest writes next. The image
 breaks into more pieces with each save and stays that way across boots. The
-block map grows with it, and APFS takes longer to copy it: about 0.2 s with 5000
-pieces and 2 s with 130000. An image with
-20000 pieces or more is therefore written out again when a machine starts, if
-free space is at least four times its size. Breaks at holes don't count, since a
-copy would keep them.
+block map grows with it, and APFS takes longer to copy it: about 0.1 s on a
+phone with 30000 pieces and 0.4 s with 116000. Checking such an image after a
+crash takes up to twice as long.
 
-A cold boot copies the disk, flushes the copy and renames it over the original.
-The copy gets the same file protection class. If that fails, the original stays.
-An interrupted copy is left as `repair.tmp`, and the next start deletes it.
-Each start writes the number of pieces to the console and, if a fragmented image
-stays as it is, the reason.
-A restore does this with the disk image of the snapshot before it checks it. If
-the check fails, it goes back to the original and checks that. The attribute
-`org.kotux.pieces` on the image notes the number of pieces, before each attempt
-and after a successful one. After that, or after three failures, the next
-attempt waits until the number has doubled. So fragmented free space, or a
-system that ends a slow start, can't cause a copy at every start.
+No start waits for a repair. An image with 20000 pieces or more is repaired
+while the guest is idle, in short rounds. Each writes for up to two seconds. With the
+copies of the block map it took up to three on a phone.
+
+1. A round follows an automatic save if the guest has done nothing for about ten
+   seconds and has not written to its disk since the save before. The thread
+   that made the save goes on with it, at low priority. It needs 2 GiB of free
+   space, and it doesn't begin during a call, under memory pressure, on a hot
+   device or in low power mode.
+2. It clones the image of that save to `repair.tmp` and counts how many pieces
+   begin in each block of 1 MiB. It takes the worst blocks, up to 512 in a round,
+   and leaves out blocks in fewer than four pieces. For each of them it frees the
+   block in the clone, writes it in one go, reads it back and compares it with the
+   digest in the saved state. Writing a block again without freeing it doesn't
+   help, because APFS keeps the borders of its pieces. At the end it clones
+   `repair.tmp` to `repair.new`. Each of the two has a block map of its own.
+3. After each block and each longer step it looks whether the guest runs, writes or
+   gets input, or whether a save, a suspend or a halt has been asked for. Then it
+   ends at once, and what it has done is deleted.
+4. The next cut exchanges `repair.tmp` with the live disk if the guest has not
+   written to that since the save. Both hold the same data then. The exchange is one
+   rename and one `dup2()`, so host threads and Linux go on with the same
+   descriptor. `repair.new` becomes the image of that save. So nobody has to wait
+   for a copy of a block map afterwards.
+5. If the guest has written, or if a round was of little use because free space is in
+   small pieces too, the next one waits for a minute, twice as long after each such
+   round in a row, and for an hour at most. After an error it waits for an hour.
+6. Rounds go on until the image is in fewer than 5000 pieces, or until few of its
+   pieces are in blocks that are worth it.
+
+The published images never change. The live disk only does in a cut, and only for a
+complete file with the same data. Before and after the exchange the service makes sure
+that the names stand for the files that the round has made. If the process ends in
+between, the next start uses the published save as always. Breaks at holes don't count as
+pieces, because a copy would keep them. Each round writes a line to the console.
+
+With automatic saves off there are no rounds. Such a guest wears its image out far more
+slowly, because each suspend makes only one clone.
+
+A round needs about 3 MB of memory. While it copies a block map or deletes the old live
+disk, APFS can hold up other flushes. On a Mac with an image in 110000 pieces, a small
+flushed write took 6 to 20 ms around an exchange and a suspend 70 to 175 ms, as without a
+repair.
+
+Deleting an image in many pieces can take a second, and nobody waits for that either.
+A suspend sets the oldest image aside as `repair.old` and deletes it once the client has
+been told. A restore renames the `previous.ext4` of the start before to `repair.tmp`, or to
+`repair.new` if an earlier process has left a file of that name. The first save while the
+guest is quiet deletes them, or the next suspend. After a minute, or once less than 8 GiB of
+space are free, a thread does it in any case, because the guest could need the space. A
+process that is killed during such a call keeps its locks until the call returns. The next
+start waits for them, for up to three seconds.
 
 ### Restoring block I/O state
 

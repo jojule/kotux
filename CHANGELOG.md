@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- Don't rewrite a fragmented disk image before a restore or a boot any more. On a
+  phone with 5.3 GiB on the disk that took almost 20 s. While the guest is idle, repair the
+  worst blocks instead, in rounds of two to three seconds and in a copy that takes the place
+  of the live disk if the guest has not written to it.
+- Don't copy a fragmented RAM base before a restore either. That took 3 to 7 s for 1 GiB,
+  and again at each restore until a save wrote a new base.
+- Report a suspend before the oldest disk image is deleted, and keep the disk image that the
+  start before has replaced until the guest is quiet, but for a minute at most. A restore used
+  to wait for that one. Deleting an image in many pieces takes up to a second.
+- Wait up to 3 s for a kernel that has been killed, not 0.75. While it clones or deletes a
+  file in many pieces it can't end, and a start right after that could fail with "Resource
+  temporarily unavailable".
+- Don't count holes as pieces of a disk image. Newer systems describe them like data, so a
+  sparse image could look fragmented.
 - Ask APFS for the next hole of a file once per stretch of data instead of once per
   megabyte. It looks at all pieces of the file on the way. With RAM in small pieces that took
   several times as long as reading it. Restores and the first save after a boot are faster.

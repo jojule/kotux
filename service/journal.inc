@@ -61,21 +61,6 @@ static int transfer_parts(struct part_file from, struct part_file to) {
     return from.part % to.part ? copy_parts(&from, &to) : clone_parts(&from, &to);
 }
 
-// Does a base consist of many small extents, on average below 128 KiB? A
-// clone would hand that to live RAM, where the guest then runs on it.
-static bool worn_slot(int slot, size_t size) {
-    struct part_file base = part_set(slot_set(slot), size, O_RDONLY);
-    const long limit = part_blocks(&base) / 256 + 1024;
-    long pieces = 0;
-    for (size_t at = 0; pieces < limit && at < size; at += base.part) {
-        int fd = part_fd(&base, at);
-        if (fd < 0) break;
-        pieces += file_pieces(fd, size, limit - pieces);
-    }
-    part_close(&base);
-    return pieces >= limit;
-}
-
 static bool room_for_copy(int slot, size_t size) {
     const struct part_file base = part_set(slot_set(slot), size, O_RDONLY);
     struct statfs fs;
