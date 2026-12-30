@@ -425,6 +425,7 @@ static int inject(const char *stage) {
 
 #include "repair.inc"
 #include "parts.inc"
+#include "clean.inc"
 
 // Only upgrade a cold 768 MiB Kotux image. Preserve the original before
 // Linux replays its journal and runs ext4 online resize. If interrupted,
@@ -609,6 +610,15 @@ static int verify_pair(int slot, struct record *r, bool check, struct cut *cut) 
     machine_progress = 0.1;
     if (cut && cut->tracked ? tracked_hash(cut, r) : file_hash(slot, r, true, check)) return -1;
     if (file_hash(slot, r, false, check)) return -1;
+    machine_progress = 0.9;
+    return 0;
+}
+
+// The saves need the digests of all RAM pages, so a restore always reads RAM.
+static int check_save(int slot, struct record *r, bool clean) {
+    if (!clean) return verify_pair(slot, r, true, NULL);
+    machine_progress = 0.1;
+    if (file_hash(slot, r, true, true)) return -1;
     machine_progress = 0.9;
     return 0;
 }
@@ -860,7 +870,11 @@ bad:
     return -1;
 }
 
-static int load(int slot, struct record **out, bool check_key) {
+// An archive operation checks everything. So does a start, unless it may trust the note
+// that the last suspend has left.
+enum { ARCHIVED, CHECKED, TRUSTED };
+static int load(int slot, struct record **out, int how) {
+    const bool check_key = how != ARCHIVED;
     char file[PATH_MAX];
     struct record *r;
     path(file, slot, "state");
@@ -869,8 +883,10 @@ static int load(int slot, struct record **out, bool check_key) {
     store.part = (size_t)r->part_mib * BLOCK;
     // An archive operation needs no client. Don't touch any file otherwise.
     if (check_key && !client_parts && store.part < ram_bytes(r)) { errno = EPROTONOSUPPORT; goto bad; }
+    const bool clean = how == TRUSTED && is_clean(slot, r->generation, r->disk_bytes);
+    if (clean) report("clean suspend, the disk image needs no check");
     struct part_file live = part_set("working", ram_bytes(r), O_RDWR);
-    if (replay(slot, r, &live, false) || verify_pair(slot, r, true, NULL)) goto bad;
+    if (replay(slot, r, &live, false) || check_save(slot, r, clean)) goto bad;
     store.shared = true;
     publish_hashes();
     *out = r;
@@ -967,9 +983,9 @@ static int prepare_files(const char *disk, const char *key) {
     }
     if (m.current) {
         int slot = m.current;
-        if (load(slot, &store.last, true)) {
+        if (load(slot, &store.last, TRUSTED)) {
             if (errno != EBADMSG && errno != ENOENT) return -1;
-            if (!m.fallback || load(m.fallback, &store.last, true)) return -1;
+            if (!m.fallback || load(m.fallback, &store.last, CHECKED)) return -1;
             slot = m.fallback;
             note("integrity failure, using previous", store.last->generation, 0);
         }
@@ -1081,7 +1097,9 @@ int machine_prepare(const char *disk, const char *key, bool *resume, long *delta
         globals(r, true);
         note("restoring", r->generation, 0);
     }
-    return tracker_start(r, r && *delta);
+    if (tracker_start(r, r && *delta)) return -1;
+    forget_clean(); // The guest goes on now.
+    return 0;
 }
 
 // Must the guest stop as soon as possible? Then nothing but a copy of the changed
@@ -1710,6 +1728,8 @@ int kotux_capture(void) {
         // The time to write out the save doesn't count, nor does a process that was
         // frozen meanwhile. Linux would take that for a CPU that has stalled.
         uint64_t then = start + kotux_clock_bias();
+        // Nobody can cancel the request any more, so the guest surely stops with this save.
+        if (!lastError) note_clean(store.slot, store.last->generation);
         delete_old();
         unlock_machine();
         atomic_store(&kotux_state, lastError ? 5 : 4);
@@ -1754,6 +1774,7 @@ int kotux_continue(void) {
         unlock_machine();
     }
     if (!error) {
+        forget_clean();
         atomic_store(&request, 0);
         atomic_store(&kotux_state, 1);
         pthread_cond_signal(&resumed);
@@ -1960,7 +1981,7 @@ static int offline(const char *disk, const char *dir, int operation) {
         if (rc) return -1;
     } else if (!slot) return fail(ENOENT);
     struct record *record;
-    if (load(slot, &record, false)) return -1;
+    if (load(slot, &record, ARCHIVED)) return -1;
     int rc = restore ? 0 : operation == KOTUX_CLONE ? fork_session(slot, dir, record)
                                                       : transfer(slot, dir, false, record);
     free(record);

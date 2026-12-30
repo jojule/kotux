@@ -22,6 +22,8 @@ cloning, durable synchronization, locking and atomic replacement.
    It reads all data of the disk image for that, in up to four threads. If
    several blocks are damaged, the error of the first one counts, as with a
    single thread. A save runs beside the guest and hashes the disk in one.
+   After a suspend that has finished, a restore
+   [leaves the disk image out](#after-a-finished-suspend).
 4. After a successful suspend, STATUS returns 4. A failed final checkpoint
    leaves state 5. Keep the instance alive for retry or continuation.
    The normal foreground path can cancel an unclaimed quiesce, also while the
@@ -143,6 +145,38 @@ more space until the backup is gone. `EXPORT` does so while the guest is
 suspended. An import clones `memory.ram` for each file and frees the rest of each
 clone, so it copies nothing. A start removes RAM files that no saved generation
 uses, but leaves the disks and states of unused slots in place.
+
+### After a finished suspend
+
+Reading and hashing the disk image takes most of the time of a restore. After a
+suspend that has finished it can't find anything that Kotux is responsible for:
+all files of the save were in storage before the marker named them, and nobody
+writes to them after that. So a suspend leaves a signed note in the file
+`clean`, and a restore that finds it doesn't read the image. It still reads and
+checks all of guest RAM, because the saves after it need the digests of all
+pages.
+
+- The note holds the slot, the generation and the signature of the saved state,
+  and the inode, size and modification time of its disk image. If any of that
+  differs, the restore checks everything. So it does for a copy of the machine
+  directory, after an import and after any write to the image.
+- It is written last, when the guest has stopped and nobody can cancel the suspend
+  any more. That also goes for a suspend that takes over a save for memory
+  pressure. Other saves, a failed suspend and one whose last directory sync
+  failed leave no note. A note that isn't in storage yet when the power fails is
+  lost, and the next restore checks everything.
+- The note is good for one start. It is deleted before the guest goes on, in a new
+  process or in the one that has suspended it. If that guest ends without another
+  suspend, or crashes at once, the next restore checks everything. A restore that
+  ends before the guest runs leaves the note in place.
+- A restore that has to go back to the save before always checks that one.
+- Backups, clones and imports check everything, whatever the note says.
+
+A restore that trusts the note finds no block that storage has damaged since the
+suspend. The guest then sees it as it would on any other disk. To have
+everything checked once, delete `clean` before the start.
+
+### Connections
 
 Outgoing TCP connections do not outlive the kernel process. After a restore
 in a new process, the next packet that the guest sends on an old connection

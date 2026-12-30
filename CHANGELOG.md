@@ -2,10 +2,16 @@
 
 ## Unreleased
 
-- Don't rewrite a fragmented disk image before a restore or a boot any more. On a
-  phone with 5.3 GiB on the disk that took almost 20 s. While the guest is idle, repair the
-  worst blocks instead, in rounds of two to three seconds and in a copy that takes the place
-  of the live disk if the guest has not written to it.
+- Restore a suspended machine without reading its disk image. After a suspend that has
+  finished, all files of the save are in storage and nobody writes to them any more. A
+  signed note says so, and it is good for one start. On a phone with 5.3 GiB on the disk, a
+  restore takes 1.0 instead of 4.7 s. After a crash, a failed save or any change to the
+  image, every block is still compared with its digest. See
+  [After a finished suspend](docs/checkpoints.md#after-a-finished-suspend).
+- Don't rewrite a fragmented disk image before a restore or a boot any more. That took
+  almost 20 s on the same phone. While the guest is idle, repair the worst blocks instead,
+  in rounds of two to three seconds and in a copy that takes the place of the live disk if
+  the guest has not written to it.
 - Don't copy a fragmented RAM base before a restore either. That took 3 to 7 s for 1 GiB,
   and again at each restore until a save wrote a new base.
 - Report a suspend before the oldest disk image is deleted, and keep the disk image that the
