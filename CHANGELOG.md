@@ -2,11 +2,13 @@
 
 ## Unreleased
 
-- Restore a suspended machine without reading its disk image. After a suspend that has
-  finished, all files of the save are in storage and nobody writes to them any more. A
-  signed note says so, and it is good for one start. On a phone with 5.3 GiB on the disk, a
-  restore takes 1.0 instead of 4.7 s. After a crash, a failed save or any change to the
-  image, every block is still compared with its digest. See
+- Restore a suspended machine without reading its RAM and its disk image. After a suspend
+  that has finished, all files of the save are in storage and nobody writes to them any
+  more. A signed note says so, and it is good for one start. The suspend also leaves the
+  digests of all pages and the clone of RAM that it makes in any case. On a phone with 1 GiB
+  of RAM and 5.3 GiB on the disk, a restore takes 0.1 instead of 4.7 s. After a crash or
+  a failed save, everything is still compared with its digest. So are the disk image and the
+  files with RAM if they have changed since the suspend. See
   [After a finished suspend](docs/checkpoints.md#after-a-finished-suspend).
 - Don't rewrite a fragmented disk image before a restore or a boot any more. That took
   almost 20 s on the same phone. While the guest is idle, repair the worst blocks instead,

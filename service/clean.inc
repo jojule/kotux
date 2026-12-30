@@ -1,26 +1,48 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// Included by checkpoint.c and tests/clean.c. A restore reads the whole disk image and
-// compares it with the digests in the saved state, which takes most of its time. After a
-// suspend that has finished there is nothing to find: all files of the save were in
-// storage before the marker named them, and nobody writes to them after that. So a
-// suspend leaves a signed note, and a restore that finds it doesn't read the image.
+// Included by checkpoint.c and tests/clean.c. A restore reads all of guest RAM and the whole
+// disk image and compares them with the digests in the saved state, which takes most of its
+// time. After a suspend that has finished there is nothing to find: all files of the save
+// were in storage before the marker named them, and nobody writes to them after that. So a
+// suspend leaves a signed note that says which files these are, and a restore that finds
+// them as they were doesn't read them.
 //
-// The note is good for one start. It goes away before the guest does, also if the process
+// The saves after a restore need the digests of all pages. So the suspend leaves these too.
+// They need no signature of their own, because the signed state holds the digest of them
+// all. And it leaves the clone of RAM that it makes in any case: the save itself can be a
+// base with a journal, which has to be applied page by page. The clone just takes the place
+// of live RAM.
+//
+// All of this is good for one start. It goes away before the guest does, also if the process
 // has survived the suspend. So a restore after a crash, or after a start that went wrong,
 // checks everything, and so does one that has to go back to the save before.
-#define CLEAN "clean"
-#define CLEAN_FORMAT 1
+#define CLEAN "clean" // the note, and the set of files with the clone of RAM
+#define CLEAN_DIGESTS "clean.digests"
+#define CLEAN_FORMAT 2
+enum ram_files { NO_RAM, SAVED_RAM, CLONED_RAM };
+enum { TRUST_DISK = 1, TRUST_RAM = 2 };
 struct clean {
-    uint64_t format, slot, generation;
-    Digest state;                 // the signature of the state, which covers the digests of the disk
-    uint64_t inode, bytes;        // The image is still the same file,
-    int64_t seconds, nanoseconds; // and nobody has written to it since.
+    uint64_t format, slot, generation, disk_bytes;
+    Digest state;          // the signature of the state, which covers the digests of disk and RAM
+    Digest disk;           // These are still the same files, and nobody has written to them since.
+    uint64_t kind, shared; // of RAM, and whether it shares extents with the newest base
+    Digest ram;
 };
-_Static_assert(sizeof(struct clean) == 88, "no padding, it is compared as a whole");
+_Static_assert(sizeof(struct clean) == 144, "no padding, it is compared as a whole");
 
-static int describe_save(int slot, uint64_t generation, struct clean *c) {
+static int identify(CC_SHA256_CTX *files, const char *file, uint64_t *bytes) {
+    struct stat st;
+    if (lstat(file, &st)) return -1;
+    if (!S_ISREG(st.st_mode)) return fail(EBADMSG);
+    const uint64_t id[] = {st.st_ino, st.st_size, st.st_mtimespec.tv_sec, st.st_mtimespec.tv_nsec};
+    CC_SHA256_Update(files, id, sizeof id);
+    if (bytes) *bytes = st.st_size;
+    return 0;
+}
+
+static int describe_disk(int slot, uint64_t generation, struct clean *c) {
     char file[PATH_MAX];
     struct stat st;
+    CC_SHA256_CTX files;
     *c = (struct clean){.format = CLEAN_FORMAT, .slot = slot, .generation = generation};
     path(file, slot, "state");
     int fd = open(file, O_RDONLY | O_NOFOLLOW);
@@ -28,50 +50,101 @@ static int describe_save(int slot, uint64_t generation, struct clean *c) {
     int rc = fstat(fd, &st) || st.st_size < (off_t)sizeof c->state ||
         full_io(fd, c->state, sizeof c->state, st.st_size - sizeof c->state, false) ? -1 : 0;
     close(fd);
+    CC_SHA256_Init(&files);
     path(file, slot, "ext4");
-    if (rc || lstat(file, &st) || !S_ISREG(st.st_mode)) return -1;
-    c->inode = st.st_ino;
-    c->bytes = st.st_size;
-    c->seconds = st.st_mtimespec.tv_sec;
-    c->nanoseconds = st.st_mtimespec.tv_nsec;
+    if (rc || identify(&files, file, &c->disk_bytes)) return -1;
+    CC_SHA256_Final(c->disk, &files);
     return 0;
 }
 
-static void forget_clean(void) {
+// The files that a restore uses: the clone, or the base and the journal of the save.
+static int describe_ram(int slot, size_t bytes, struct clean *c) {
+    const struct part_file set = part_set(c->kind == CLONED_RAM ? CLEAN : slot_set(slot), bytes, 0);
+    char file[PATH_MAX];
+    CC_SHA256_CTX files;
+    CC_SHA256_Init(&files);
+    for (unsigned k = 0; k < bytes / set.part; k++) {
+        part_name(file, &set, k);
+        if (identify(&files, file, NULL)) return -1;
+    }
+    path(file, slot, "journal");
+    if (c->kind == SAVED_RAM && identify(&files, file, NULL) && errno != ENOENT) return -1;
+    CC_SHA256_Final(c->ram, &files);
+    return 0;
+}
+
+// Call this before anybody writes to live RAM again. That shares its extents with the clone,
+// or was the clone. Once the clone is gone, APFS writes to them in place. If the power fails
+// before the note is gone from storage as well, the next start finds it again, with a clone
+// that looks as it did and holds other data. So nothing written later may reach storage first,
+// and the clone stays until then. If this fails, the guest must not go on.
+static bool barrier_owed;
+static int forget_clean(void) {
     const int error = errno;
     char file[PATH_MAX];
+    path(file, -1, ".");
+    int fd = open(file, O_RDONLY | O_DIRECTORY);
+    if (fd < 0) return -1;
     path(file, -1, CLEAN);
+    int rc = 0;
+    if (!unlink(file)) barrier_owed = true;
+    else if (errno != ENOENT) rc = -1;
+    if (!rc && barrier_owed) {
+        rc = fcntl(fd, F_BARRIERFSYNC) && fcntl(fd, F_FULLFSYNC) ? -1 : 0;
+        if (!rc) barrier_owed = false;
+    }
+    const int why = errno;
+    close(fd);
+    if (rc) return fail(why);
+    path(file, -1, CLEAN_DIGESTS);
     unlink(file);
+    (void)unlink_parts(CLEAN);
     errno = error;
+    return 0;
 }
 
 // Call this once a suspend is published. The guest waits for it, so don't wait for storage.
-// A note that a power failure has cut short has no valid signature, and one that is missing
-// only makes the next restore slower.
-static void note_clean(int slot, uint64_t generation) {
+// If a power failure has cut short the note or the digests, their signatures don't fit, and
+// if one is missing, the next restore is only slower.
+static void note_clean(int slot, uint64_t generation, size_t bytes, const Digest *digests, bool cloned, bool shared) {
     struct clean c;
     Digest tag;
-    char file[PATH_MAX];
-    forget_clean();
-    if (describe_save(slot, generation, &c)) return;
-    path(file, -1, CLEAN);
+    char note[PATH_MAX], file[PATH_MAX];
+    path(note, -1, CLEAN);
+    unlink(note);
+    if (describe_disk(slot, generation, &c)) goto forget;
+    c.kind = cloned ? CLONED_RAM : SAVED_RAM;
+    c.shared = shared;
+    path(file, -1, CLEAN_DIGESTS);
+    unlink(file);
     int fd = open(file, O_CREAT | O_WRONLY | O_EXCL | O_NOFOLLOW, 0600);
-    if (fd < 0) return;
+    const size_t size = bytes / PAGE * sizeof(Digest);
+    if (fd < 0 || full_io(fd, (void *)digests, size, 0, true) || describe_ram(slot, bytes, &c)) c.kind = NO_RAM;
+    if (fd >= 0) close(fd);
+    fd = open(note, O_CREAT | O_WRONLY | O_EXCL | O_NOFOLLOW, 0600);
+    if (fd < 0) goto forget;
     CCHmac(kCCHmacAlgSHA256, store.key, sizeof store.key, &c, sizeof c, tag);
     const bool ok = !full_io(fd, &c, sizeof c, 0, true) && !full_io(fd, tag, sizeof tag, sizeof c, true);
     close(fd);
-    if (!ok) forget_clean();
+    if (ok) return;
+forget:
+    (void)forget_clean();
 }
 
-// The caller has checked the signature of the state in this slot.
-static bool is_clean(int slot, uint64_t generation, uint64_t disk_bytes) {
+// What needn't a restore read? The caller has checked the signature of the state in this slot.
+static unsigned is_clean(int slot, uint64_t generation, uint64_t disk_bytes, size_t bytes, struct clean *noted) {
     const int error = errno;
-    struct clean noted, found;
+    struct clean found;
+    unsigned trust = 0;
     char file[PATH_MAX];
     path(file, -1, CLEAN);
-    const bool same = !read_file(file, &noted, sizeof noted, true) &&
-        !describe_save(slot, generation, &found) &&
-        !memcmp(&noted, &found, sizeof noted) && found.bytes == disk_bytes;
+    if (!read_file(file, noted, sizeof *noted, true) && !describe_disk(slot, generation, &found) &&
+        !memcmp(noted, &found, offsetof(struct clean, kind)) && found.disk_bytes == disk_bytes) {
+        trust = TRUST_DISK;
+        found.kind = noted->kind;
+        if (noted->kind != NO_RAM && !describe_ram(slot, bytes, &found) &&
+            !memcmp(noted->ram, found.ram, sizeof found.ram)) trust |= TRUST_RAM;
+    }
     errno = error;
-    return same;
+    return trust;
 }

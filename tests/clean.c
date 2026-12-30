@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// After a finished suspend, a restore may trust the disk image. Change the files and the
-// note in every way that has to end this trust, and let each step of writing it fail.
-// The argument is an empty folder.
+// After a finished suspend, a restore may trust the disk image and the files with guest RAM.
+// Change the files and the note in every way that has to end this trust, and let each step
+// of writing it fail. The argument is an empty folder.
 #include <CommonCrypto/CommonDigest.h>
 #include <CommonCrypto/CommonHMAC.h>
 #include <assert.h>
@@ -9,6 +9,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -18,8 +19,26 @@
 #include <sys/stat.h>
 
 // What checkpoint.c defines before it includes this
+#define PAGE 4096u
+enum { PART = 256 << 10, RAM = 3 * PART, DIGESTS = RAM / PAGE };
 typedef unsigned char Digest[CC_SHA256_DIGEST_LENGTH];
 static struct { unsigned char key[32]; } store;
+struct part_file { const char *set; size_t bytes, part; };
+static const char *slot_set(int slot) { return (const char *[]){"working", "1", "2", "3"}[slot]; }
+static struct part_file part_set(const char *set, size_t bytes, int flags) {
+    (void)flags;
+    return (struct part_file){set, bytes, PART};
+}
+static void part_name(char *out, const struct part_file *f, unsigned k) {
+    if (k) snprintf(out, PATH_MAX, "%s.%u.ram", f->set, k);
+    else snprintf(out, PATH_MAX, "%s.ram", f->set);
+}
+static int unlink_parts(const char *set) {
+    char file[PATH_MAX];
+    const struct part_file f = {set, RAM, PART};
+    for (unsigned k = 0; k < 8; k++) part_name(file, &f, k), unlink(file);
+    return 0;
+}
 static int fail(int error) { errno = error; return -1; }
 static void path(char *out, int slot, const char *file) {
     if (slot < 0) strcpy(out, file);
@@ -46,7 +65,17 @@ static int read_file(const char *name, void *p, size_t n, bool sign) {
     close(fd);
     return rc || memcmp(tag, actual, sizeof tag) ? fail(EBADMSG) : 0;
 }
+static bool no_barrier;
+static int barriers;
+static int test_fcntl(int fd, int command) {
+    assert(command == F_BARRIERFSYNC || command == F_FULLFSYNC);
+    if (no_barrier) return fail(EIO);
+    barriers++;
+    return fcntl(fd, command);
+}
+#define fcntl test_fcntl
 #include "clean.inc"
+#undef fcntl
 
 enum { SIZE = 3 << 20, STATE = 5000 };
 static unsigned char bytes[SIZE];
@@ -63,30 +92,50 @@ static void change(const char *name, off_t at, int bit) {
     byte ^= bit;
     assert(pwrite(fd, &byte, 1, at) == 1 && !close(fd));
 }
-// Neither question may change errno, because the caller may still have to report an error.
-static bool trusted(int slot, uint64_t generation) {
+static Digest digests[DIGESTS];
+// The question may not change errno, because the caller may still have to report an error.
+static unsigned trusted(int slot, uint64_t generation) {
+    struct clean noted;
     errno = ENOTTY;
-    const bool clean = is_clean(slot, generation, SIZE);
+    const unsigned trust = is_clean(slot, generation, SIZE, RAM, &noted);
     assert(errno == ENOTTY);
-    return clean;
+    return trust;
 }
+enum { ALL = TRUST_DISK | TRUST_RAM };
+static void create_parts(const char *set) {
+    char file[PATH_MAX];
+    const struct part_file f = {set, RAM, PART};
+    for (unsigned k = 0; k < RAM / PART; k++) part_name(file, &f, k), create(file, PART);
+}
+// Either the clone of RAM is there, or the save is a base, with a journal or without.
+static enum { CLONE, JOURNAL, BASE } kind = CLONE;
 static void suspend(void) {
     create("2.state", STATE);
     create("2.ext4", SIZE);
-    note_clean(2, 7);
-    assert(trusted(2, 7) && trusted(2, 7));
+    create_parts("2");
+    unlink("2.journal");
+    forget_clean();
+    if (kind != BASE) create("2.journal", 5000);
+    if (kind == CLONE) create_parts(CLEAN);
+    note_clean(2, 7, RAM, digests, kind == CLONE, kind == CLONE);
+    assert(trusted(2, 7) == ALL && trusted(2, 7) == ALL);
+}
+static bool forgotten(void) {
+    return access(CLEAN, F_OK) && access(CLEAN_DIGESTS, F_OK) && access("clean.ram", F_OK) && access("clean.2.ram", F_OK);
 }
 
 int main(int argc, char **argv) {
     assert(argc == 2 && !chdir(argv[1]));
     arc4random_buf(store.key, sizeof store.key);
+    arc4random_buf(digests, sizeof digests);
     create("1.state", STATE);
     create("1.ext4", SIZE);
     assert(!trusted(1, 7) && !trusted(2, 7));
 
     // It holds for this save only, and for this size.
     suspend();
-    assert(!trusted(2, 6) && !trusted(2, 8) && !trusted(1, 7) && !trusted(3, 7) && !is_clean(2, 7, SIZE + 1));
+    struct clean noted;
+    assert(!trusted(2, 6) && !trusted(2, 8) && !trusted(1, 7) && !trusted(3, 7) && !is_clean(2, 7, SIZE + 1, RAM, &noted));
     // Reading or cloning the image, and moving it back and forth, leaves it as it was.
     assert(!clonefile("2.ext4", "clone", 0) && !unlink("clone") && !rename("2.ext4", "x") && !rename("x", "2.ext4"));
     assert(trusted(2, 7));
@@ -109,6 +158,41 @@ int main(int argc, char **argv) {
     assert(!rename("2.ext4", "x") && !trusted(2, 7) && !symlink("x", "2.ext4") && !trusted(2, 7));
     assert(!unlink("2.ext4") && !rename("x", "2.ext4") && trusted(2, 7));
 
+    // The same for the files with RAM that a restore would use, but that leaves the trust in
+    // the disk. The digests don't count here, because the state has a digest of them.
+    for (kind = CLONE; kind <= BASE; kind++) {
+        const char *used = kind == CLONE ? "clean.1.ram" : "2.1.ram", *other = kind == CLONE ? "2.1.ram" : "1.ram";
+        suspend();
+        assert(is_clean(2, 7, SIZE, RAM, &noted) == ALL && noted.shared == (kind == CLONE));
+        assert(noted.kind == (kind == CLONE ? CLONED_RAM : SAVED_RAM));
+        assert(is_clean(2, 7, SIZE, RAM - PART, &noted) == TRUST_DISK);
+        change(used, 5000, 0);
+        assert(trusted(2, 7) == TRUST_DISK);
+        suspend();
+        if (kind == CLONE) change(other, 5000, 1);
+        assert(trusted(2, 7) == ALL);
+        assert(!clonefile(used, "copy", 0) && !rename("copy", used) && trusted(2, 7) == TRUST_DISK);
+        suspend();
+        assert(!unlink(used) && trusted(2, 7) == TRUST_DISK);
+        suspend();
+        create("2.journal", 5000);
+        assert(trusted(2, 7) == (kind == CLONE ? ALL : TRUST_DISK));
+        suspend();
+        assert((unlink("2.journal") != 0) == (kind == BASE) && trusted(2, 7) == (kind == JOURNAL ? TRUST_DISK : ALL));
+        suspend();
+        int fd = open(CLEAN_DIGESTS, O_RDONLY);
+        assert(fd >= 0 && read(fd, bytes, sizeof digests) == sizeof digests && !memcmp(bytes, digests, sizeof digests) && !close(fd));
+    }
+    // The clone is not complete.
+    kind = CLONE;
+    suspend();
+    assert(!unlink("clean.2.ram"));
+    note_clean(2, 7, RAM, digests, true, false);
+    assert(trusted(2, 7) == TRUST_DISK);
+    // One of an earlier suspend is still there.
+    note_clean(2, 7, RAM, digests, false, false);
+    assert(is_clean(2, 7, SIZE, RAM, &noted) == ALL && noted.kind == SAVED_RAM);
+
     // Another state, even with the same generation. The signature is at its end.
     change("2.state", STATE - 1, 1);
     assert(!trusted(2, 7));
@@ -121,7 +205,7 @@ int main(int argc, char **argv) {
         change(CLEAN, at, 1 << at % 8);
         assert(!trusted(2, 7));
         change(CLEAN, at, 1 << at % 8);
-        assert(trusted(2, 7));
+        assert(trusted(2, 7) == ALL);
     }
     assert(!truncate(CLEAN, sizeof(struct clean)) && !trusted(2, 7) && !truncate(CLEAN, 0) && !trusted(2, 7));
     suspend();
@@ -132,18 +216,31 @@ int main(int argc, char **argv) {
     suspend();
     errno = ENOTTY;
     forget_clean();
-    assert(!trusted(2, 7) && errno == ENOTTY);
-    forget_clean();
-    assert(errno == ENOTTY && access(CLEAN, F_OK));
+    assert(errno == ENOTTY && !trusted(2, 7) && forgotten());
+    errno = ENOTTY;
+    barriers = 0;
+    assert(!forget_clean() && errno == ENOTTY && !barriers);
+    // The deletion has to reach storage before the guest writes to RAM. Until it has, the clone
+    // stays, and another try doesn't pass either. If the note can't be deleted, nothing changes.
+    suspend();
+    no_barrier = true;
+    for (int n = 0; n < 2; n++) assert(forget_clean() == -1 && errno == EIO && access(CLEAN, F_OK) && !access("clean.ram", F_OK));
+    no_barrier = false;
+    barriers = 0;
+    assert(!forget_clean() && barriers == 1 && forgotten() && !forget_clean() && barriers == 1);
+    suspend();
+    assert(!unlink(CLEAN) && !mkdir(CLEAN, 0700) && forget_clean() == -1 && !access("clean.ram", F_OK) && !rmdir(CLEAN));
 
-    // An error leaves no note, and none of an earlier suspend.
-    for (int n = 0; n < 3; n++) {
+    // An error leaves nothing, also nothing of an earlier suspend. Without the digests, there is
+    // still the disk.
+    for (int n = 0; n < 4; n++) {
         suspend();
-        calls_until_error = n; // the signature of the state, the note, its own signature
-        note_clean(2, 7);
-        assert(calls_until_error == -1);
+        calls_until_error = n; // the signature of the state, the digests, the note, its own signature
+        note_clean(2, 7, RAM, digests, true, false);
+        assert(calls_until_error < 0);
         calls_until_error = INT_MAX;
-        assert(access(CLEAN, F_OK) && !trusted(2, 7));
+        if (n == 1) assert(trusted(2, 7) == TRUST_DISK);
+        else assert(!trusted(2, 7) && forgotten());
     }
     // It can't be read.
     for (int n = 0; n < 3; n++) {
@@ -151,19 +248,22 @@ int main(int argc, char **argv) {
         calls_until_error = n;
         assert(!trusted(2, 7));
         calls_until_error = INT_MAX;
-        assert(trusted(2, 7));
+        assert(trusted(2, 7) == ALL);
     }
     suspend();
     assert(!unlink("2.ext4"));
-    note_clean(2, 7);
-    assert(access(CLEAN, F_OK));
+    note_clean(2, 7, RAM, digests, true, false);
+    assert(forgotten());
     // Something else has this name.
     suspend();
     assert(!rename(CLEAN, "x") && !symlink("x", CLEAN) && !trusted(2, 7) && !unlink(CLEAN) && !mkdir(CLEAN, 0700));
-    note_clean(2, 7);
+    note_clean(2, 7, RAM, digests, true, false);
     assert(!trusted(2, 7) && !rmdir(CLEAN));
 
-    const char *left[] = {"x", "1.state", "1.ext4", "2.state", "2.ext4"};
+    const char *left[] = {"x", "1.state", "1.ext4", "2.state", "2.ext4", "2.journal"};
     for (unsigned i = 0; i < sizeof left / sizeof *left; i++) assert(!unlink(left[i]));
+    unlink_parts("2");
+    unlink_parts(CLEAN);
+    unlink(CLEAN_DIGESTS);
     puts("PASS note of a finished suspend");
 }

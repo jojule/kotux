@@ -23,7 +23,7 @@ cloning, durable synchronization, locking and atomic replacement.
    several blocks are damaged, the error of the first one counts, as with a
    single thread. A save runs beside the guest and hashes the disk in one.
    After a suspend that has finished, a restore
-   [leaves the disk image out](#after-a-finished-suspend).
+   [reads neither RAM nor the disk image](#after-a-finished-suspend).
 4. After a successful suspend, STATUS returns 4. A failed final checkpoint
    leaves state 5. Keep the instance alive for retry or continuation.
    The normal foreground path can cancel an unclaimed quiesce, also while the
@@ -148,33 +148,45 @@ uses, but leaves the disks and states of unused slots in place.
 
 ### After a finished suspend
 
-Reading and hashing the disk image takes most of the time of a restore. After a
-suspend that has finished it can't find anything that Kotux is responsible for:
-all files of the save were in storage before the marker named them, and nobody
-writes to them after that. So a suspend leaves a signed note in the file
-`clean`, and a restore that finds it doesn't read the image. It still reads and
-checks all of guest RAM, because the saves after it need the digests of all
-pages.
+Reading and hashing guest RAM and the disk image takes nearly all the time of a
+restore. After a suspend that has finished it can't find anything that Kotux is
+responsible for: all files of the save were in storage before the marker named them,
+and nobody writes to them after that. So a suspend leaves a signed note in the file
+`clean`, and a restore that finds it reads neither.
 
-- The note holds the slot, the generation and the signature of the saved state,
-  and the inode, size and modification time of its disk image. If any of that
-  differs, the restore checks everything. So it does for a copy of the machine
-  directory, after an import and after any write to the image.
-- It is written last, when the guest has stopped and nobody can cancel the suspend
+- The note holds the slot, the generation and the signature of the saved state. It
+  also holds two digests of the inode, size and modification time of files, one for the
+  disk image and one for the files with RAM that the restore is going to use. If the state
+  or the image differs, the restore checks everything. So it does for a copy of the machine
+  directory, after an import and after any write to the image. If only those files with RAM
+  differ, it reads RAM.
+- The saves after a restore need the digests of all pages. The suspend leaves its table
+  of them in `clean.digests`, 8 MiB for each GiB of RAM. The restore compares the table
+  with the digest of it in the signed state. If it doesn't fit, all of RAM is read.
+- A suspend flushes RAM and clones it in any case. If it then writes a journal, the clone
+  stays as `clean.ram`, `clean.1.ram` and so on. A restore gives these files the names of
+  live RAM, and needn't apply the journal page by page. If the suspend writes a new base,
+  the restore clones that as always.
+- The note is written last, when the guest has stopped and nobody can cancel the suspend
   any more. That also goes for a suspend that takes over a save for memory
   pressure. Other saves, a failed suspend and one whose last directory sync
-  failed leave no note. A note that isn't in storage yet when the power fails is
-  lost, and the next restore checks everything.
-- The note is good for one start. It is deleted before the guest goes on, in a new
-  process or in the one that has suspended it. If that guest ends without another
+  failed leave no note. The note and the table are not flushed. If the power fails
+  before they are in storage, the next restore reads what it can't trust.
+- All of this is good for one start. It is deleted before the guest goes on, in a new
+  process or in the one that has suspended it. A barrier makes sure that the note is gone
+  from storage before anything is written to RAM. Without it, a power failure could bring
+  back a note for a clone that has changed since. If that guest ends without another
   suspend, or crashes at once, the next restore checks everything. A restore that
-  ends before the guest runs leaves the note in place.
+  fails before it has the files with RAM and the disk ready leaves the note in place. If it
+  had begun to use the clone, the next one applies the journal and reads RAM.
 - A restore that has to go back to the save before always checks that one.
-- Backups, clones and imports check everything, whatever the note says.
+- The offline operations `KOTUX_BACKUP`, `KOTUX_CLONE` and `KOTUX_RESTORE` check
+  everything, whatever the note says. `EXPORT` copies the save of a suspended machine
+  without comparing it with its digests, so damage only shows at the import.
 
-A restore that trusts the note finds no block that storage has damaged since the
-suspend. The guest then sees it as it would on any other disk. To have
-everything checked once, delete `clean` before the start.
+A restore that trusts the note finds nothing that storage has damaged since the
+suspend, on the disk or in RAM. The guest then sees it as any other computer would. To
+have everything checked once, delete `clean` before the start.
 
 ### Connections
 
