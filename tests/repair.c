@@ -45,9 +45,16 @@ static int test_fcntl(int fd, int command, ...) {
     if (blind && command == F_LOG2PHYS_EXT) return errno = EPERM, -1;
     return fcntl(fd, command, argument);
 }
+static int searches; // for a hole, which take long
+static off_t test_lseek(int fd, off_t at, int whence) {
+    searches += whence == SEEK_HOLE;
+    return lseek(fd, at, whence);
+}
+#define lseek test_lseek
 #define fstatfs test_fstatfs
 #define fcntl test_fcntl
 #include "repair.inc"
+#undef lseek
 #undef fstatfs
 #undef fcntl
 
@@ -105,6 +112,21 @@ int main(int argc, char **argv) {
     assert(!fchmod(fd, 0640) && !ftruncate(fd, SIZE) && !full_io(fd, data, DATA, 0, true));
     assert(!fsetxattr(fd, "org.kotux.test", "mark", 4, 0, 0));
     assert(!fsync(fd) && !close(fd));
+
+    // Data and holes, asked for block by block. The system searches for a hole only once.
+    fd = opened("disk");
+    struct fpunchhole hole = {.fp_offset = 6 * BLOCK, .fp_length = 2 * BLOCK};
+    assert(!fcntl(fd, F_PUNCHHOLE, &hole) && !fsync(fd));
+    struct span next = {0};
+    searches = 0;
+    for (off_t at = 0; at < SIZE; at += PART) {
+        assert(!find_data(fd, at, &next));
+        const off_t start = lseek(fd, at, SEEK_DATA), end = start < 0 ? -1 : lseek(fd, start, SEEK_HOLE);
+        if (start < 0) assert(next.data == INT64_MAX && next.hole == INT64_MAX);
+        else assert(next.hole == end && (next.data == start || (next.data < at && start == at)));
+    }
+    assert(searches == 2 && !full_io(fd, data + hole.fp_offset, hole.fp_length, hole.fp_offset, true) && !fsync(fd));
+    close(fd);
 
     assert(repair_disk("disk", "copy") && access("copy", F_OK) && said("[kotux] disk image in ")); // not worn
     wear("disk");

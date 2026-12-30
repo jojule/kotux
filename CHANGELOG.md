@@ -1,5 +1,11 @@
 # Changes
 
+## Unreleased
+
+- Ask APFS for the next hole of a file once per stretch of data instead of once per
+  megabyte. It looks at all pieces of the file on the way. With RAM in small pieces that took
+  several times as long as reading it. Restores and the first save after a boot are faster.
+
 ## [1.1.0](https://github.com/jojule/kotux/releases/tag/v1.1.0) · 2026-12-28
 
 - Write far less to storage while the guest works. iPadOS and iOS keep a short list

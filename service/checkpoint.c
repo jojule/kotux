@@ -508,7 +508,8 @@ static void *hash_ranges(void *arg) {
     Digest zero;
     CC_SHA256(buf, PAGE, zero);
     const size_t bytes_total = ram_bytes(r);
-    unsigned dirty = 0, i = 0, stop = 0;
+    struct span next = {0};
+    unsigned dirty = 0, i = 0, stop = 0, part = UINT_MAX;
     while (!work->error) {
         if (i == stop) {
             i = atomic_fetch_add(&work->next, RANGE_PAGES);
@@ -518,13 +519,12 @@ static void *hash_ranges(void *arg) {
         // A range lies in one file. There is a hole on both sides of its window.
         off_t offset = (off_t)i * PAGE;
         int fd = part_fd(&files, offset);
-        off_t data = fd < 0 ? -1 : lseek(fd, offset, SEEK_DATA);
-        if (data < 0) {
-            if (fd >= 0 && errno == ENXIO) data = bytes_total;
-            else { work->error = errno; break; }
-        }
-        bool hole = data > offset;
-        off_t end = hole ? data : lseek(fd, offset, SEEK_HOLE);
+        if (files.index != part) next = (struct span){0};
+        part = files.index;
+        if (fd < 0 || find_data(fd, offset, &next)) { work->error = errno; break; }
+        bool hole = next.data > offset;
+        off_t end = hole ? next.data : next.hole;
+        if (end == INT64_MAX) end = bytes_total;
         if (end <= offset || (uint64_t)end > bytes_total || end % PAGE) { work->error = EIO; break; }
         size_t bytes = end - offset;
         if (bytes > BLOCK) bytes = BLOCK;

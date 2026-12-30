@@ -26,14 +26,28 @@ static int same_protection(int in, int out) {
         (fcntl(out, F_SETPROTECTIONCLASS, protection) || fcntl(out, F_GETPROTECTIONCLASS) != protection) ? -1 : 0;
 }
 
+// Where is the next data of a file, and where does it end? To find a hole, APFS looks at
+// each piece on the way, which can be all of them. For a file of 1 GiB in pieces of 16 KiB
+// that takes 7 ms, several times as long as reading the next megabyte. So keep the last
+// answer for all later positions that it covers, as long as nobody changes the file. If only
+// a hole is left, both are INT64_MAX.
+struct span { off_t data, hole; };
+static int find_data(int fd, off_t at, struct span *next) {
+    if (at < next->hole) return 0;
+    const off_t data = lseek(fd, at, SEEK_DATA);
+    if (data < 0 && errno != ENXIO) return -1;
+    const off_t hole = data < 0 ? INT64_MAX : lseek(fd, data, SEEK_HOLE);
+    if (hole < 0) return -1;
+    *next = (struct span){data < 0 ? INT64_MAX : data, hole};
+    return 0;
+}
+
 // Copy a range of a file through a buffer of BLOCK bytes. Holes stay holes.
-static int copy_range(int in, int out, void *buf, off_t at, off_t limit) {
+static int copy_range(int in, int out, void *buf, off_t at, off_t limit, struct span *next) {
     while (at < limit) {
-        at = lseek(in, at, SEEK_DATA);
-        if (at < 0) return errno == ENXIO ? 0 : -1;
-        off_t end = lseek(in, at, SEEK_HOLE);
-        if (end < 0) return -1;
-        for (end = MIN(end, limit); at < end;) {
+        if (find_data(in, at, next)) return -1;
+        at = MAX(at, next->data);
+        for (const off_t end = MIN(next->hole, limit); at < end;) {
             size_t n = end - at < BLOCK ? end - at : BLOCK;
             if (full_io(in, buf, n, at, false) || full_io(out, buf, n, at, true)) return -1;
             at += n;
@@ -47,6 +61,7 @@ static int copy_file(const char *from, const char *to, size_t size) {
     int in = exact(from, size, O_RDONLY), out = -1, rc = -1;
     if (in < 0) return -1;
     unsigned char *buf = malloc(BLOCK);
+    struct span next = {0};
     if (!buf || (unlink(to) && errno != ENOENT)) goto done;
     // The last writes before a crash may not be in storage yet. Never take them for
     // a hole.
@@ -55,7 +70,7 @@ static int copy_file(const char *from, const char *to, size_t size) {
     if (out < 0) goto done;
     if (same_protection(in, out) || ftruncate(out, size)) goto done;
     uncached(out);
-    rc = copy_range(in, out, buf, 0, size);
+    rc = copy_range(in, out, buf, 0, size, &next);
 done: {
     int error = errno;
     free(buf);

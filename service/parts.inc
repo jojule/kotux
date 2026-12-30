@@ -128,10 +128,11 @@ static int copy_parts(struct part_file *from, struct part_file *to) {
     const off_t step = MIN(from->part, to->part);
     for (off_t start = 0; !rc && start < (off_t)from->bytes; start += step) {
         int in = part_fd(from, start), out = part_fd(to, start);
+        struct span next = {0};
         // The last writes before a crash may not be in storage yet. Never take them for
         // a hole.
         if (in < 0 || out < 0 || fsync(in) || same_protection(in, out) ||
-            copy_range(in, out, buf, start, start + step)) rc = -1;
+            copy_range(in, out, buf, start, start + step, &next)) rc = -1;
     }
     int error = errno;
     free(buf);
