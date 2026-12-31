@@ -82,9 +82,12 @@ that after `mount --make-rslave`. Otherwise a shared copy takes the original mou
 along, as does `umount -l /`. Programs then find no protected files until Linux starts
 again. They still can't save any to the disk, because the guard stays.
 
-Memory can reach the disk through swap, so `swapon` fails with `EPERM` as long as
-something is protected. A host can allow it with `KOTUX_SAFE_SWAP`. A swap file from
-before can still have old contents.
+A program that has read a protected file has its contents in memory. Swap would write
+that memory to the disk, and so into each copy of the disk. That's why `swapon` fails
+with `EPERM` as long as something is protected, unless the host allows it with
+`KOTUX_SAFE_SWAP`. Without protected files, swap works as usual. Nothing erases a swap
+file from before. It can still contain what programs had read by then, until somebody
+deletes it and the disk uses its blocks again.
 
 This protects against programs that would save a login to the disk, not against those
 that are determined to get it. Whoever may read a file can also copy it. As anywhere
