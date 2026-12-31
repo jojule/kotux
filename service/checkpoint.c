@@ -92,6 +92,7 @@ static struct {
     bool unwritten;          // The guest had not written to its disk since the last save.
     bool cloned;             // The last suspend has kept its clone of RAM. See clean.inc.
     bool failed;             // the last save did, so don't build on the one before
+    bool changed;            // Somebody has changed that one while the machine was suspended.
     uint64_t rewrite;        // when a base may next be written out in full
     int sync_error; // from flushing files before the pause
     uint64_t last_cut, saved_cut, deadline;
@@ -814,14 +815,16 @@ static int commit(bool background) {
     if (write_file(file, r, r->bytes, true) || sync_dir(store.directory) ||
         inject("state")) goto retry;
     m.current = slot;
-    m.fallback = store.slot;
+    // The save before stays as the fallback, unless it is one that nobody can restore any more. Then
+    // the one before that stays, if there is one.
+    if (!store.changed || !m.fallback) m.fallback = store.slot;
     int published = marker(&m, true);
     if (published < 0) goto retry;
     publish_hashes();
     free(store.last);
     store.last = r;
     store.slot = slot;
-    store.force_full = store.failed = false;
+    store.force_full = store.failed = store.changed = false;
     store.shared = shared;
     store.written = r->bytes + batch.count * (size_t)PAGE;
     close_cut(&batch);
@@ -892,6 +895,8 @@ static int load(int slot, struct record **out, int how) {
     struct part_file live = part_set("working", ram_bytes(r), O_RDWR);
     if (trust & TRUST_RAM && (load_table(r) || (noted.kind == CLONED_RAM && move_parts(CLEAN, live.set, live.bytes))))
         trust = TRUST_DISK;
+    // Without the clone the restore reads the save itself and compares all of it.
+    store.changed = trust & TRUST_RAM && !(trust & TRUST_SAVE);
     if (trust) report("clean suspend, %s no check", trust & TRUST_RAM ? "RAM and disk need" : "the disk image needs");
     const bool cloned = trust & TRUST_RAM && noted.kind == CLONED_RAM;
     if ((!cloned && replay(slot, r, &live, false)) || check_save(slot, r, trust)) goto bad;
@@ -1007,7 +1012,10 @@ static int prepare_files(const char *disk, const char *key) {
     if (!store.last) unlink_copies();
     delete_old();
     store.rewrite = 0;
-    store.force_full = store.failed = false;
+    store.force_full = false;
+    // RAM is fine then, but its files in the save are not. The next save must not build on them.
+    store.failed = store.changed;
+    if (store.changed) report("the saved RAM has changed since the suspend, so the next save is a complete one");
     if (!store.last) {
         // Never truncate a file that a paused predecessor may still have mapped.
         if (choose_part()) return -1;

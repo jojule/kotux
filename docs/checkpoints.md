@@ -155,8 +155,9 @@ and nobody writes to them after that. So a suspend leaves a signed note in the f
 `clean`, and a restore that finds it reads neither.
 
 - The note holds the slot, the generation and the signature of the saved state. It
-  also holds two digests of the inode, size and modification time of files, one for the
-  disk image and one for the files with RAM that the restore is going to use. If the state
+  also holds three digests of the inode, size and modification time of files: one for the
+  disk image, one for the files with RAM that the restore is going to use, and one for the
+  base and the journal of the save. If the state
   or the image differs, the restore checks everything. So it does for a copy of the machine
   directory, after an import and after any write to the image. If only those files with RAM
   differ, it reads RAM.
@@ -167,6 +168,9 @@ and nobody writes to them after that. So a suspend leaves a signed note in the f
   stays as `clean.ram`, `clean.1.ram` and so on. A restore gives these files the names of
   live RAM, and needn't apply the journal page by page. If the suspend writes a new base,
   the restore clones that as always.
+- If the base or the journal has changed but the clone has not, the guest goes on with the
+  clone. The next save doesn't build on those files. It writes all of RAM and the whole disk
+  image anew, and the save before the changed one stays as its fallback.
 - The note is written last, when the guest has stopped and nobody can cancel the suspend
   any more. That also goes for a suspend that takes over a save for memory
   pressure. Other saves, a failed suspend and one whose last directory sync

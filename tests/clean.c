@@ -101,7 +101,7 @@ static unsigned trusted(int slot, uint64_t generation) {
     assert(errno == ENOTTY);
     return trust;
 }
-enum { ALL = TRUST_DISK | TRUST_RAM };
+enum { ALL = TRUST_DISK | TRUST_RAM | TRUST_SAVE, RESUME = TRUST_DISK | TRUST_RAM };
 static void create_parts(const char *set) {
     char file[PATH_MAX];
     const struct part_file f = {set, RAM, PART};
@@ -161,24 +161,39 @@ int main(int argc, char **argv) {
     // The same for the files with RAM that a restore would use, but that leaves the trust in
     // the disk. The digests don't count here, because the state has a digest of them.
     for (kind = CLONE; kind <= BASE; kind++) {
-        const char *used = kind == CLONE ? "clean.1.ram" : "2.1.ram", *other = kind == CLONE ? "2.1.ram" : "1.ram";
+        const char *used = kind == CLONE ? "clean.1.ram" : "2.1.ram";
+        create("1.ram", PART);
         suspend();
         assert(is_clean(2, 7, SIZE, RAM, &noted) == ALL && noted.shared == (kind == CLONE));
         assert(noted.kind == (kind == CLONE ? CLONED_RAM : SAVED_RAM));
         assert(is_clean(2, 7, SIZE, RAM - PART, &noted) == TRUST_DISK);
+        // Without the clone, the restore reads the save itself. With it, the save can be fine or not.
+        const unsigned no_ram = kind == CLONE ? TRUST_DISK | TRUST_SAVE : TRUST_DISK;
         change(used, 5000, 0);
-        assert(trusted(2, 7) == TRUST_DISK);
+        assert(trusted(2, 7) == no_ram);
         suspend();
-        if (kind == CLONE) change(other, 5000, 1);
-        assert(trusted(2, 7) == ALL);
-        assert(!clonefile(used, "copy", 0) && !rename("copy", used) && trusted(2, 7) == TRUST_DISK);
+        assert(!clonefile(used, "copy", 0) && !rename("copy", used) && trusted(2, 7) == no_ram);
         suspend();
-        assert(!unlink(used) && trusted(2, 7) == TRUST_DISK);
+        assert(!unlink(used) && trusted(2, 7) == no_ram);
+        // The clone is as it was, but the save is not: its base, its journal, or both. The guest can go
+        // on with the clone, and no save may build on these files.
+        const unsigned changed = kind == CLONE ? RESUME : TRUST_DISK;
+        for (int n = 0; n < 5; n++) {
+            suspend();
+            if (n == 0) change("2.1.ram", 5000, 1);
+            else if (n == 1) change("2.ram", 0, 0); // the same bytes again
+            else if (n == 2) assert(!clonefile("2.2.ram", "copy", 0) && !rename("copy", "2.2.ram"));
+            else if (n == 3) create("2.journal", 5000); // another one, or one that wasn't there
+            else if (kind != BASE) change("2.journal", 4999, 1);
+            else create("2.journal", 1);
+            assert(is_clean(2, 7, SIZE, RAM, &noted) == changed);
+        }
         suspend();
-        create("2.journal", 5000);
-        assert(trusted(2, 7) == (kind == CLONE ? ALL : TRUST_DISK));
+        assert((unlink("2.journal") != 0) == (kind == BASE) && trusted(2, 7) == (kind == BASE ? ALL : changed));
         suspend();
-        assert((unlink("2.journal") != 0) == (kind == BASE) && trusted(2, 7) == (kind == JOURNAL ? TRUST_DISK : ALL));
+        if (kind == CLONE) assert(!unlink("2.1.ram") && trusted(2, 7) == RESUME);
+        else change("1.ram", 5000, 1); // of another slot
+        assert(trusted(2, 7) == (kind == CLONE ? RESUME : ALL));
         suspend();
         int fd = open(CLEAN_DIGESTS, O_RDONLY);
         assert(fd >= 0 && read(fd, bytes, sizeof digests) == sizeof digests && !memcmp(bytes, digests, sizeof digests) && !close(fd));

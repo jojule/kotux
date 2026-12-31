@@ -17,17 +17,20 @@
 // checks everything, and so does one that has to go back to the save before.
 #define CLEAN "clean" // the note, and the set of files with the clone of RAM
 #define CLEAN_DIGESTS "clean.digests"
-#define CLEAN_FORMAT 2
+#define CLEAN_FORMAT 3
 enum ram_files { NO_RAM, SAVED_RAM, CLONED_RAM };
-enum { TRUST_DISK = 1, TRUST_RAM = 2 };
+// The clone can be as it was although the files of the save itself have changed. Then the guest can
+// go on with it, but no save may build on those files.
+enum { TRUST_DISK = 1, TRUST_RAM = 2, TRUST_SAVE = 4 };
 struct clean {
     uint64_t format, slot, generation, disk_bytes;
     Digest state;          // the signature of the state, which covers the digests of disk and RAM
     Digest disk;           // These are still the same files, and nobody has written to them since.
     uint64_t kind, shared; // of RAM, and whether it shares extents with the newest base
-    Digest ram;
+    Digest ram;  // the files that the restore uses
+    Digest save; // the base and the journal of the save, which the next one builds on
 };
-_Static_assert(sizeof(struct clean) == 144, "no padding, it is compared as a whole");
+_Static_assert(sizeof(struct clean) == 176, "no padding, it is compared as a whole");
 
 static int identify(CC_SHA256_CTX *files, const char *file, uint64_t *bytes) {
     struct stat st;
@@ -57,9 +60,9 @@ static int describe_disk(int slot, uint64_t generation, struct clean *c) {
     return 0;
 }
 
-// The files that a restore uses: the clone, or the base and the journal of the save.
-static int describe_ram(int slot, size_t bytes, struct clean *c) {
-    const struct part_file set = part_set(c->kind == CLONED_RAM ? CLEAN : slot_set(slot), bytes, 0);
+// All files with RAM in one of these sets. The journal belongs to the save.
+static int describe_set(const char *name, int journal, size_t bytes, Digest digest) {
+    const struct part_file set = part_set(name, bytes, 0);
     char file[PATH_MAX];
     CC_SHA256_CTX files;
     CC_SHA256_Init(&files);
@@ -67,9 +70,16 @@ static int describe_ram(int slot, size_t bytes, struct clean *c) {
         part_name(file, &set, k);
         if (identify(&files, file, NULL)) return -1;
     }
-    path(file, slot, "journal");
-    if (c->kind == SAVED_RAM && identify(&files, file, NULL) && errno != ENOENT) return -1;
-    CC_SHA256_Final(c->ram, &files);
+    path(file, journal, "journal");
+    if (journal && identify(&files, file, NULL) && errno != ENOENT) return -1;
+    CC_SHA256_Final(digest, &files);
+    return 0;
+}
+// A restore uses the clone, or the base and the journal of the save.
+static int describe_ram(int slot, size_t bytes, struct clean *c) {
+    if (describe_set(slot_set(slot), slot, bytes, c->save)) return -1;
+    if (c->kind == CLONED_RAM) return describe_set(CLEAN, 0, bytes, c->ram);
+    memcpy(c->ram, c->save, sizeof c->ram);
     return 0;
 }
 
@@ -141,9 +151,11 @@ static unsigned is_clean(int slot, uint64_t generation, uint64_t disk_bytes, siz
     if (!read_file(file, noted, sizeof *noted, true) && !describe_disk(slot, generation, &found) &&
         !memcmp(noted, &found, offsetof(struct clean, kind)) && found.disk_bytes == disk_bytes) {
         trust = TRUST_DISK;
-        found.kind = noted->kind;
-        if (noted->kind != NO_RAM && !describe_ram(slot, bytes, &found) &&
-            !memcmp(noted->ram, found.ram, sizeof found.ram)) trust |= TRUST_RAM;
+        const bool cloned = noted->kind == CLONED_RAM;
+        if (noted->kind != NO_RAM && !describe_set(slot_set(slot), slot, bytes, found.save) &&
+            !memcmp(noted->save, found.save, sizeof found.save)) trust |= TRUST_SAVE;
+        if (cloned ? !describe_set(CLEAN, 0, bytes, found.ram) && !memcmp(noted->ram, found.ram, sizeof found.ram)
+                   : trust & TRUST_SAVE) trust |= TRUST_RAM;
     }
     errno = error;
     return trust;
