@@ -1457,7 +1457,6 @@ static void *save_worker(void *arg) {
     struct round round;
     const bool idle = job.background && !error && !job.operation && store.idle >= 8 &&
         store.unwritten && plan_round(&round);
-    if (idle) repair.working = true;
     const bool quiet = store.idle > 4;
     if (job.background) {
         if (!released) unfreeze(); // failure before capture finished
@@ -1477,15 +1476,8 @@ static void *save_worker(void *arg) {
     // guest can wait for the deletion of a large file, and so can a save. So do that now only
     // while it is quiet, or if the save may have failed for lack of space. For a busy guest it
     // happens within a minute, or at once if less than 8 GiB are free.
-    if (idle) {
-        make_round(&round);
-        while (kotux_state == 3 && !repair.ending) usleep(10000);
-        if (!repair.ending) { // Otherwise end_repair() deletes it, and the counters of the guest go away.
-            if (guest_idle()) delete_copy();
-            else delete_soon();
-        }
-        repair.working = false;
-    } else if (!job.background) delete_copy_later();
+    if (idle) run_round(&round);
+    else if (!job.background) delete_copy_later();
     else if (quiet || error) delete_copy();
     else delete_soon();
     return NULL;

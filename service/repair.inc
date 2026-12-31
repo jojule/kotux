@@ -114,7 +114,8 @@ static struct {
     atomic_bool stop;
     atomic_bool settled; // Nothing is worn, and the guest has not written since.
     atomic_bool waiting; // A thread will delete what is left over.
-    atomic_bool working; // The thread of a round has not ended yet. It asks whether the guest is idle.
+    atomic_bool working; // The thread of a round has not ended yet. It asks whether the guest is idle,
+                         // also after the state is no longer BUSY. There is only one at a time.
     atomic_bool ending;  // The guest has stopped for good.
     uint64_t generation; // of the save that the copy was made from
     ino_t copy, image;   // the files that the round has made
@@ -151,7 +152,8 @@ static void end_plan(struct round *r) {
 // Call this after an automatic save, before another one can begin or the guest can end.
 static bool plan_round(struct round *r) {
     int state = repair.state;
-    if ((state != NO_COPY && state != LEFT_OVER) || repair.settled || RAW_NOW() < repair.next || !guest_idle()) return false;
+    if (repair.working || (state != NO_COPY && state != LEFT_OVER) || repair.settled || RAW_NOW() < repair.next ||
+        !guest_idle()) return false;
     char image[PATH_MAX];
     path(image, store.slot, "ext4");
     *r = (struct round){.blocks = store.last->disk_bytes / BLOCK, .generation = store.last->generation, .from = -1};
@@ -161,7 +163,7 @@ static bool plan_round(struct round *r) {
         r->from = exact(image, store.last->disk_bytes, O_RDONLY);
     }
     repair.stop = false;
-    if (r->from >= 0 && atomic_compare_exchange_strong(&repair.state, &state, BUSY)) return true;
+    if (r->from >= 0 && atomic_compare_exchange_strong(&repair.state, &state, BUSY)) return repair.working = true;
     end_plan(r);
     return false;
 }
@@ -428,6 +430,17 @@ static void set_previous_aside(void) {
     }
     repair.state = LEFT_OVER;
     delete_soon();
+}
+
+// The thread of a save goes on with this when nobody waits for it any more, if plan_round() has said so.
+static void run_round(struct round *r) {
+    make_round(r);
+    while (kotux_state == 3 && !repair.ending) usleep(10000);
+    if (!repair.ending) { // Otherwise end_repair() deletes it, and the counters of the guest go away.
+        if (guest_idle()) delete_copy();
+        else delete_soon();
+    }
+    repair.working = false;
 }
 
 // The guest has stopped for good, and no save runs any more.

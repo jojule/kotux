@@ -97,6 +97,7 @@ static atomic_int asked;
 static uint64_t pace = SECOND / 1000; // The repair asks once per block, which takes this long.
 static int cut_after = INT_MAX;
 static bool guest_idle(void);
+static atomic_int kotux_state = 1; // 3 is a cut
 static bool in_round(void);
 static uint64_t slow_write; // Each block that a round writes takes so long.
 static void repair_stop(void);
@@ -280,6 +281,11 @@ static const char *image(void) {
     path(name, store.slot, "ext4");
     return name;
 }
+// Without what its thread does after that
+static void only_round(struct round *r) {
+    make_round(r);
+    repair.working = false;
+}
 // What the thread of an automatic save does. Never touch the live disk or the saved image.
 static bool left_over; // what the round has left before the deletion
 static bool round_after_save(void) {
@@ -290,7 +296,7 @@ static bool round_after_save(void) {
     left_over = false;
     if (!plan_round(&r)) return false;
     assert(repair.state == BUSY);
-    make_round(&r);
+    only_round(&r);
     assert(repair.state == COPIED || repair.state == NO_COPY || repair.state == LEFT_OVER);
     if (repair.state == COPIED) assert(inode(COPY) == repair.copy && inode(COPY_IMAGE) == repair.image);
     if (repair.state == NO_COPY) assert(!exists(COPY) && !exists(COPY_IMAGE));
@@ -303,7 +309,7 @@ static bool round_after_save(void) {
     return true;
 }
 static void *round_thread(void *round) {
-    make_round(round);
+    run_round(round);
     return NULL;
 }
 static void next_hour(void) { skipped += 3601 * SECOND; }
@@ -415,7 +421,7 @@ int main(int argc, char **argv) {
         struct round r;
         asked = 0;
         assert(plan_round(&r));
-        make_round(&r);
+        only_round(&r);
         assert(repair.state == LEFT_OVER && said("wrote 32 MiB, free space is in small pieces too, not used"));
         delete_copy();
         assert(!plan_round(&r));
@@ -667,6 +673,7 @@ int main(int argc, char **argv) {
             if (repair.state == BUSY) {
                 end_plan(&r);
                 repair.state = NO_COPY;
+                repair.working = false;
             } else next_hour();
             check("disk");
             save();
@@ -757,6 +764,35 @@ int main(int argc, char **argv) {
     assert(round_after_save() && repair.state == COPIED);
     end_repair();
     assert(repair.state == NO_COPY && !exists(COPY) && !lost);
+    // The next save stops a round while it looks at the image. The thread of that round then waits for the
+    // cut and asks for the guest once more. Until it has ended, that save may not begin another round. They
+    // would share the flag that the end of the guest waits for.
+    for (int i = 0; i < 2; i++) {
+        struct round first, second;
+        pthread_t thread;
+        asked = 0;
+        assert(plan_round(&first));
+        repair.stop = true;
+        kotux_state = 3;
+        assert(!pthread_create(&thread, NULL, round_thread, &first));
+        while (repair.state == BUSY) usleep(1000);
+        usleep(30000);
+        assert(repair.state == NO_COPY && repair.working && !plan_round(&second) && repair.working);
+        if (i) end_repair();
+        else kotux_state = 1;
+        const int last = asked;
+        assert(!i || !repair.working);
+        pthread_join(thread, NULL);
+        assert(!repair.working && repair.state == NO_COPY && (!i || asked == last));
+        kotux_state = 1;
+        // Only that thread was in the way.
+        assert(plan_round(&second));
+        run_round(&second);
+        assert(!repair.working && ftruncate(kotux_output_fd, 0) == 0);
+        if (repair.state == COPIED) assert(!use_copy(false));
+        delete_copy();
+        next_hour();
+    }
     for (int i = 0; i < 8; i++) {
         struct round r;
         pthread_t thread;
