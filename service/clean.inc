@@ -76,8 +76,7 @@ static int describe_set(const char *name, int journal, size_t bytes, Digest dige
     return 0;
 }
 // A restore uses the clone, or the base and the journal of the save.
-static int describe_ram(int slot, size_t bytes, struct clean *c) {
-    if (describe_set(slot_set(slot), slot, bytes, c->save)) return -1;
+static int describe_ram(size_t bytes, struct clean *c) {
     if (c->kind == CLONED_RAM) return describe_set(CLEAN, 0, bytes, c->ram);
     memcpy(c->ram, c->save, sizeof c->ram);
     return 0;
@@ -113,6 +112,10 @@ static int forget_clean(void) {
     return 0;
 }
 
+// The save of the last suspend, for the process that goes on with the machine. It doesn't rely on the
+// note, which can be incomplete, and which the first try to go on deletes.
+static struct clean suspended;
+
 // Call this once a suspend is published. The guest waits for it, so don't wait for storage.
 // If a power failure has cut short the note or the digests, their signatures don't fit, and
 // if one is missing, the next restore is only slower.
@@ -122,14 +125,18 @@ static void note_clean(int slot, uint64_t generation, size_t bytes, const Digest
     char note[PATH_MAX], file[PATH_MAX];
     path(note, -1, CLEAN);
     unlink(note);
+    suspended = (struct clean){0};
     if (describe_disk(slot, generation, &c)) goto forget;
+    const bool described = !describe_set(slot_set(slot), slot, bytes, c.save);
+    if (described) suspended = c;
     c.kind = cloned ? CLONED_RAM : SAVED_RAM;
     c.shared = shared;
     path(file, -1, CLEAN_DIGESTS);
     unlink(file);
     int fd = open(file, O_CREAT | O_WRONLY | O_EXCL | O_NOFOLLOW, 0600);
     const size_t size = bytes / PAGE * sizeof(Digest);
-    if (fd < 0 || full_io(fd, (void *)digests, size, 0, true) || describe_ram(slot, bytes, &c)) c.kind = NO_RAM;
+    if (fd < 0 || full_io(fd, (void *)digests, size, 0, true) ||
+        !described || describe_ram(bytes, &c)) c.kind = NO_RAM;
     if (fd >= 0) close(fd);
     fd = open(note, O_CREAT | O_WRONLY | O_EXCL | O_NOFOLLOW, 0600);
     if (fd < 0) goto forget;
@@ -160,9 +167,13 @@ static unsigned is_clean(int slot, uint64_t generation, uint64_t disk_bytes, siz
     errno = error;
     return trust;
 }
-// Have the files of a save changed since the suspend that is over now? Without a note nobody can say.
-static bool save_changed(int slot, uint64_t generation, uint64_t disk_bytes, size_t bytes) {
-    struct clean noted = {.kind = NO_RAM};
-    const unsigned trust = is_clean(slot, generation, disk_bytes, bytes, &noted);
-    return noted.kind != NO_RAM && (~trust & (TRUST_DISK | TRUST_SAVE));
+// Have the files of the save changed since this process has suspended the machine?
+static bool save_changed(size_t bytes) {
+    const int error = errno, slot = suspended.slot;
+    struct clean found;
+    const bool same = !suspended.format ||
+        (!describe_disk(slot, suspended.generation, &found) && !describe_set(slot_set(slot), slot, bytes, found.save) &&
+         !memcmp(&found, &suspended, offsetof(struct clean, kind)) && !memcmp(found.save, suspended.save, sizeof found.save));
+    errno = error;
+    return !same;
 }

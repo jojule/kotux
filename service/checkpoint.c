@@ -1804,8 +1804,7 @@ int kotux_continue(void) {
 #endif
     pthread_mutex_lock(&sleeping);
     int error = (kotux_state == 4 || kotux_state == 5) ? relock_machine() : EINVAL;
-    if (!error && kotux_state == 4 && store.last &&
-        save_changed(store.slot, store.last->generation, store.disk_bytes, kotux_ram_bytes())) distrust_save();
+    if (!error && kotux_state == 4 && save_changed(kotux_ram_bytes())) distrust_save();
     if (!error && (forget_clean() || kotux_open_network())) {
         error = errno;
         unlock_machine();
