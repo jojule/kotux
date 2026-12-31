@@ -6,13 +6,13 @@ The host application supplies a root filesystem and a virtual CPU (vCPU)
 that executes ARM64 guest programs. Those programs use the Linux ARM64
 system call ABI.
 
-**Stable release · [Kotux 1.1.0](https://github.com/jojule/kotux/releases/tag/v1.1.0)** · Linux 6.18.68 · checkpoint format 8.
-The [complete source archive](https://github.com/jojule/kotux/releases/download/v1.1.0/kotux-1.1.0-source.tar.gz)
+**Stable release · [Kotux 1.1.1](https://github.com/jojule/kotux/releases/tag/v1.1.1)** · Linux 6.18.68 · checkpoint format 8.
+The [complete source archive](https://github.com/jojule/kotux/releases/download/v1.1.1/kotux-1.1.1-source.tar.gz)
 includes Linux and iSH. See [Mac builds and unsigned packages](docs/building.md#macos-service)
 and [extensions for iPhone, iPad and the ARM64 iOS Simulator](docs/building.md#iphone-and-ipad-extensions).
 
-[Kotux 1.1.0](CHANGELOG.md) speeds up restores and port forwarding, reduces
-writes to storage and supports the large address reservations used by .NET.
+[Kotux 1.1.1](CHANGELOG.md) resumes a cleanly suspended machine without
+rereading all of RAM and disk. It defragments the disk while Linux is idle.
 To upgrade a suspended machine, resume it with the exact kernel that saved it,
 save your work and shut down. Start the halted disk with the new kernel.
 
@@ -39,7 +39,7 @@ You’ll need Xcode, Git, Python 3, LLVM 22 and GNU Make 4.
 ```sh
 git clone https://github.com/jojule/kotux.git
 cd kotux
-git switch --detach v1.1.0
+git switch --detach v1.1.1
 scripts/build.sh native
 scripts/test.sh
 ```

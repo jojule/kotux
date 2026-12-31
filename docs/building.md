@@ -8,7 +8,7 @@ DEVELOPER_DIR when multiple installations are present.
 ```sh
 git clone https://github.com/jojule/kotux.git
 cd kotux
-git switch --detach v1.1.0
+git switch --detach v1.1.1
 export LLVM_BIN=/opt/homebrew/opt/llvm/bin
 export GMAKE=gmake
 export JOBS=8
@@ -40,7 +40,7 @@ development. Build one variant of a given SDK at a time.
 ## macOS service
 
 The `native` target builds the standalone kernel service from source.
-On the main branch the deployment target defaults to macOS 27.0. Set
+From 1.1.1 the deployment target defaults to macOS 27.0. Set
 `MACOSX_DEPLOYMENT_TARGET` explicitly to target a different version. Use a
 fresh build directory when changing targets. The 1.1.0 and 1.0.9 tags
 derive the minimum from the build Mac. For those two releases the Mac

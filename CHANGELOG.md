@@ -1,6 +1,6 @@
 # Changes
 
-## Unreleased
+## [1.1.1](https://github.com/jojule/kotux/releases/tag/v1.1.1) · 2026-12-31
 
 - Restore a suspended machine without reading its RAM and its disk image. After a suspend
   that has finished, all files of the save are in storage and nobody writes to them any
