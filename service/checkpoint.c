@@ -1452,6 +1452,7 @@ static void *save_worker(void *arg) {
     pthread_mutex_lock(&transaction);
     int error = commit(job.background) ? errno : 0;
     if (error && pack.size) pack_reset(false); // it can fail before it used the copy
+    if (error) drop_copy();
     uint64_t finish = RAW_NOW();
     if (!job.background && !error) reclaim();
     uint64_t cut = job.background && released ? release_time : finish;
@@ -1488,14 +1489,17 @@ static void *save_worker(void *arg) {
         pthread_mutex_unlock(&staging);
     }
     // Nobody waits for this thread any more, unless it has made a suspend. A flush of the
-    // guest can wait for the deletion of a large file, and so can a save. So only do that
-    // while it is quiet, or if the save may have failed for lack of space.
+    // guest can wait for the deletion of a large file, and so can a save. So do that now only
+    // while it is quiet, or if the save may have failed for lack of space. For a busy guest it
+    // happens within a minute, or at once if less than 8 GiB are free.
     if (idle) {
         make_round(&round);
         while (kotux_state == 3) usleep(10000);
         if (guest_idle()) delete_copy();
+        else delete_soon();
     } else if (!job.background) delete_copy_later();
     else if (quiet || error) delete_copy();
+    else delete_soon();
     return NULL;
 }
 void machine_started(void) {
@@ -1660,7 +1664,8 @@ static int give_up(uint64_t wait) {
 // Return 1 to go on, 0 to give up, or -1 to call again in a moment.
 int kotux_after_sync(void) {
     last_poll = RAW_NOW(); // Linux still runs
-    if (disk_state & (READ_ONLY | CLOSED)) return -1; // The pause would wait for that copy.
+    // The pause would wait for that copy, or for the deletion of a file in many pieces.
+    if (disk_state & (READ_ONLY | CLOSED) || (repair.state == BUSY && !urgent())) return -1;
     const int state = check_preparation();
     if (state == RUNNING) return -1;
     if (state == READY) {
@@ -1757,6 +1762,7 @@ int kotux_capture(void) {
         note(lastError ? "save failed, retaining" : "saved", committed, lastError);
     bool pause = operation == QUIESCE || (operation == SUSPEND && !lastError);
     if (!pause || lastError) (void)forget_clean(); // The clone of RAM is of no use, and there is no note.
+    if (!pause) delete_old(); // A save for memory pressure has set an image aside, too.
     if (pause) {
         pthread_mutex_lock(&sleeping);
         if (!lastError && !store.last->frames && !store.force_full)

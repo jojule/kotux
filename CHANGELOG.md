@@ -6,7 +6,7 @@
   that has finished, all files of the save are in storage and nobody writes to them any
   more. A signed note says so, and it is good for one start. The suspend also leaves the
   digests of all pages and the clone of RAM that it makes in any case. On a phone with 1 GiB
-  of RAM and 5.3 GiB on the disk, a restore takes 0.1 instead of 4.7 s. After a crash or
+  of RAM and 5.3 GiB on the disk, a restore takes 0.1 instead of 4.3 s. After a crash or
   a failed save, everything is still compared with its digest. So are the disk image and the
   files with RAM if they have changed since the suspend. See
   [After a finished suspend](docs/checkpoints.md#after-a-finished-suspend).

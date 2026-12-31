@@ -110,6 +110,7 @@ static struct {
     atomic_int state;    // While it is BUSY, the rest belongs to one thread.
     atomic_bool stop;
     atomic_bool settled; // Nothing is worn, and the guest has not written since.
+    atomic_bool waiting; // A thread will delete what is left over.
     uint64_t generation; // of the save that the copy was made from
     ino_t copy, image;   // the files that the round has made
     bool begun;          // An earlier round has left worn blocks.
@@ -351,12 +352,10 @@ static void delete_copy_later(void) {
     if (repair.state == LEFT_OVER && !pthread_create(&thread, NULL, delete_thread, NULL)) pthread_detach(thread);
 }
 
-// A restore keeps the live disk that it replaces for file recovery, until the next one. After
-// a complete repair the old one shares little with the saves, and deleting it keeps storage
-// busy for a second. So a restore only renames it, as if a round had left it, unless a process
-// that has ended early has left files with both names. The first save while the guest is quiet
-// deletes them all. But a guest may never be quiet, or have no automatic saves, and it may need
-// the space. So don't keep them for more than a minute, or once space gets short.
+// The first save while the guest is quiet deletes what is left over. But a guest may never be
+// quiet, or have no automatic saves, and it may need the space: the file holds on to every
+// block that the guest has overwritten since. So don't keep it for more than a minute, or
+// once space gets short.
 static bool has_room(void) {
     struct statfs fs;
     return !statfs(store.disk, &fs) && (uint64_t)fs.f_bavail * fs.f_bsize >= 16ULL * ROUND_BLOCKS * BLOCK;
@@ -366,20 +365,44 @@ static void *delete_in_time(void *unused) {
     pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
     const uint64_t limit = RAW_NOW() + 60 * SECOND;
     while (repair.state == LEFT_OVER && RAW_NOW() < limit && has_room()) usleep(100000);
+    repair.waiting = false; // before this looks again, so that no file is missed
     delete_copy();
     return NULL;
 }
+static void delete_soon(void) {
+    pthread_t thread;
+    if (repair.state != LEFT_OVER) return;
+    if (has_room()) {
+        if (atomic_exchange(&repair.waiting, true)) return; // One thread is enough.
+        if (!pthread_create(&thread, NULL, delete_in_time, NULL)) {
+            pthread_detach(thread);
+            return;
+        }
+        repair.waiting = false;
+    }
+    delete_copy();
+}
+
+// A save has failed, perhaps for lack of space. Then a copy that waits for its exchange is in
+// the way of the next one.
+static void drop_copy(void) {
+    int state = COPIED;
+    atomic_compare_exchange_strong(&repair.state, &state, LEFT_OVER);
+}
+
+// A restore keeps the live disk that it replaces for file recovery, until the next one. After
+// a complete repair the old one shares little with the saves, and deleting it keeps storage
+// busy for a second. So a restore only renames it, as if a round had left it, unless a process
+// that has ended early has left files with both names.
 static void set_previous_aside(void) {
     char file[PATH_MAX], copy[PATH_MAX];
-    pthread_t thread;
     path(file, -1, PREVIOUS);
     for (int i = 0, rc = -1; i < 2 && rc; i++) {
         path(copy, -1, copies[i]);
         rc = renamex_np(file, copy, RENAME_EXCL);
     }
     repair.state = LEFT_OVER;
-    if (has_room() && !pthread_create(&thread, NULL, delete_in_time, NULL)) pthread_detach(thread);
-    else delete_copy();
+    delete_soon();
 }
 
 // The guest has stopped for good, and no save runs any more.

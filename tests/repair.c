@@ -244,17 +244,21 @@ static const char *image(void) {
     return name;
 }
 // What the thread of an automatic save does. Never touch the live disk or the saved image.
+static bool left_over; // what the round has left before the deletion
 static bool round_after_save(void) {
     struct round r;
     asked = 0;
     const ino_t live = inode("disk"), slot = inode(image());
     const long before = pieces("disk"), kept = pieces(image());
+    left_over = false;
     if (!plan_round(&r)) return false;
     assert(repair.state == BUSY);
     make_round(&r);
     assert(repair.state == COPIED || repair.state == NO_COPY || repair.state == LEFT_OVER);
     if (repair.state == COPIED) assert(inode(COPY) == repair.copy && inode(COPY_IMAGE) == repair.image);
-    delete_copy(); // what is of no use
+    if (repair.state == NO_COPY) assert(!exists(COPY) && !exists(COPY_IMAGE));
+    left_over = repair.state == LEFT_OVER && exists(COPY);
+    delete_copy(); // what is of no use, as the first quiet save does
     assert(exists(COPY) == (repair.state == COPIED) && exists(COPY_IMAGE) == exists(COPY) && !exists(OLD));
     assert(live == inode("disk") && slot == inode(image()) && before == pieces("disk") && kept == pieces(image()));
     check("disk");
@@ -402,13 +406,15 @@ int main(int argc, char **argv) {
     pace = SECOND / 1000;
     save();
 
-    // A round ends when the guest wants something, and leaves nothing for it to notice.
+    // A round ends when the guest wants something. It doesn't delete its copy at once, because
+    // the guest could notice that.
     // plan_round() has asked once before that.
     // Then it asks after each step that takes long, and once before each block.
     for (int n = 1; n < 8; n++) {
         idle_for = n % 2 ? n : INT_MAX;
         cut_after = n % 2 ? INT_MAX : n; // The same if a cut comes, which ends the round as well.
         assert(round_after_save() && repair.state == NO_COPY && !exists(COPY));
+        assert(left_over == (n >= 3));
         char blocks[40];
         snprintf(blocks, sizeof blocks, "wrote %d MiB, not used", n - 3);
         assert(said(n < 4 ? "" : blocks));
@@ -580,11 +586,45 @@ int main(int argc, char **argv) {
     usleep(250000); // Then the last thread is gone.
     check("disk");
 
+    // The same for what a round has left, if the guest has no quiet moment. One thread is enough
+    // for it, and also takes care of a file that comes later.
+    for (int n = 0; n < 3; n++) {
+        assert(!clonefile("disk", COPY, 0));
+        repair.state = LEFT_OVER;
+        delete_soon();
+        delete_soon();
+        usleep(150000);
+        assert(repair.state == LEFT_OVER && exists(COPY) && repair.waiting);
+        if (n) crowded = true;
+        else skipped += 61 * SECOND;
+        while (repair.state != NO_COPY || repair.waiting) usleep(1000);
+        assert(!exists(COPY));
+        if (n == 1) { // Without room it doesn't wait at all.
+            assert(!clonefile("disk", COPY, 0));
+            repair.state = LEFT_OVER;
+            delete_soon();
+            assert(repair.state == NO_COPY && !exists(COPY) && !repair.waiting);
+        }
+        crowded = false;
+    }
+    delete_soon();
+    assert(repair.state == NO_COPY && !repair.waiting);
+
     // At the end of a guest nothing is left, whether a copy is finished or in work.
     wear(fd, 8 * BLOCK, DATA, 2 * PART);
     assert(!use_copy(false));
     save();
     pace = SECOND / 1000;
+    next_hour();
+    assert(round_after_save() && repair.state == COPIED);
+    // A save fails before it gets to the exchange. Then the finished copy goes as well.
+    drop_copy();
+    assert(repair.state == LEFT_OVER && exists(COPY));
+    drop_copy();
+    delete_copy();
+    assert(repair.state == NO_COPY && !exists(COPY) && !exists(COPY_IMAGE));
+    drop_copy();
+    assert(repair.state == NO_COPY);
     next_hour();
     assert(round_after_save() && repair.state == COPIED);
     end_repair();

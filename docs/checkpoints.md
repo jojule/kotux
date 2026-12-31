@@ -371,7 +371,7 @@ copies of the block map it took up to three on a phone.
    `repair.tmp` to `repair.new`. Each of the two has a block map of its own.
 3. After each block and each longer step it looks whether the guest runs, writes or
    gets input, or whether a save, a suspend or a halt has been asked for. Then it
-   ends at once, and what it has done is deleted.
+   ends at once, and what it has done is not used.
 4. The next cut exchanges `repair.tmp` with the live disk if the guest has not
    written to that since the save. Both hold the same data then. The exchange is one
    rename and one `dup2()`, so host threads and Linux go on with the same
@@ -399,12 +399,15 @@ repair.
 
 Deleting an image in many pieces can take a second, and nobody waits for that either.
 A suspend sets the oldest image aside as `repair.old` and deletes it once the client has
-been told. A restore renames the `previous.ext4` of the start before to `repair.tmp`, or to
-`repair.new` if an earlier process has left a file of that name. The first save while the
-guest is quiet deletes them, or the next suspend. After a minute, or once less than 8 GiB of
-space are free, a thread does it in any case, because the guest could need the space. A
-process that is killed during such a call keeps its locks until the call returns. The next
-start waits for them, for up to three seconds.
+been told. A save for memory pressure does the same, and deletes it when the guest goes on. A
+restore renames the `previous.ext4` of the start before to `repair.tmp`, or to `repair.new`
+if an earlier process has left a file of that name. The first save while the guest is quiet
+deletes these two, also what a round or an exchange has left, or the next suspend does. After
+a minute, or once less than 8 GiB of space are free, a thread does it in any case, because
+such a file holds on to all blocks that the guest has overwritten since. An automatic save
+that is due meanwhile begins after that, and the guest runs on. If a save fails, a
+finished copy goes as well. A process that is killed during such a call keeps its locks until
+the call returns. The next start waits for them, for up to three seconds.
 
 ### Restoring block I/O state
 
