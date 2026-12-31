@@ -93,6 +93,18 @@ static int create_parts(struct part_file *f) {
     }
     return 0;
 }
+// Give the files of one set the names of another, in the place of its old files.
+static int move_parts(const char *from, const char *to, size_t bytes) {
+    const struct part_file set = part_set(from, bytes, 0), other = part_set(to, bytes, 0);
+    char file[PATH_MAX], name[PATH_MAX];
+    for (unsigned k = 0; k < PARTS_MAX; k++) {
+        part_name(file, &set, k);
+        part_name(name, &other, k);
+        if (k < bytes / set.part ? rename(file, name) : unlink(name) && errno != ENOENT) return -1;
+        if (!k && !strcmp(to, "working") && inject("restore")) return -1;
+    }
+    return 0;
+}
 // Free what a clone holds outside its own window. This moves no data.
 static int keep_window(const char *file, const struct part_file *f, off_t at) {
     int fd = exact(file, f->bytes, O_RDWR);
@@ -120,6 +132,14 @@ static int clone_parts(struct part_file *from, const struct part_file *to) {
     part_close(from);
     return rc;
 }
+// Keep the file protection. With a stricter one, the guest would lose the file
+// while the device is locked. Do it first, as a later change moves the data.
+static int same_protection(int in, int out) {
+    const int protection = fcntl(in, F_GETPROTECTIONCLASS);
+    return fcntl(out, F_GETPROTECTIONCLASS) != protection &&
+        (fcntl(out, F_SETPROTECTIONCLASS, protection) || fcntl(out, F_GETPROTECTIONCLASS) != protection) ? -1 : 0;
+}
+
 // Write the pages out again, so that the copy shares no extents. Both sides can
 // have windows of a different size.
 static int copy_parts(struct part_file *from, struct part_file *to) {
@@ -128,10 +148,11 @@ static int copy_parts(struct part_file *from, struct part_file *to) {
     const off_t step = MIN(from->part, to->part);
     for (off_t start = 0; !rc && start < (off_t)from->bytes; start += step) {
         int in = part_fd(from, start), out = part_fd(to, start);
+        struct span next = {0};
         // The last writes before a crash may not be in storage yet. Never take them for
         // a hole.
         if (in < 0 || out < 0 || fsync(in) || same_protection(in, out) ||
-            copy_range(in, out, buf, start, start + step)) rc = -1;
+            copy_range(in, out, buf, start, start + step, &next)) rc = -1;
     }
     int error = errno;
     free(buf);

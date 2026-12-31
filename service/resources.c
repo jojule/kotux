@@ -69,6 +69,12 @@ void kotux_conditions(unsigned thermal, int constrained, uint64_t available) {
     else cpu_cap = thermal ? KOTUX_MAX_CPUS : 0;
 }
 
+// Is there any for work that nobody waits for?
+bool machine_spare_power(void) {
+    const unsigned cap = cpu_cap;
+    return (!cap || cap > 2) && !memory_pressure && seconds() >= warning_until;
+}
+
 // Called by the single Linux resource reader every half second. Require
 // sustained contention before widening the cpuset. Give the device time
 // to cool before boosting again. A zero memory.high means "max".

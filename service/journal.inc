@@ -61,21 +61,6 @@ static int transfer_parts(struct part_file from, struct part_file to) {
     return from.part % to.part ? copy_parts(&from, &to) : clone_parts(&from, &to);
 }
 
-// Does a base consist of many small extents, on average below 128 KiB? A
-// clone would hand that to live RAM, where the guest then runs on it.
-static bool worn_slot(int slot, size_t size) {
-    struct part_file base = part_set(slot_set(slot), size, O_RDONLY);
-    const long limit = part_blocks(&base) / 256 + 1024;
-    long pieces = 0;
-    for (size_t at = 0; pieces < limit && at < size; at += base.part) {
-        int fd = part_fd(&base, at);
-        if (fd < 0) break;
-        pieces += file_pieces(fd, size, limit - pieces);
-    }
-    part_close(&base);
-    return pieces >= limit;
-}
-
 static bool room_for_copy(int slot, size_t size) {
     const struct part_file base = part_set(slot_set(slot), size, O_RDONLY);
     struct statfs fs;
@@ -112,6 +97,14 @@ static int capture_ram(int slot, struct record *r, struct batch *b) {
         pack_ram(r, cut);
         if (b->background && !audit) return 0;
     }
+#ifdef KOTUX_TESTING
+    // As a CPU that parks late may do: write to a page that nobody has touched before the cut.
+    if (getenv("KOTUX_LATE_WRITE")) {
+        for (char *page = kotux_ram; page < (char *)kotux_ram + bytes; page += PAGE)
+            if (!memcmp(page, "a page to write to late:", 24)) page[24]++;
+        if (b->compare) audit_digest(kotux_ram, bytes, b->audit);
+    }
+#endif
     // A suspended or squeezed guest needs clean pages that the OS can drop.
     // Its RAM is flushed in any case, and then a clone is a free new base.
     record_phase(KOTUX_RAM_SYNC, 0);
@@ -122,9 +115,10 @@ static int capture_ram(int slot, struct record *r, struct batch *b) {
     if (audit) cut->audit = cut->ram.set;
     record_phase(KOTUX_RAM_CLONE, 0);
     if (clone_parts(&live, &cut->ram)) return -1;
-    // The hashes must describe the clone if it becomes the base. A CPU that
-    // was slow to fall asleep can have written to its stack after the copy.
-    if (cut->cloned && cut->packed && changed_ram()) cut->packed = false;
+    // The hashes must describe the clone, because it can become the base, or live
+    // RAM after a restore. A CPU that was slow to fall asleep can have written to its
+    // stack after the cut. So look at such pages too, and read all of them from the clone.
+    if (cut->cloned && cut->tracked && late_writes()) cut->packed = false;
     return 0;
 }
 
@@ -172,7 +166,7 @@ done:
     return rc;
 }
 
-static int append_frame(int slot, struct record *r, struct cut *cut, unsigned n) {
+static int append_frame(int slot, struct record *r, struct cut *cut, unsigned n, bool keep) {
     struct record *last = store.last;
     r->frames = last->frames;
     memcpy(r->journal, last->journal, sizeof last->journal);
@@ -195,8 +189,10 @@ static int append_frame(int slot, struct record *r, struct cut *cut, unsigned n)
     close(fd);
     if (rc) return -1;
 
-    // The frame is complete, so a full cut can give way to the previous base.
+    // The frame is complete, so a full cut can give way to the previous base. The one of
+    // a suspend can still be of use, see clean.inc. If this fails, the save needs none of it.
     part_close(&cut->ram);
+    store.cloned = keep && cut->cloned && !move_parts(slot_set(slot), CLEAN, ram_bytes(r));
     const struct part_file base = part_set(slot_set(slot), ram_bytes(r), O_RDONLY);
     return transfer_parts(part_set(slot_set(store.slot), ram_bytes(r), O_RDONLY), base) || sync_parts(&base) ? -1 : 0;
 }

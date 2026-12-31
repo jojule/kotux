@@ -89,10 +89,14 @@ static struct {
     atomic_uchar blocks[BLOCKS];
     unsigned char frozen[BLOCKS];
     bool force_full, shared; // the newest base shares extents with live RAM
+    bool unwritten;          // The guest had not written to its disk since the last save.
+    bool cloned;             // The last suspend has kept its clone of RAM. See clean.inc.
     bool failed;             // the last save did, so don't build on the one before
+    _Atomic bool changed;    // Somebody has changed that one while the machine was suspended.
     uint64_t rewrite;        // when a base may next be written out in full
     int sync_error; // from flushing files before the pause
-    uint64_t last_cut, saved_cut, deadline, activity;
+    uint64_t last_cut, saved_cut, deadline;
+    _Atomic uint64_t activity; // A round reads it while the next cut sets it.
     unsigned idle;
     uint64_t rest, due; // when the rest ends, and when a save was first due after the cut
     size_t written;     // by the last save
@@ -161,6 +165,14 @@ void machine_input(void) { atomic_store(&input_pending, true); }
 // as activity. Ignore small amounts of housekeeping.
 static bool cpu_active(void) {
     return machine_instructions() - store.activity >= BURST_WORK;
+}
+
+// Nothing has happened since the last cut, and nobody wants anything. Work that nobody
+// waits for ends as soon as this changes.
+static atomic_bool disk_written;
+static bool guest_idle(void) {
+    return ready && !request && !pressure && !input_pending && !disk_written && !cpu_active() &&
+        !machine_audio_duplex(RAW_NOW()) && machine_spare_power();
 }
 static struct burst burst;
 static void reset_schedule(void) {
@@ -349,7 +361,8 @@ static void path(char *out, int slot, const char *file) {
 
 // A 4 GiB guest has 32 MiB of page digests per generation. Even two
 // anonymous copies exceed the iOS extension's memory budget. Keep the
-// tables in unlinked, reclaimable files. Never load them across boots.
+// tables in unlinked, reclaimable files. Only a suspend leaves one for the
+// next start, which compares it with the signed digest before it uses it.
 // Use checked writes, not writable mappings that can fault on ENOSPC.
 struct digest_table {
     int fd;
@@ -358,23 +371,25 @@ struct digest_table {
 static struct digest_table previous_hashes, pending_hashes, audit_hashes;
 #define TABLE_BYTES (MAX_PAGES * sizeof(Digest))
 
+static int map_table(struct digest_table *table, int fd) {
+    void *pages = ftruncate(fd, TABLE_BYTES) ? MAP_FAILED : mmap(NULL, TABLE_BYTES, PROT_READ, MAP_SHARED, fd, 0);
+    if (pages == MAP_FAILED) {
+        const int error = errno;
+        close(fd);
+        return fail(error);
+    }
+    *table = (struct digest_table){fd, pages};
+    return 0;
+}
+
 static int open_table(struct digest_table *table) {
     if (table->pages) return 0;
     char file[PATH_MAX];
     path(file, -1, "digests.XXXXXX");
     int fd = mkstemp(file);
     if (fd < 0) return -1;
-    if (unlink(file) || ftruncate(fd, TABLE_BYTES)) goto error;
-    void *pages = mmap(NULL, TABLE_BYTES, PROT_READ, MAP_SHARED, fd, 0);
-    if (pages == MAP_FAILED) goto error;
-    table->fd = fd;
-    table->pages = pages;
-    return 0;
-error: {
-    int error = errno;
-    close(fd);
-    return fail(error);
-}
+    (void)unlink(file);
+    return map_table(table, fd);
 }
 
 static void close_table(struct digest_table *table) {
@@ -407,7 +422,8 @@ static int inject(const char *stage) {
 #ifdef KOTUX_TESTING
     const char *where = getenv("KOTUX_FAULT");
     if (where && !strcmp(stage, where)) {
-        if (!strcmp(stage, "full")) return fail(ENOSPC);
+        if (!strcmp(stage, "full") || !strcmp(stage, "space")) return fail(ENOSPC);
+        if (!strcmp(stage, "exchange") || !strncmp(stage, "note", 4)) return fail(EIO);
         _exit(77);
     }
 #endif
@@ -416,6 +432,7 @@ static int inject(const char *stage) {
 
 #include "repair.inc"
 #include "parts.inc"
+#include "clean.inc"
 
 // Only upgrade a cold 768 MiB Kotux image. Preserve the original before
 // Linux replays its journal and runs ext4 online resize. If interrupted,
@@ -461,6 +478,7 @@ static int marker(struct marker *m, bool publish) {
 void machine_disk_failed(void) { store.disk_error = EIO; }
 void machine_disk_write(uint64_t offset, size_t size) {
     if (offset >= store.disk_bytes || !size || size > store.disk_bytes - offset) return;
+    disk_written = true;
     for (size_t i = offset / BLOCK; i <= (offset + size - 1) / BLOCK; i++)
         store.blocks[i] = 1;
 }
@@ -487,6 +505,29 @@ static int ram_root(struct record *r, const struct digest_table *table, bool che
     return 0;
 }
 
+// Take over the table that a finished suspend has left, if it is the one of this save.
+// forget_clean() removes its name before the guest goes on.
+static int load_table(struct record *r) {
+    char file[PATH_MAX];
+    struct digest_table left = {0};
+    struct stat st;
+    path(file, -1, CLEAN_DIGESTS);
+    int fd = open(file, O_RDWR | O_NOFOLLOW);
+    if (fd < 0) return -1;
+    if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size < (off_t)(ram_bytes(r) / PAGE * sizeof(Digest))) {
+        close(fd);
+        return fail(EBADMSG);
+    }
+    if (map_table(&left, fd)) return -1;
+    if (ram_root(r, &left, true)) {
+        close_table(&left);
+        return -1;
+    }
+    close_table(&pending_hashes);
+    pending_hashes = left;
+    return 0;
+}
+
 // Hash even kernel writes that bypass the CPU client. Each range owns
 // whole bitmap bytes. All seeks are absolute and reads use pread.
 #define RANGE_PAGES (8 * BLOCK / PAGE)
@@ -508,7 +549,8 @@ static void *hash_ranges(void *arg) {
     Digest zero;
     CC_SHA256(buf, PAGE, zero);
     const size_t bytes_total = ram_bytes(r);
-    unsigned dirty = 0, i = 0, stop = 0;
+    struct span next = {0};
+    unsigned dirty = 0, i = 0, stop = 0, part = UINT_MAX;
     while (!work->error) {
         if (i == stop) {
             i = atomic_fetch_add(&work->next, RANGE_PAGES);
@@ -518,13 +560,12 @@ static void *hash_ranges(void *arg) {
         // A range lies in one file. There is a hole on both sides of its window.
         off_t offset = (off_t)i * PAGE;
         int fd = part_fd(&files, offset);
-        off_t data = fd < 0 ? -1 : lseek(fd, offset, SEEK_DATA);
-        if (data < 0) {
-            if (fd >= 0 && errno == ENXIO) data = bytes_total;
-            else { work->error = errno; break; }
-        }
-        bool hole = data > offset;
-        off_t end = hole ? data : lseek(fd, offset, SEEK_HOLE);
+        if (files.index != part) next = (struct span){0};
+        part = files.index;
+        if (fd < 0 || find_data(fd, offset, &next)) { work->error = errno; break; }
+        bool hole = next.data > offset;
+        off_t end = hole ? next.data : next.hole;
+        if (end == INT64_MAX) end = bytes_total;
         if (end <= offset || (uint64_t)end > bytes_total || end % PAGE) { work->error = EIO; break; }
         size_t bytes = end - offset;
         if (bytes > BLOCK) bytes = BLOCK;
@@ -603,7 +644,23 @@ static int verify_pair(int slot, struct record *r, bool check, struct cut *cut) 
     return 0;
 }
 
-// There is one checkpoint thread in Linux and at most one host writer.
+// Without its digests from the suspend, all of RAM has to be read, because the saves need them.
+static int check_save(int slot, struct record *r, unsigned trust) {
+    if (!trust) return verify_pair(slot, r, true, NULL);
+    machine_progress = 0.1;
+    if (!(trust & TRUST_RAM) && file_hash(slot, r, true, true)) return -1;
+#ifdef KOTUX_TESTING
+    if (trust & TRUST_RAM && getenv("KOTUX_AUDIT")) {
+        if (file_hash(slot, r, true, true)) _exit(79);
+        fprintf(stderr, "audit trusted RAM\n");
+    }
+#endif
+    machine_progress = 0.9;
+    return 0;
+}
+
+// There is one checkpoint thread in Linux and at most one host writer, not counting
+// one that has published its save and goes on with a repair.
 // A regular save keeps state 3 until publication, but lets all CPUs
 // continue as soon as the writer stops reading the live machine.
 static pthread_mutex_t staging = PTHREAD_MUTEX_INITIALIZER;
@@ -642,6 +699,13 @@ static void discard_slot(int slot) {
     }
     (void)unlink_parts(slot_set(slot));
 }
+// A suspend doesn't wait until the disk image is deleted. See delete_old().
+static void set_image_aside(int slot) {
+    char file[PATH_MAX], old[PATH_MAX];
+    path(file, slot, "ext4");
+    path(old, -1, OLD);
+    (void)rename(file, old);
+}
 
 // A failed save shares its extents with live RAM and the live disk. As long as its
 // files exist, everything that the guest writes takes new space, and on a full
@@ -655,30 +719,16 @@ static void discard_failed(int slot) {
     errno = error;
 }
 
-// If the guest has not written to its disk since the last cut, the image of
-// that cut has the same contents. Clone it and leave the live disk alone,
-// unless a save has failed since. That image could be the reason.
-static int clone_disk(const char *file, bool *live) {
-    *live = !store.last || store.failed;
-    for (unsigned i = 0; i < BLOCKS && !*live; ++i) *live = store.frozen[i];
-    if (!*live) {
-#ifdef KOTUX_TESTING
-        if (getenv("KOTUX_AUDIT")) {
-            if (disk_hash(kotux_disk_fd, store.last, true)) return -1;
-            fprintf(stderr, "audit unchanged disk\n");
-        }
-#endif
-        if (!clone_slot(store.slot, "ext4", file, store.disk_bytes)) return 0;
-        *live = true;
-    }
-    return clone_fd(kotux_disk_fd, file);
-}
+#include "clonedisk.inc"
 
 static int commit(bool background) {
+    repair.stop = true; // A round that goes on from here is of no use.
+    store.cloned = false;
     finish_requests();
     if (store.disk_error) return fail(store.disk_error);
     // A flush in the pause may not report this again.
     if (store.sync_error) return fail(store.sync_error);
+    if (inject("space")) return -1;
     struct statfs stats;
     if (fstatfs(store.lock, &stats)) return -1;
     if ((uint64_t)stats.f_bavail * stats.f_bsize < store.fixed_size + MAX_BATCH * sizeof(struct entry))
@@ -711,6 +761,7 @@ static int commit(bool background) {
     // uses only frozen pages, immutable files, globals and these maps.
     for (unsigned i = 0; i < BLOCKS; ++i)
         store.frozen[i] = atomic_exchange_explicit(&store.blocks[i], 0, memory_order_relaxed);
+    disk_written = false;
     if (batch.cut.tracked) choose_candidates(r);
     // This slot's files change one by one now. They must not look like a save.
     path(file, slot, "state");
@@ -746,7 +797,7 @@ static int commit(bool background) {
     bool shared = store.shared;
     if (batch.incremental && batch.count <= MAX_BATCH &&
         batch.count <= MAX_ENTRIES - store.last->entries) {
-        if (append_frame(slot, r, &batch.cut, batch.count)) goto retry;
+        if (append_frame(slot, r, &batch.cut, batch.count, !background)) goto retry;
     } else if (!batch.cut.cloned) {
         if (write_base(slot, r, &batch.cut, &shared)) goto retry;
     } else {
@@ -765,20 +816,23 @@ static int commit(bool background) {
     if (write_file(file, r, r->bytes, true) || sync_dir(store.directory) ||
         inject("state")) goto retry;
     m.current = slot;
-    m.fallback = store.slot;
+    // The save before stays as the fallback, unless it is one that nobody can restore any more. Then
+    // the one before that stays, if there is one.
+    if (!store.changed || !m.fallback) m.fallback = store.slot;
     int published = marker(&m, true);
     if (published < 0) goto retry;
     publish_hashes();
     free(store.last);
     store.last = r;
     store.slot = slot;
-    store.force_full = store.failed = false;
+    store.force_full = store.failed = store.changed = false;
     store.shared = shared;
     store.written = r->bytes + batch.count * (size_t)PAGE;
     close_cut(&batch);
     if (published > 0) return fail(EIO);
     // Keep two generations: this one and its fallback. The older one goes
     // now, while the CPUs run. clone_fd would do it inside the next pause.
+    if (!background) set_image_aside(spare_slot(&m));
     discard_slot(spare_slot(&m));
     return 0;
 retry:
@@ -824,7 +878,11 @@ bad:
     return -1;
 }
 
-static int load(int slot, struct record **out, bool check_key) {
+// An archive operation checks everything. So does a start, unless it may trust the note
+// that the last suspend has left.
+enum { ARCHIVED, CHECKED, TRUSTED };
+static int load(int slot, struct record **out, int how) {
+    const bool check_key = how != ARCHIVED;
     char file[PATH_MAX];
     struct record *r;
     path(file, slot, "state");
@@ -833,13 +891,17 @@ static int load(int slot, struct record **out, bool check_key) {
     store.part = (size_t)r->part_mib * BLOCK;
     // An archive operation needs no client. Don't touch any file otherwise.
     if (check_key && !client_parts && store.part < ram_bytes(r)) { errno = EPROTONOSUPPORT; goto bad; }
+    struct clean noted;
+    unsigned trust = how == TRUSTED ? is_clean(slot, r->generation, r->disk_bytes, ram_bytes(r), &noted) : 0;
     struct part_file live = part_set("working", ram_bytes(r), O_RDWR);
-    // Give the guest a contiguous file if this base is in many pieces. The
-    // check below reads it all anyway. Nothing depends on it being durable.
-    bool copy = worn_slot(slot, ram_bytes(r)) && room_for_copy(slot, ram_bytes(r)) &&
-        !replay(slot, r, &live, true);
-    if ((!copy && replay(slot, r, &live, false)) || verify_pair(slot, r, true, NULL)) goto bad;
-    store.shared = !copy;
+    if (trust & TRUST_RAM && (load_table(r) || (noted.kind == CLONED_RAM && move_parts(CLEAN, live.set, live.bytes))))
+        trust = TRUST_DISK;
+    // Without the clone the restore reads the save itself and compares all of it.
+    store.changed = trust & TRUST_RAM && !(trust & TRUST_SAVE);
+    if (trust) report("clean suspend, %s no check", trust & TRUST_RAM ? "RAM and disk need" : "the disk image needs");
+    const bool cloned = trust & TRUST_RAM && noted.kind == CLONED_RAM;
+    if ((!cloned && replay(slot, r, &live, false)) || check_save(slot, r, trust)) goto bad;
+    store.shared = !cloned || noted.shared;
     publish_hashes();
     *out = r;
     return 0;
@@ -849,10 +911,12 @@ bad:
 }
 
 // When the UI was killed the previous kernel can still be tearing down
-// mappings. A new owner must acquire both exclusive locks before proceeding.
+// mappings, or it is in a call that clones or deletes a file in many pieces.
+// That can take more than a second, and it keeps its locks until then.
+// A new owner must acquire both exclusive locks before proceeding.
 static int exclusive(int fd) {
     for (int attempt = 0; flock(fd, LOCK_EX | LOCK_NB); attempt++) {
-        if (errno != EWOULDBLOCK || attempt == 75) return -1;
+        if (errno != EWOULDBLOCK || attempt == 300) return -1;
         usleep(10000);
     }
     return 0;
@@ -920,31 +984,15 @@ static int lock_machine(const char *disk, bool create) {
     return 0;
 }
 
-// A restore reads and checks the whole disk image. Repair a fragmented one
-// before that and check the copy. Go back to the original if it fails.
-static int load_repaired(int slot, const char *spare) {
-    char file[PATH_MAX];
-    path(file, slot, "ext4");
-    const bool repaired = !repair_disk(file, spare) && !renamex_np(spare, file, RENAME_SWAP);
-    int rc = load(slot, &store.last, true);
-    if (rc && repaired) {
-        report("the copy failed its check, going back to the original");
-        rc = renamex_np(spare, file, RENAME_SWAP) || load(slot, &store.last, true) ? -1 : 0;
-    }
-    int error = errno;
-    unlink(spare);
-    errno = error;
-    return rc;
+// The machine is fine, but the files of its last save are not. So the next save must not build on them.
+static void distrust_save(void) {
+    store.failed = store.changed = true;
+    report("the last save may have changed since the suspend, so the next one is complete");
 }
-
 static int prepare_files(const char *disk, const char *key) {
     if (lock_machine(disk, true)) return -1;
-    char file[PATH_MAX], spare[PATH_MAX];
+    char file[PATH_MAX];
     struct stat s;
-    // An interrupted repair can leave this file. It must not look like the image of a
-    // save, because a client may refuse a disk that has one but no marker.
-    path(spare, -1, "repair.tmp");
-    if (unlink(spare) && errno != ENOENT) return -1;
     CC_SHA256(key, (CC_LONG)strlen(key), store.identity);
     struct marker m;
     const bool marked = !marker(&m, false);
@@ -954,9 +1002,9 @@ static int prepare_files(const char *disk, const char *key) {
     }
     if (m.current) {
         int slot = m.current;
-        if (load_repaired(slot, spare)) {
+        if (load(slot, &store.last, TRUSTED)) {
             if (errno != EBADMSG && errno != ENOENT) return -1;
-            if (!m.fallback || load_repaired(m.fallback, spare)) return -1;
+            if (!m.fallback || load(m.fallback, &store.last, CHECKED)) return -1;
             slot = m.fallback;
             note("integrity failure, using previous", store.last->generation, 0);
         }
@@ -965,8 +1013,15 @@ static int prepare_files(const char *disk, const char *key) {
         atomic_store(&saved_at, store.last->created);
         atomic_store(&committed, store.last->generation);
     }
+    // A process that has ended early can leave files of a repair. They don't look like the
+    // image of a save, because a client may refuse a disk that has one but no marker.
+    if (!store.last) unlink_copies();
+    delete_old();
     store.rewrite = 0;
-    store.force_full = store.failed = false;
+    store.force_full = false;
+    // RAM is fine then, but its files in the save are not. The next save must not build on them.
+    if (store.changed) distrust_save();
+    else store.failed = false;
     if (!store.last) {
         // Never truncate a file that a paused predecessor may still have mapped.
         if (choose_part()) return -1;
@@ -978,17 +1033,11 @@ static int prepare_files(const char *disk, const char *key) {
     if (store.last) {
         char src[PATH_MAX];
         path(src, store.slot, "ext4");
-        path(file, -1, "previous.ext4");
+        set_previous_aside();
+        path(file, -1, PREVIOUS);
         if (unlink(file) && errno != ENOENT) return -1;
         if (clonefile(src, file, 0)) return -1;
     } else {
-        // Lock the image, as nobody may still use it when it is replaced.
-        int old = open(disk, O_RDWR | O_NOFOLLOW);
-        if (old < 0) return -1;
-        int error = exclusive(old) || (!repair_disk(disk, spare) && rename(spare, disk)) ? errno : 0;
-        close(old);
-        if (error) return fail(error);
-        unlink(spare);
         strcpy(file, disk);
     }
     kotux_disk_fd = open(file, O_RDWR | O_NOFOLLOW);
@@ -1059,6 +1108,7 @@ int machine_prepare(const char *disk, const char *key, bool *resume, long *delta
 #if !TARGET_OS_VISION
     if (!kotux_image_offset) note("no room at the fixed image address,", 0, 0);
 #endif
+    if (forget_clean()) return -1; // RAM changes from here on.
     if (r) {
         *delta = store.base - r->base;
         // Only kernel pages with image references need writes. All other
@@ -1125,7 +1175,9 @@ static void *flush_ram(void *unused) {
         // and a vCPU that writes to one of the pages being flushed waits for it. So look
         // again later, unless the changes since the cut fill half of the smallest list.
         // A save that has only copied its pages can leave some older ones in it.
-        if (disk_state & (READ_ONLY | CLOSED) && (split_ram() || changed_areas() < 1000)) continue;
+        // A repair begins with such a copy too.
+        if ((disk_state & (READ_ONLY | CLOSED) || repair.state == BUSY) &&
+            (split_ram() || changed_areas() < 1000)) continue;
         // Leave storage alone during a call, as automatic saves do.
         if (machine_audio_duplex(now)) continue;
         flusher.touched = false;
@@ -1293,11 +1345,13 @@ static void finish_preparation(void) {
 // Does a save use storage now? The flush of guest RAM doesn't count: with programs that
 // change much memory it goes on nearly all the time, and storage rarely stalls for it.
 static bool storage_busy(void) {
-    return kotux_state != 1 || preparation.state == RUNNING || disk_state & (READ_ONLY | CLOSED);
+    return kotux_state != 1 || preparation.state == RUNNING || disk_state & (READ_ONLY | CLOSED) ||
+        repair.state == BUSY;
 }
 
 void machine_release(void) {
     finish_preparation();
+    end_repair();
     machine_finish_disk();
     stop_flusher();
     tracker_stop();
@@ -1357,6 +1411,7 @@ void kotux_release_secondary(void) {
 #if TARGET_OS_VISION
 void machine_finish_checkpoint(void) {
     if (kotux_state != 4) return;
+    end_repair(); // It writes to the console, which closes soon.
     pthread_mutex_lock(&sleeping);
     retiring = true;
     kotux_state = 0;
@@ -1381,6 +1436,7 @@ static void *save_worker(void *arg) {
     pthread_mutex_lock(&transaction);
     int error = commit(job.background) ? errno : 0;
     if (error && pack.size) pack_reset(false); // it can fail before it used the copy
+    if (error) drop_copy();
     uint64_t finish = RAW_NOW();
     if (!job.background && !error) reclaim();
     uint64_t cut = job.background && released ? release_time : finish;
@@ -1397,6 +1453,11 @@ static void *save_worker(void *arg) {
     if (!error) atomic_store(&published_cut, job.start);
     record_phase(error ? KOTUX_FAILED : KOTUX_PUBLISHED, error);
     machine_progress = -1;
+    // Two quiet saves in a row mean that the guest has done nothing for ten seconds.
+    struct round round;
+    const bool idle = job.background && !error && !job.operation && store.idle >= 8 &&
+        store.unwritten && plan_round(&round);
+    const bool quiet = store.idle > 4;
     if (job.background) {
         if (!released) unfreeze(); // failure before capture finished
         if (job.operation || error)
@@ -1411,6 +1472,14 @@ static void *save_worker(void *arg) {
         pthread_cond_signal(&staged);
         pthread_mutex_unlock(&staging);
     }
+    // Nobody waits for this thread any more, unless it has made a suspend. A flush of the
+    // guest can wait for the deletion of a large file, and so can a save. So do that now only
+    // while it is quiet, or if the save may have failed for lack of space. For a busy guest it
+    // happens within a minute, or at once if less than 8 GiB are free.
+    if (idle) run_round(&round);
+    else if (!job.background) delete_copy_later();
+    else if (quiet || error) delete_copy();
+    else delete_soon();
     return NULL;
 }
 void machine_started(void) {
@@ -1431,6 +1500,7 @@ int machine_halted(void) {
     pthread_mutex_lock(&transaction);
     struct marker m = {0};
     finish_preparation(); // If its flush of the disk fails, the one below tries again.
+    end_repair();
     machine_finish_disk();
     if (store.disk_error || durable(kotux_disk_fd) || marker(&m, true)) {
         lastError = store.disk_error ? store.disk_error : errno;
@@ -1496,12 +1566,15 @@ uint64_t kotux_check_guest(void) {
     }
     return (now - poll) / 1000000;
 }
+// After a changed save the machine needs a good one, also if the user makes all others.
+static bool only_requested_saves(void) { return machine_manual_snapshots() && !store.changed; }
+
 static int save_due(uint64_t now, bool active, bool deferred) {
     if (kotux_state == 3) return 0;
     can_recheck = false;
     attempt = committed + 1;
     if (request) goto sync;
-    if (machine_manual_snapshots()) {
+    if (only_requested_saves()) {
         if (pack.held) pack_reset(false);
         return 0;
     }
@@ -1574,7 +1647,8 @@ static int give_up(uint64_t wait) {
 // Return 1 to go on, 0 to give up, or -1 to call again in a moment.
 int kotux_after_sync(void) {
     last_poll = RAW_NOW(); // Linux still runs
-    if (disk_state & (READ_ONLY | CLOSED)) return -1; // The pause would wait for that copy.
+    // The pause would wait for that copy, or for the deletion of a file in many pieces.
+    if (disk_state & (READ_ONLY | CLOSED) || (repair.state == BUSY && !urgent())) return -1;
     const int state = check_preparation();
     if (state == RUNNING) return -1;
     if (state == READY) {
@@ -1594,7 +1668,7 @@ int kotux_after_sync(void) {
     }
     if (can_recheck && !request && !pressure) {
         unsigned delay = interaction_wait(RAW_NOW());
-        if (!request && !pressure && (delay || machine_manual_snapshots())) {
+        if (!request && !pressure && (delay || only_requested_saves())) {
             skipped_sync = true;
             record_phase(KOTUX_SKIPPED, delay);
             return 0;
@@ -1670,6 +1744,8 @@ int kotux_capture(void) {
     if (operation || lastError)
         note(lastError ? "save failed, retaining" : "saved", committed, lastError);
     bool pause = operation == QUIESCE || (operation == SUSPEND && !lastError);
+    if (!pause || lastError) (void)forget_clean(); // The clone of RAM is of no use, and there is no note.
+    if (!pause) delete_old(); // A save for memory pressure has set an image aside, too.
     if (pause) {
         pthread_mutex_lock(&sleeping);
         if (!lastError && !store.last->frames && !store.force_full)
@@ -1679,6 +1755,10 @@ int kotux_capture(void) {
         // The time to write out the save doesn't count, nor does a process that was
         // frozen meanwhile. Linux would take that for a CPU that has stalled.
         uint64_t then = start + kotux_clock_bias();
+        // Nobody can cancel the request any more, so the guest surely stops with this save.
+        if (!lastError) note_clean(store.slot, store.last->generation, kotux_ram_bytes(),
+                                   previous_hashes.pages, store.cloned, store.shared);
+        delete_old();
         unlock_machine();
         atomic_store(&kotux_state, lastError ? 5 : 4);
         while (kotux_state == 4 || kotux_state == 5)
@@ -1717,7 +1797,9 @@ int kotux_continue(void) {
 #endif
     pthread_mutex_lock(&sleeping);
     int error = (kotux_state == 4 || kotux_state == 5) ? relock_machine() : EINVAL;
-    if (!error && kotux_open_network()) {
+    // A suspend that has failed has recorded nothing, so nobody can say what has become of the save before it.
+    if (!error && store.last && (kotux_state == 5 || save_changed(kotux_ram_bytes()))) distrust_save();
+    if (!error && (forget_clean() || kotux_open_network())) {
         error = errno;
         unlock_machine();
     }
@@ -1928,7 +2010,7 @@ static int offline(const char *disk, const char *dir, int operation) {
         if (rc) return -1;
     } else if (!slot) return fail(ENOENT);
     struct record *record;
-    if (load(slot, &record, false)) return -1;
+    if (load(slot, &record, ARCHIVED)) return -1;
     int rc = restore ? 0 : operation == KOTUX_CLONE ? fork_session(slot, dir, record)
                                                       : transfer(slot, dir, false, record);
     free(record);

@@ -17,3 +17,4 @@ bool machine_valid(struct machine_profile profile);
 unsigned long kotux_ram_bytes(void);
 unsigned kotux_budget(unsigned runnable, unsigned *high_mib);
 void machine_pressure(void);
+bool machine_spare_power(void);

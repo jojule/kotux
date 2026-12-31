@@ -22,6 +22,8 @@ cloning, durable synchronization, locking and atomic replacement.
    It reads all data of the disk image for that, in up to four threads. If
    several blocks are damaged, the error of the first one counts, as with a
    single thread. A save runs beside the guest and hashes the disk in one.
+   After a suspend that has finished, a restore
+   [reads neither RAM nor the disk image](#after-a-finished-suspend).
 4. After a successful suspend, STATUS returns 4. A failed final checkpoint
    leaves state 5. Keep the instance alive for retry or continuation.
    The normal foreground path can cancel an unclaimed quiesce, also while the
@@ -64,9 +66,10 @@ the guest is quiet and no other clone has followed for 20 seconds. The guest
 then overwrites its files in place again. This happens at most once a minute and
 only if at least 1 GiB stays free. It reads and writes all of guest RAM, so it
 never runs while the guest is busy. All files of a save bypass the page cache.
-In a busy guest they took up more of it than guest RAM. A restore whose
-base averages less than 128 KiB per extent writes new live files instead of
-clones.
+In a busy guest they took up more of it than guest RAM. A restore clones the
+base, in however many extents it is. Writing out new live files first took 3 to
+7 seconds per GiB on a phone. It happened again at each restore until a save
+wrote a new base, because only the live files were new.
 
 Nothing in the pause should wait for storage or for memory. Neither should a
 vCPU before it, because every program with a timer or other work on that vCPU
@@ -142,6 +145,58 @@ more space until the backup is gone. `EXPORT` does so while the guest is
 suspended. An import clones `memory.ram` for each file and frees the rest of each
 clone, so it copies nothing. A start removes RAM files that no saved generation
 uses, but leaves the disks and states of unused slots in place.
+
+### After a finished suspend
+
+Reading and hashing guest RAM and the disk image takes nearly all the time of a
+restore. After a suspend that has finished it can't find anything that Kotux is
+responsible for: all files of the save were in storage before the marker named them,
+and nobody writes to them after that. So a suspend leaves a signed note in the file
+`clean`, and a restore that finds it reads neither.
+
+- The note holds the slot, the generation and the signature of the saved state. It
+  also holds three digests of the inode, size and modification time of files: one for the
+  disk image, one for the files with RAM that the restore is going to use, and one for the
+  base and the journal of the save. If the state
+  or the image differs, the restore checks everything. So it does for a copy of the machine
+  directory, after an import and after any write to the image. If only those files with RAM
+  differ, it reads RAM.
+- The saves after a restore need the digests of all pages. The suspend leaves its table
+  of them in `clean.digests`, 8 MiB for each GiB of RAM. The restore compares the table
+  with the digest of it in the signed state. If it doesn't fit, all of RAM is read.
+- A suspend flushes RAM and clones it in any case. If it then writes a journal, the clone
+  stays as `clean.ram`, `clean.1.ram` and so on. A restore gives these files the names of
+  live RAM, and needn't apply the journal page by page. If the suspend writes a new base,
+  the restore clones that as always.
+- If the base or the journal has changed but the clone has not, the guest goes on with the
+  clone. The next save doesn't build on those files. It writes all of RAM and the whole disk
+  image anew, and the save before the changed one stays as its fallback. The same goes for a
+  machine that continues in the process that has suspended it. If that process could not
+  record which files the save has, or if the suspend has failed, they count as changed too.
+  This save happens even if the client has turned automatic saves off, because a crash before
+  it can leave nothing to restore.
+- The note is written last, when the guest has stopped and nobody can cancel the suspend
+  any more. That also goes for a suspend that takes over a save for memory
+  pressure. Other saves, a failed suspend and one whose last directory sync
+  failed leave no note. The note and the table are not flushed. If the power fails
+  before they are in storage, the next restore reads what it can't trust.
+- All of this is good for one start. It is deleted before the guest goes on, in a new
+  process or in the one that has suspended it. A barrier makes sure that the note is gone
+  from storage before anything is written to RAM. Without it, a power failure could bring
+  back a note for a clone that has changed since. If that guest ends without another
+  suspend, or crashes at once, the next restore checks everything. A restore that
+  fails before it has the files with RAM and the disk ready leaves the note in place. If it
+  had begun to use the clone, the next one applies the journal and reads RAM.
+- A restore that has to go back to the save before always checks that one.
+- The offline operations `KOTUX_BACKUP`, `KOTUX_CLONE` and `KOTUX_RESTORE` check
+  everything, whatever the note says. `EXPORT` copies the save of a suspended machine
+  without comparing it with its digests, so damage only shows at the import.
+
+A restore that trusts the note finds nothing that storage has damaged since the
+suspend, on the disk or in RAM. The guest then sees it as any other computer would. To
+have everything checked once, delete `clean` before the start.
+
+### Connections
 
 Outgoing TCP connections do not outlive the kernel process. After a restore
 in a new process, the next packet that the guest sends on an old connection
@@ -302,23 +357,71 @@ with the recorded hashes before it reuses an image, and then prints
 
 Every clone makes APFS move the blocks that the guest writes next. The image
 breaks into more pieces with each save and stays that way across boots. The
-block map grows with it, and APFS takes longer to copy it: about 0.2 s with 5000
-pieces and 2 s with 130000. An image with
-20000 pieces or more is therefore written out again when a machine starts, if
-free space is at least four times its size. Breaks at holes don't count, since a
-copy would keep them.
+block map grows with it, and APFS takes longer to copy it: about 0.1 s on a
+phone with 30000 pieces and 0.4 s with 116000. Checking such an image after a
+crash takes up to twice as long.
 
-A cold boot copies the disk, flushes the copy and renames it over the original.
-The copy gets the same file protection class. If that fails, the original stays.
-An interrupted copy is left as `repair.tmp`, and the next start deletes it.
-Each start writes the number of pieces to the console and, if a fragmented image
-stays as it is, the reason.
-A restore does this with the disk image of the snapshot before it checks it. If
-the check fails, it goes back to the original and checks that. The attribute
-`org.kotux.pieces` on the image notes the number of pieces, before each attempt
-and after a successful one. After that, or after three failures, the next
-attempt waits until the number has doubled. So fragmented free space, or a
-system that ends a slow start, can't cause a copy at every start.
+No start waits for a repair. An image with 20000 pieces or more is repaired
+while the guest is idle, in short rounds. Each has two seconds from its beginning, but at least
+one for writing. That is a target, because a single call to APFS can't be interrupted, and the
+last flush and the clone for the next save come after it.
+
+1. A round follows an automatic save if the guest has done nothing for about ten
+   seconds and has not written to its disk since the save before. The thread
+   that made the save goes on with it, at low priority. It needs 2 GiB of free
+   space, and it doesn't begin during a call, under memory pressure, on a hot
+   device or in low power mode.
+2. It counts how many pieces of the image of that save begin in each block of 1 MiB, and
+   clones the image to `repair.tmp`. It takes the worst blocks, up to 512 in a round,
+   and leaves out blocks in fewer than four pieces. For each of them it frees the
+   block in the clone, writes it in one go, reads it back and compares it with the
+   digest in the saved state. Writing a block again without freeing it doesn't
+   help, because APFS keeps the borders of its pieces. At the end it clones
+   `repair.tmp` to `repair.new`. Each of the two has a block map of its own.
+3. After each block and each longer step, and now and then while it counts the pieces, it
+   looks whether the guest runs, writes or gets input, or whether a save, a suspend or a halt
+   has been asked for. Then it ends at once, and what it has done is not used. If two seconds
+   are not even enough to count the pieces, the next round may count for twice as long, up to
+   16 seconds, until it is fast enough again. Counting only reads. The time for writing never
+   grows.
+4. The next cut exchanges `repair.tmp` with the live disk if the guest has not
+   written to that since the save. Both hold the same data then. The exchange is one
+   rename and one `dup2()`, so host threads and Linux go on with the same
+   descriptor. `repair.new` becomes the image of that save. So nobody has to wait
+   for a copy of a block map afterwards.
+5. If the guest has written, or if a round was of little use because free space is in
+   small pieces too, the next one waits for a minute, twice as long after each such
+   round in a row, and for an hour at most. After an error it waits for an hour.
+6. Rounds go on until the image is in fewer than 5000 pieces, or until few of its
+   pieces are in blocks that are worth it.
+
+The published images never change. The live disk only does in a cut, and only for a
+complete file with the same data. If the exchange can neither be finished nor undone, this save
+fails and so does every later one of this process. Before and after the exchange the service makes sure
+that the names stand for the files that the round has made. If the process ends in
+between, the next start uses the published save as always. Breaks at holes don't count as
+pieces, because a copy would keep them. Each round that has written something also writes a line
+to the console.
+
+With automatic saves off there are no rounds. Such a guest wears its image out far more
+slowly, because each suspend makes only one clone.
+
+A round needs about 3 MB of memory. While it copies a block map or deletes the old live
+disk, APFS can hold up other flushes. On a Mac with an image in 110000 pieces, a small
+flushed write took 6 to 20 ms around an exchange and a suspend 70 to 175 ms, as without a
+repair.
+
+Deleting an image in many pieces can take a second, and nobody waits for that either.
+A suspend sets the oldest image aside as `repair.old` and deletes it once the client has
+been told. A save for memory pressure does the same, and deletes it when the guest goes on. A
+restore renames the `previous.ext4` of the start before to `repair.tmp`, or to `repair.new`
+if an earlier process has left a file of that name. The first save while the guest is quiet
+deletes these two, also what a round or an exchange has left, or the next suspend does. After
+a minute, or once less than 8 GiB of space are free, a thread does it in any case, because
+such a file holds on to all blocks that the guest has overwritten since. An automatic save
+that is due meanwhile begins after that, and the guest runs on. If a save fails, a
+finished copy goes as well. A process that is killed during such a call keeps its locks until
+the call returns. The next start waits for them, for up to three seconds.
 
 ### Restoring block I/O state
 

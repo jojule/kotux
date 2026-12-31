@@ -34,6 +34,7 @@ void machine_expire_translations(void);
 void machine_answer_nearby(bool wanted);
 void machine_reset_vectors(void);
 void machine_disk_write(uint64_t offset, size_t size);
+void machine_disk_failed(void);
 void machine_finish_disk(void);
 uint64_t kotux_monotonic(void);
 // Guest monotonic time minus CLOCK_UPTIME_RAW.

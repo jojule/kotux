@@ -1,5 +1,33 @@
 # Changes
 
+## Unreleased
+
+- Restore a suspended machine without reading its RAM and its disk image. After a suspend
+  that has finished, all files of the save are in storage and nobody writes to them any
+  more. A signed note says so, and it is good for one start. The suspend also leaves the
+  digests of all pages and the clone of RAM that it makes in any case. On a phone with 1 GiB
+  of RAM and 5.3 GiB on the disk, a restore takes 0.1 instead of 4.3 s. After a crash or
+  a failed save, everything is still compared with its digest. So are the disk image and the
+  files with RAM if they have changed since the suspend. See
+  [After a finished suspend](docs/checkpoints.md#after-a-finished-suspend).
+- Don't rewrite a fragmented disk image before a restore or a boot any more. That took
+  almost 20 s on the same phone. While the guest is idle, repair the worst blocks instead,
+  in rounds of a few seconds and in a copy that takes the place of the live disk if
+  the guest has not written to it.
+- Don't copy a fragmented RAM base before a restore either. That took 3 to 7 s for 1 GiB,
+  and again at each restore until a save wrote a new base.
+- Report a suspend before the oldest disk image is deleted, and keep the disk image that the
+  start before has replaced until the guest is quiet, but for a minute at most. A restore used
+  to wait for that one. Deleting an image in many pieces takes up to a second.
+- Wait up to 3 s for a kernel that has been killed, not 0.75. While it clones or deletes a
+  file in many pieces it can't end, and a start right after that could fail with "Resource
+  temporarily unavailable".
+- Don't count holes as pieces of a disk image. Newer systems describe them like data, so a
+  sparse image could look fragmented.
+- Ask APFS for the next hole of a file once per stretch of data instead of once per
+  megabyte. It looks at all pieces of the file on the way. With RAM in small pieces that took
+  several times as long as reading it. Restores and the first save after a boot are faster.
+
 ## [1.1.0](https://github.com/jojule/kotux/releases/tag/v1.1.0) · 2026-12-28
 
 - Write far less to storage while the guest works. iPadOS and iOS keep a short list

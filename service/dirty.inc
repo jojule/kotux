@@ -318,6 +318,24 @@ static size_t changed_ram(void) {
     return pages * PAGE;
 }
 
+// Has anybody written to RAM since the cut? Then these pages are candidates as well. They
+// also stay changed for the next save.
+static bool late_writes(void) {
+    uint64_t late = 0;
+    for (unsigned i = 0; i < tracker.bytes/PAGE/64; i++) {
+        uint64_t frozen, candidates, bits = changed_word(i);
+        if (!bits) continue;
+        late |= bits;
+        memcpy(&frozen, tracker.frozen + i*sizeof bits, sizeof bits);
+        memcpy(&candidates, tracker.candidates + i*sizeof bits, sizeof bits);
+        frozen |= bits;
+        candidates |= bits;
+        memcpy(tracker.frozen + i*sizeof bits, &frozen, sizeof bits);
+        memcpy(tracker.candidates + i*sizeof bits, &candidates, sizeof bits);
+    }
+    return late;
+}
+
 // How many areas of 256 KiB contain changed pages? See flush_ram().
 static unsigned changed_areas(void) {
     unsigned areas = 0;
