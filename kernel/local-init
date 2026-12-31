@@ -2,6 +2,19 @@
 # Copyright (c) 2026 Joonas Lehtinen
 # Read from the kernel on each local boot, including on pre-terminal disks.
 export PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin HOME=/root TERM=linux
+# The host keeps some files off this disk. Nothing that the disk supplies may run
+# before they are mounted. The host says so itself, whatever is wrong with the disk.
+protected=${kotuxsafe:-}
+unset kotuxsafe
+# Without a reason in the log the host only sees that Linux has ended.
+give_up() {
+    echo "$1"
+    sync
+    printf H >/dev/kotux-launch
+    sleep 60
+    exit 1
+}
+if [[ $protected ]]; then mkdir -p /proc /sys; fi
 mount -t proc proc /proc
 mount -t sysfs sys /sys
 mkdir -p /dev/pts /dev/shm /run
@@ -10,12 +23,16 @@ mount -t tmpfs tmpfs /dev/shm
 mount -t tmpfs tmpfs /run
 ln -sf /proc/self/fd /dev/fd
 # A disk may supply its own supervisor after the basic mounts.
-if [[ -x /etc/kotux/init ]]; then exec /etc/kotux/init; fi
+if [[ -z $protected && -x /etc/kotux/init ]]; then exec /etc/kotux/init; fi
 initial_hostname=${1:-kotux}
 # Bootstrap Debian's unmodified genericcloud filesystem once. The host
 # always boots our own kernel and PID 1, so cloud-init and systemd never run.
 if [[ ! -e /etc/kotux-initialized && -d /etc/cloud ]] && ! id dev >/dev/null 2>&1; then
-    useradd -m -s /bin/bash dev || { echo 'Kotux initialization failed'; exec /bin/bash; }
+    useradd -m -s /bin/bash dev || {
+        if [[ $protected ]]; then give_up 'Kotux initialization failed'; fi
+        echo 'Kotux initialization failed'
+        exec /bin/bash
+    }
     # Explain the locked account in the very first interactive shell. Only
     # the newly created user's Bash profile is touched. Leave scripts, sudo
     # itself and custom authentication policies alone.
@@ -42,6 +59,20 @@ PROFILE
     echo 'nameserver 1.1.1.1' >/etc/resolv.conf
     echo 'Acquire::CompressionTypes::Order { "gz"; };' >/etc/apt/apt.conf.d/99kotux-indexes
     touch /etc/kotux-initialized
+fi
+if [[ $protected ]]; then
+    # The host's script moves existing files to it and mounts the directories. It
+    # tells the host about its progress in the same tree. Without it, or if it
+    # fails, a program could save a login to the disk. So don't go on. Run a copy,
+    # because bash reads a script bit by bit. /run is empty, so mount can't take the
+    # number for the name of a file.
+    mkdir -p /run/kotux-setup &&
+        (cd /run && mount -i -n -t kotuxsafe -o nosuid,nodev,noexec 0 /run/kotux-setup) &&
+        cat /run/kotux-setup/init >/run/kotux-setup.sh &&
+        /bin/bash /run/kotux-setup.sh &&
+        umount -n /run/kotux-setup && rm /run/kotux-setup.sh ||
+        give_up 'Protected files are not available'
+    if [[ -x /etc/kotux/init ]]; then exec /etc/kotux/init; fi
 fi
 # There is no udev. Give the terminal user only the virtual sound card.
 if [[ -c /dev/snd/controlC0 ]]; then

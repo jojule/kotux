@@ -11,6 +11,8 @@ work=$(mktemp -d "$PWD/.build/check.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
 cc=(clang -std=gnu11 -Wall -Wextra -Werror -Iinclude -Iinclude/kotux -Iservice)
 "${cc[@]}" -fsyntax-only tests/abi.c
+"${cc[@]}" tests/safe-rules.c -o "$work/safe-rules"
+"$work/safe-rules"
 # Client.h normally includes the service macros after the machine layout.
 "${cc[@]}" -include kotux/Services.h -fsyntax-only tests/abi.c
 "${cc[@]}" tests/invalidation.c -o "$work/invalidation"

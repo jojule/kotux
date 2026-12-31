@@ -153,7 +153,8 @@ threads need one each. Presets, gzip and raw streams are not supported.
 
 Before `START`, use `FILE_CHANNEL` to pass one dedicated stream descriptor.
 The default supervisor mounts `iosfiles` at `/mnt/ios` with `nosuid,nodev,noexec`.
-[Files.h](../include/kotux/Files.h) defines the little-endian frames.
+[Files.h](../include/kotux/Files.h) defines the little-endian frames. The same
+channel can carry [protected files](protected-files.md), which a host keeps off the disk.
 The guest serializes requests. Each exchange on this stream proceeds
 in the following order.
 

@@ -56,6 +56,7 @@ The probe starts the service and stops at the first userspace instruction.
 - [Kotux Machine ABI](docs/machine-interface.md) defines framing, startup and lifecycle.
 - [Virtual CPU protocol](docs/protocol.md) covers execution, exits and guest address translation.
 - [Virtual devices](docs/virtual-devices.md) covers guest boot, terminals, graphics, input, audio and files.
+- [Protected files](docs/protected-files.md) lets a host keep selected files off the Linux disk.
 - [Networking](docs/networking.md) explains listeners and forwarding grants.
 - [Checkpoints](docs/checkpoints.md) covers suspension, recovery and limitations.
 - [Releases and compatibility](docs/releases.md) explains which identities to preserve.

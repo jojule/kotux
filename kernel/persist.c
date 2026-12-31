@@ -17,6 +17,10 @@
 
 extern long kotux_image_offset;
 extern char kotux_image_note[];
+extern bool kotux_setting_up(void);
+extern bool kotux_files_pause(void);
+extern void kotux_files_continue(void);
+extern void kotux_alive(void);
 extern int kotux_requested(void);
 extern int kotux_capture(void);
 extern int kotux_after_sync(void);
@@ -53,6 +57,9 @@ void kotux_kernel_pages(unsigned char *bits)
 		 * pointers. Above 4 GiB, their values can overlap the host image.
 		 */
 		if (PageTable(p))
+			continue;
+		/* A private copy of a protected file. It has no mapping either. */
+		if (PageChecked(p) && !PageSlab(p) && !compound_head(p)->mapping)
 			continue;
 		if (PageSlab(p) || PageReserved(p) ||
 		    (!compound_head(p)->mapping))
@@ -102,9 +109,10 @@ static int capture_cpu(void *arg)
  */
 bool kotux_hold_program(void)
 {
-	bool held = kotux_suspending();
+	/* The programs of the setup have to go on, because the save waits for them. */
+	bool held = kotux_suspending() && !kotux_setting_up();
 
-	while (kotux_suspending() && !fatal_signal_pending(current))
+	while (kotux_suspending() && !kotux_setting_up() && !fatal_signal_pending(current))
 		schedule_timeout_killable(HZ / 20);
 	return held;
 }
@@ -113,9 +121,16 @@ static int checkpoint_loop(void *unused)
 {
 	for (;;) {
 		int woke = 0, ready;
+		bool paused;
 
 		schedule_timeout_interruptible(HZ / 10);
-		if (!smp_load_acquire(&mounted) || !kotux_requested())
+		if (!smp_load_acquire(&mounted))
+			continue;
+		if (kotux_setting_up()) {
+			kotux_alive();
+			continue;
+		}
+		if (!kotux_requested())
 			continue;
 		ksys_sync();
 		/* The host still has to wait for storage. Sleep meanwhile, or
@@ -125,7 +140,10 @@ static int checkpoint_loop(void *unused)
 			schedule_timeout_interruptible(1);
 		if (!ready)
 			continue;
+		paused = kotux_files_pause();
 		stop_machine(capture_cpu, &woke, cpu_online_mask);
+		if (paused)
+			kotux_files_continue();
 		kotux_unparked();
 		if (woke) {
 			struct timespec64 now = ns_to_timespec64(host_unix_nanos());

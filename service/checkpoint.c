@@ -4,6 +4,7 @@
 #include "Operations.h"
 #include "checkpoint.h"
 #include "image.h"
+#include "Safe.h"
 #include <CommonCrypto/CommonDigest.h>
 #include <CommonCrypto/CommonHMAC.h>
 #include <TargetConditionals.h>
@@ -44,6 +45,7 @@ _Static_assert((uint64_t)MAX_PAGES * PAGE == (uint64_t)KOTUX_MAX_MIB * BLOCK, "R
 
 extern void kotux_kernel_pages(unsigned char *bits);
 extern void kotux_wake_timers(void);
+extern void kotux_safe_resume_epoch(void);
 typedef unsigned char Digest[CC_SHA256_DIGEST_LENGTH];
 struct frame {
     uint32_t count;
@@ -64,7 +66,8 @@ struct record {
     Digest ram_hash;
     uint32_t frames, entries;
     struct frame journal[MAX_FRAMES];
-    uint32_t part_mib, reserved; // the size of the files that hold guest RAM
+    uint32_t part_mib; // the size of the files that hold guest RAM
+    uint32_t safe;     // KOTUX_SAFE_V3 if the guest has protected files, otherwise 0
     // Signed kernel globals follow. Restore regenerates the page hashes
     // from the snapshot and verifies their signed root.
     unsigned char globals[];
@@ -258,6 +261,7 @@ static int layout(void) {
     return store.count >= 6 && store.start < store.extent && store.extent < (128ULL << 20) ? 0 : fail(ENOEXEC);
 }
 
+static uint32_t safe_version(void) { return kotux_safe_roots() ? KOTUX_SAFE_V3 : 0; }
 static size_t record_size(unsigned mib) {
     return store.fixed_size + (size_t)mib * (BLOCK / PAGE) * sizeof(Digest);
 }
@@ -748,6 +752,7 @@ static int commit(bool background) {
     r->created = time(NULL);
     r->bytes = store.fixed_size;
     r->part_mib = store.part / BLOCK;
+    r->safe = safe_version();
     memcpy(r->uuid, store.uuid, 16);
     memcpy(r->identity, store.identity, 32);
     kotux_kernel_pages(r->kernel);
@@ -887,7 +892,9 @@ static int load(int slot, struct record **out, int how) {
     struct record *r;
     path(file, slot, "state");
     if (read_record(file, &r)) return -1;
-    if (check_key && memcmp(r->identity, store.identity, sizeof(Digest))) { errno = EACCES; goto bad; }
+    // Neither without its protected files nor with those of another policy.
+    if (check_key && (r->safe != safe_version() ||
+                      memcmp(r->identity, store.identity, sizeof(Digest)))) { errno = EACCES; goto bad; }
     store.part = (size_t)r->part_mib * BLOCK;
     // An archive operation needs no client. Don't touch any file otherwise.
     if (check_key && !client_parts && store.part < ram_bytes(r)) { errno = EPROTONOSUPPORT; goto bad; }
@@ -994,6 +1001,12 @@ static int prepare_files(const char *disk, const char *key) {
     char file[PATH_MAX];
     struct stat s;
     CC_SHA256(key, (CC_LONG)strlen(key), store.identity);
+    if (kotux_safe_roots()) {
+        struct { Digest key; uint64_t policy[2]; } both;
+        memcpy(both.key, store.identity, sizeof both.key);
+        kotux_safe_policy(both.policy);
+        CC_SHA256(&both, sizeof both, store.identity);
+    }
     struct marker m;
     const bool marked = !marker(&m, false);
     if (!marked) {
@@ -1118,6 +1131,7 @@ int machine_prepare(const char *disk, const char *key, bool *resume, long *delta
                 adjust((unsigned char *)kotux_ram + p * PAGE, PAGE, r);
         }
         globals(r, true);
+        if (r->safe) kotux_safe_resume_epoch();
         note("restoring", r->generation, 0);
     }
     return tracker_start(r, r && *delta);
@@ -1605,6 +1619,8 @@ sync:
     record_phase(KOTUX_SYNC, REQUEST_OP(request));
     return 1;
 }
+// The guest runs, but it can't save yet.
+void kotux_alive(void) { last_poll = RAW_NOW(); }
 int kotux_requested(void) {
     if (!ready) return 0;
     const uint64_t now = RAW_NOW();

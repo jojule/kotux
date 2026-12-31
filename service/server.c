@@ -156,7 +156,7 @@ static bool dispatch(struct message *m, int fds[2]) {
             break;
         case DISPLAY_CLOSE: result = kotux_display_close(v[0]); break;
         case FILE_CHANNEL:
-            result = kotux_files_attach(fds[0]);
+            result = kotux_files_attach(fds[0], v[0], v[1], v + 2);
             if (result) close(fds[0]);
             break;
         case COMMAND: result = kotux_terminal_command(v[0],body.io,m->length); break;
@@ -178,6 +178,8 @@ static bool dispatch(struct message *m, int fds[2]) {
     }
     struct message reply = {.op=0,.length=bytes,.value={result}};
     if (m->op == STATUS) reply.value[1] = kotux_generation();
+    // A service that doesn't know protected files ignores the values. So confirm them.
+    if (m->op == FILE_CHANNEL && !result) memcpy(reply.value + 1, v, 4 * sizeof *v);
     return header(connection, &reply, true, NULL) && transfer_bytes(connection, &body, bytes, true);
 }
 
