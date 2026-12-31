@@ -422,7 +422,7 @@ static int inject(const char *stage) {
 #ifdef KOTUX_TESTING
     const char *where = getenv("KOTUX_FAULT");
     if (where && !strcmp(stage, where)) {
-        if (!strcmp(stage, "full")) return fail(ENOSPC);
+        if (!strcmp(stage, "full") || !strcmp(stage, "space")) return fail(ENOSPC);
         if (!strcmp(stage, "exchange") || !strncmp(stage, "note", 4)) return fail(EIO);
         _exit(77);
     }
@@ -728,6 +728,7 @@ static int commit(bool background) {
     if (store.disk_error) return fail(store.disk_error);
     // A flush in the pause may not report this again.
     if (store.sync_error) return fail(store.sync_error);
+    if (inject("space")) return -1;
     struct statfs stats;
     if (fstatfs(store.lock, &stats)) return -1;
     if ((uint64_t)stats.f_bavail * stats.f_bsize < store.fixed_size + MAX_BATCH * sizeof(struct entry))
@@ -1804,7 +1805,8 @@ int kotux_continue(void) {
 #endif
     pthread_mutex_lock(&sleeping);
     int error = (kotux_state == 4 || kotux_state == 5) ? relock_machine() : EINVAL;
-    if (!error && kotux_state == 4 && save_changed(kotux_ram_bytes())) distrust_save();
+    // A suspend that has failed has recorded nothing, so nobody can say what has become of the save before it.
+    if (!error && store.last && (kotux_state == 5 || save_changed(kotux_ram_bytes()))) distrust_save();
     if (!error && (forget_clean() || kotux_open_network())) {
         error = errno;
         unlock_machine();

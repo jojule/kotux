@@ -172,8 +172,9 @@ and nobody writes to them after that. So a suspend leaves a signed note in the f
   clone. The next save doesn't build on those files. It writes all of RAM and the whole disk
   image anew, and the save before the changed one stays as its fallback. The same goes for a
   machine that continues in the process that has suspended it. If that process could not
-  record which files the save has, they count as changed too. This save happens even if the
-  client has turned automatic saves off, because a crash before it can leave nothing to restore.
+  record which files the save has, or if the suspend has failed, they count as changed too.
+  This save happens even if the client has turned automatic saves off, because a crash before
+  it can leave nothing to restore.
 - The note is written last, when the guest has stopped and nobody can cancel the suspend
   any more. That also goes for a suspend that takes over a save for memory
   pressure. Other saves, a failed suspend and one whose last directory sync
