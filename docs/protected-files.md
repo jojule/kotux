@@ -39,6 +39,14 @@ protected files.
 
 ## Directories
 
+There is one mount for each directory, not for each file, and at most 32 with the setup
+tree. The script makes them once per start, and they stay until Linux halts, also across
+a suspend and resume. They have to be there all the time, because the mount is what
+notices that a program opens a protected file, or saves a new one that would otherwise
+end up on the disk. It does nothing while nobody uses the directory. Only access can be
+limited in time: each request that needs a decision goes to the host, which can allow
+it, ask its owner or refuse.
+
 The reply to `KOTUX_SAFE_HELLO` describes one directory.
 
 | Kind | On the host | On the disk |
