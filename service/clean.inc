@@ -126,8 +126,8 @@ static void note_clean(int slot, uint64_t generation, size_t bytes, const Digest
     path(note, -1, CLEAN);
     unlink(note);
     suspended = (struct clean){0};
-    if (describe_disk(slot, generation, &c)) goto forget;
-    const bool described = !describe_set(slot_set(slot), slot, bytes, c.save);
+    if (inject("note disk") || describe_disk(slot, generation, &c)) goto forget;
+    const bool described = !inject("note save") && !describe_set(slot_set(slot), slot, bytes, c.save);
     if (described) suspended = c;
     c.kind = cloned ? CLONED_RAM : SAVED_RAM;
     c.shared = shared;
@@ -167,13 +167,14 @@ static unsigned is_clean(int slot, uint64_t generation, uint64_t disk_bytes, siz
     errno = error;
     return trust;
 }
-// Have the files of the save changed since this process has suspended the machine?
+// Can the files of the save have changed since this process has suspended the machine? If it could not
+// remember what they were then, nobody can say, so they count as changed.
 static bool save_changed(size_t bytes) {
     const int error = errno, slot = suspended.slot;
     struct clean found;
-    const bool same = !suspended.format ||
-        (!describe_disk(slot, suspended.generation, &found) && !describe_set(slot_set(slot), slot, bytes, found.save) &&
-         !memcmp(&found, &suspended, offsetof(struct clean, kind)) && !memcmp(found.save, suspended.save, sizeof found.save));
+    const bool same = suspended.format &&
+        !describe_disk(slot, suspended.generation, &found) && !describe_set(slot_set(slot), slot, bytes, found.save) &&
+        !memcmp(&found, &suspended, offsetof(struct clean, kind)) && !memcmp(found.save, suspended.save, sizeof found.save);
     errno = error;
     return !same;
 }

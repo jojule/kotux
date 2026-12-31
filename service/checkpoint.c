@@ -423,7 +423,7 @@ static int inject(const char *stage) {
     const char *where = getenv("KOTUX_FAULT");
     if (where && !strcmp(stage, where)) {
         if (!strcmp(stage, "full")) return fail(ENOSPC);
-        if (!strcmp(stage, "exchange")) return fail(EIO);
+        if (!strcmp(stage, "exchange") || !strncmp(stage, "note", 4)) return fail(EIO);
         _exit(77);
     }
 #endif
@@ -986,7 +986,7 @@ static int lock_machine(const char *disk, bool create) {
 // The machine is fine, but the files of its last save are not. So the next save must not build on them.
 static void distrust_save(void) {
     store.failed = store.changed = true;
-    report("the last save has changed since the suspend, so the next one is complete");
+    report("the last save may have changed since the suspend, so the next one is complete");
 }
 static int prepare_files(const char *disk, const char *key) {
     if (lock_machine(disk, true)) return -1;

@@ -29,6 +29,8 @@ static struct part_file part_set(const char *set, size_t bytes, int flags) {
     (void)flags;
     return (struct part_file){set, bytes, PART};
 }
+static const char *fault; // This step of a suspend fails.
+static int inject(const char *stage) { return fault && !strcmp(stage, fault) ? (errno = EIO, -1) : 0; }
 static void part_name(char *out, const struct part_file *f, unsigned k) {
     if (k) snprintf(out, PATH_MAX, "%s.%u.ram", f->set, k);
     else snprintf(out, PATH_MAX, "%s.ram", f->set);
@@ -219,6 +221,27 @@ int main(int argc, char **argv) {
         assert(save_changed(RAM) && !forget_clean() && save_changed(RAM));
         suspend();
         assert(!forget_clean() && !save_changed(RAM));
+    }
+    // It could not record the files of the save. Then nobody can say whether they have changed since, so
+    // the next save must not build on them. A failure that is over by then makes no difference.
+    for (kind = CLONE; kind <= BASE; kind++) {
+        const char *faults[] = {"note disk", "note save"}, *files[] = {"2.state", "2.ext4", "2.ram", "2.2.ram"};
+        for (unsigned i = 0; i < 2; i++) {
+            suspend();
+            assert(!forget_clean());
+            fault = faults[i];
+            note_clean(2, 7, RAM, digests, kind == CLONE, kind == CLONE);
+            fault = NULL;
+            assert(trusted(2, 7) == (i ? TRUST_DISK : 0) && save_changed(RAM));
+        }
+        for (unsigned i = 0; i < sizeof files / sizeof *files; i++) {
+            suspend();
+            assert(!forget_clean() && !rename(files[i], "x"));
+            note_clean(2, 7, RAM, digests, false, false);
+            assert(save_changed(RAM) && !rename("x", files[i]) && save_changed(RAM));
+        }
+        suspend();
+        assert(!save_changed(RAM));
     }
     // The clone is not complete.
     kind = CLONE;
