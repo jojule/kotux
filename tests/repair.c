@@ -439,7 +439,7 @@ int main(int argc, char **argv) {
     map_calls = 0;
     stop_in_scan = true;
     assert(round_after_save() && repair.state == NO_COPY && !exists(COPY) && said("") && !stop_in_scan);
-    assert(map_calls <= 256 && !repair.time && !repair.failures);
+    assert(map_calls <= 256 && !repair.scan && !repair.failures);
     assert(round_after_save() && repair.state == COPIED && said("instead of ")); // It counts for nothing.
     assert(map_calls > 1000);
     assert(!use_copy(false));
@@ -451,56 +451,63 @@ int main(int argc, char **argv) {
     for (int n = 0; n < 2; n++) {
         slow_scan = 5 * SECOND;
         assert(round_after_save() && repair.state == NO_COPY && !exists(COPY) && said("") && !left_over);
-        assert(repair.time == (4ULL << n) * SECOND && repair.failures == (unsigned)n + 1 && !round_after_save());
+        assert(repair.scan == (4ULL << n) * SECOND && repair.failures == (unsigned)n + 1 && !round_after_save());
         next_hour();
     }
     slow_scan = 5 * SECOND;
-    assert(round_after_save() && repair.state == COPIED && said("instead of ") && repair.time == 8 * SECOND);
+    assert(round_after_save() && repair.state == COPIED && said("instead of ") && repair.scan == 8 * SECOND);
     assert(!use_copy(false));
     delete_copy();
     next_hour();
     for (int n = 0; n < 4; n++) {
         slow_scan = 60 * SECOND;
-        assert(round_after_save() && repair.state == NO_COPY && repair.time == 16 * SECOND);
+        assert(round_after_save() && repair.state == NO_COPY && repair.scan == 16 * SECOND);
         next_hour();
     }
-    repair.time = repair.failures = 0;
+    repair.scan = repair.failures = 0;
     // The clone takes more than all of the time, as on a busy Mac. A second is left for the repair in
     // any case, so the round is not for nothing.
     slow_clone = 3 * SECOND;
-    assert(round_after_save() && repair.state == COPIED && said("instead of ") && !repair.time);
+    assert(round_after_save() && repair.state == COPIED && said("instead of ") && !repair.scan);
     assert(!use_copy(false));
     delete_copy();
     next_hour();
-    // Storage is so slow that a round ends before it has repaired anything. The next ones get more time.
-    repair.failures = 0;
-    pace = SECOND;
-    int tries = 0;
-    while (round_after_save() && repair.state != COPIED) {
-        assert(++tries < 5 && said("") && repair.time == (2ULL << tries) * SECOND);
+    // Such rounds have changed nothing for the next ones. Only looking at the image may take longer. As
+    // soon as that is fast again, a round has two seconds in all, and so has the one after its exchange.
+    slow_scan = 5 * SECOND;
+    assert(round_after_save() && repair.state == NO_COPY && repair.scan == 4 * SECOND);
+    next_hour();
+    slow_write = SECOND / 2;
+    for (int n = 0; n < 2; n++) {
+        const uint64_t before = skipped;
+        assert(round_after_save() && repair.state == COPIED && said("instead of ") && !repair.scan);
+        assert(skipped - before >= 2 * SECOND && skipped - before < 3 * SECOND);
+        assert(use_copy(true));
+        delete_copy();
+        save();
         next_hour();
     }
-    assert(tries && repair.state == COPIED && said("instead of "));
+    // Also while looking at it takes long, and storage is slow, no more than a second is for writing.
+    repair.scan = 16 * SECOND;
+    slow_scan = 9 * SECOND;
+    const uint64_t before = skipped;
+    assert(round_after_save() && repair.state == COPIED && said("instead of ") && repair.scan == 16 * SECOND);
+    assert(skipped - before >= 10 * SECOND && skipped - before < 11 * SECOND);
     assert(!use_copy(false));
     delete_copy();
     next_hour();
-    // It repairs a little, but too little to use it. That must not go on for ever either.
+    slow_write = repair.scan = repair.failures = 0;
+    // A round repairs little of a large image. That is used all the same, or it would never get better.
     wear(fd, 0, 5 * BLOCK, 32 * PART); // The first blocks are in four pieces each.
     assert(!use_copy(false));
     save();
-    repair.time = repair.failures = tries = 0;
-    pace = SECOND / 1000;
-    slow_write = SECOND;
-    while (round_after_save() && repair.state != COPIED) {
-        assert(++tries < 5 && said(", not used") && repair.time == (2ULL << tries) * SECOND);
-        next_hour();
-    }
-    assert(tries && repair.state == COPIED && said("instead of "));
+    slow_write = SECOND / 2;
+    assert(round_after_save() && repair.state == COPIED && said("wrote 4 MiB"));
     slow_write = 0;
     assert(!use_copy(false));
     delete_copy();
     next_hour();
-    repair.time = repair.failures = 0;
+    repair.failures = 0;
 
     // A round that finds no memory still deletes what a restore has left. Nobody else would.
     assert(!clonefile("disk", COPY, 0) && !clonefile("disk", COPY_IMAGE, 0));
@@ -513,7 +520,7 @@ int main(int argc, char **argv) {
     // Time is up two seconds after the round has begun. That counts as a good round.
     pace = SECOND / 10;
     const uint64_t begun = skipped;
-    assert(round_after_save() && repair.state == COPIED && !repair.time);
+    assert(round_after_save() && repair.state == COPIED && !repair.scan);
     assert(skipped - begun >= 2 * SECOND && skipped - begun < 2 * SECOND + SECOND / 2);
     assert(said("instead of ") && use_copy(true) && repair.state == LEFT_OVER);
     delete_copy();

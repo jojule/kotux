@@ -376,8 +376,10 @@ last flush and the clone for the next save come after it.
    `repair.tmp` to `repair.new`. Each of the two has a block map of its own.
 3. After each block and each longer step, and now and then while it counts the pieces, it
    looks whether the guest runs, writes or gets input, or whether a save, a suspend or a halt
-   has been asked for. Then it ends at once, and what it has done is not used. If the time was
-   too short to gain anything, the next round gets twice as much, up to 16 seconds.
+   has been asked for. Then it ends at once, and what it has done is not used. If two seconds
+   are not even enough to count the pieces, the next round may count for twice as long, up to
+   16 seconds, until it is fast enough again. Counting only reads. The time for writing never
+   grows.
 4. The next cut exchanges `repair.tmp` with the live disk if the guest has not
    written to that since the save. Both hold the same data then. The exchange is one
    rename and one `dup2()`, so host threads and Linux go on with the same

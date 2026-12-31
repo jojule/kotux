@@ -121,7 +121,7 @@ static struct {
     bool begun;          // An earlier round has left worn blocks.
     uint64_t next;       // no round before this
     uint64_t limit;      // This one has no more time after that.
-    uint64_t time;       // for a round, if ROUND_TIME is not enough
+    uint64_t scan;       // how long it may look at the image, if ROUND_TIME is not enough
     unsigned failures;   // rounds in a row that were of little or no use
     bool poor;           // The last one was, because free space is in small pieces too.
 } repair;
@@ -228,9 +228,9 @@ static void make_round(struct round *r) {
     pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
     int to = -1, image = -1, rc = -1;
     unsigned done = 0, least = 0;
-    bool good = false, late = false, enough = false;
-    const uint64_t time = repair.time ? repair.time : ROUND_TIME;
-    repair.limit = RAW_NOW() + time;
+    bool good = false, late = false;
+    const uint64_t begun = RAW_NOW(), scan = repair.scan ? repair.scan : ROUND_TIME;
+    repair.limit = begun + scan;
     repair.poor = false;
     struct span next = {0};
     struct statfs fs;
@@ -245,6 +245,7 @@ static void make_round(struct round *r) {
     if (errno == ECANCELED) goto interrupted;
     if (errno) goto done;
     if (!in_time()) goto interrupted;
+    if (RAW_NOW() - begun < ROUND_TIME) repair.scan = 0; // It is fast enough again.
     // Go on for some time once it has begun, or the next few saves would start it again.
     if (total >= (repair.begun ? worn / 4 : worn)) least = worst_blocks(pieces, r->blocks, total);
     repair.begun = least;
@@ -258,9 +259,9 @@ static void make_round(struct round *r) {
     if ((uint64_t)fs.f_bavail * fs.f_bsize < 4ULL * ROUND_BLOCKS * BLOCK) { errno = ENOSPC; goto done; }
     if ((to = clone_unshared(r->from, COPY, &repair.copy)) < 0) goto done;
     uncached(to);
-    // On slow storage, and with a very large image, most of the time can be gone by now. Then all of
-    // this was for nothing. So whatever it has taken, repair something for half as long.
-    repair.limit = MAX(repair.limit, RAW_NOW() + time / 2);
+    // The repair gets what is left of the two seconds. On slow storage, and with a very large image,
+    // that can be nothing, and then all of this was in vain. So it gets a second at least.
+    repair.limit = MAX(begun + ROUND_TIME, RAW_NOW() + ROUND_TIME / 2);
     for (unsigned i = 0; i < r->blocks && done < ROUND_BLOCKS && !(repair.poor && done >= POOR_BLOCKS); i++) {
         if (pieces[i] < least) continue;
         if (!in_time()) break;
@@ -273,13 +274,15 @@ static void make_round(struct round *r) {
     }
     if (inject("repair") || fsync(to)) goto done;
     // An exchange has its price, and an active guest shouldn't notice any of this.
-    enough = was - is >= total / 50;
-    good = enough && may_go_on();
+    // For a large image a few hundred pieces have to do, or it would never be repaired in short rounds.
+    good = was - is >= MIN(total, worn) / 50 && may_go_on();
     if (good && (image = clone_unshared(to, COPY_IMAGE, &repair.image)) < 0) goto done;
     good = good && !repair.stop;
-interrupted:
     rc = 0;
-    late = !enough && !repair.poor && RAW_NOW() >= repair.limit;
+    goto done;
+interrupted: // while it looked at the image
+    rc = 0;
+    late = RAW_NOW() >= repair.limit;
 done:
     if (rc) {
         good = false;
@@ -289,10 +292,12 @@ done:
         report("disk image in %ld instead of %ld pieces, wrote %u MiB%s%s", total - was + is, total, done,
                repair.poor ? ", free space is in small pieces too" : "", good ? "" : ", not used");
         if (repair.poor || !good) back_off();
-    } else if (late) back_off();
-    // The time was too short for this image. So the next round gets more. That one, too, ends as soon
-    // as anybody wants anything.
-    if (late) repair.time = MIN(2 * time, 8 * ROUND_TIME);
+    } else if (late) {
+        // The time was too short to look at this image. So the next round gets more for that. It only
+        // reads, and ends as soon as anybody wants anything.
+        repair.scan = MIN(2 * scan, 8 * ROUND_TIME);
+        back_off();
+    } else if (least) back_off(); // It has made a copy, but repaired nothing in it.
     if (image >= 0) close(image);
     if (to >= 0) close(to);
     end_plan(r);
@@ -432,5 +437,5 @@ static void end_repair(void) {
     repair.ending = false;
     if (repair.state == COPIED) repair.state = LEFT_OVER;
     delete_copy();
-    repair.next = repair.time = repair.failures = repair.begun = repair.settled = 0;
+    repair.next = repair.scan = repair.failures = repair.begun = repair.settled = 0;
 }
