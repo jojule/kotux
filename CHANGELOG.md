@@ -12,7 +12,7 @@
   [After a finished suspend](docs/checkpoints.md#after-a-finished-suspend).
 - Don't rewrite a fragmented disk image before a restore or a boot any more. That took
   almost 20 s on the same phone. While the guest is idle, repair the worst blocks instead,
-  in rounds of two to three seconds and in a copy that takes the place of the live disk if
+  in rounds of a few seconds and in a copy that takes the place of the live disk if
   the guest has not written to it.
 - Don't copy a fragmented RAM base before a restore either. That took 3 to 7 s for 1 GiB,
   and again at each restore until a save wrote a new base.

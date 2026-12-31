@@ -36,9 +36,9 @@ static _Atomic uint64_t skipped = 1; // The test's own clock. It only moves when
 enum { BLOCK = 1 << 20, PART = 16384, BLOCKS = 64, DATA = 48 * BLOCK, SIZE = BLOCKS * BLOCK };
 typedef unsigned char Digest[CC_SHA256_DIGEST_LENGTH];
 struct record { uint64_t generation, disk_bytes; Digest disk[BLOCKS]; };
-static struct { char disk[PATH_MAX]; int slot; struct record *last; } store;
+static struct { char disk[PATH_MAX]; int slot, disk_error; struct record *last; bool failed, unwritten; bool frozen[BLOCKS]; size_t disk_bytes; } store = {.disk_bytes = SIZE};
 static int kotux_output_fd, kotux_disk_fd = -1, lost;
-static void machine_disk_failed(void) { lost++; }
+static void machine_disk_failed(void) { lost++; store.disk_error = EIO; }
 static int fail(int error) { errno = error; return -1; }
 static bool interrupted;
 static int inject(const char *stage) { (void)stage; return interrupted ? fail(EINTR) : 0; }
@@ -97,10 +97,14 @@ static atomic_int asked;
 static uint64_t pace = SECOND / 1000; // The repair asks once per block, which takes this long.
 static int cut_after = INT_MAX;
 static bool guest_idle(void);
+static bool in_round(void);
+static uint64_t slow_write; // Each block that a round writes takes so long.
+static void repair_stop(void);
 static int full_io(int fd, void *bytes, size_t size, off_t at, bool writing) {
     int *left = writing ? &writes_until_error : &reads_until_error;
     if (*left != INT_MAX && !(*left)--) return fail(writing ? ENOSPC : EIO);
     if (writing && bad_write && !--bad_write) at ^= PART; // It ends up in the wrong place.
+    if (writing && in_round()) skipped += slow_write;
     if (writing) place(fd, at, size, true);
     return (writing ? pwrite(fd, bytes, size, at) : pread(fd, bytes, size, at)) != (ssize_t)size;
 }
@@ -114,6 +118,9 @@ static int test_statfs(const char *file, struct statfs *fs) {
     fs->f_bavail = (crowded ? 7ULL : 9ULL) * 1024 * BLOCK / fs->f_bsize;
     return rc;
 }
+static int map_calls, all_map_calls;
+static bool stop_in_scan, no_memory;
+static uint64_t slow_scan;  // The first look at an image takes so long.
 static int test_fcntl(int fd, int command, ...) {
     va_list args;
     va_start(args, command);
@@ -127,6 +134,13 @@ static int test_fcntl(int fd, int command, ...) {
     }
     if (command == F_LOG2PHYS_EXT) {
         struct log2phys *map = (void *)argument;
+        all_map_calls++;
+        if (in_round()) { // not when the test itself counts pieces
+            map_calls++;
+            if (stop_in_scan) stop_in_scan = false, repair_stop();
+            skipped += slow_scan;
+            slow_scan = 0;
+        }
         const int64_t *file = layout_of(fd)->place;
         const off_t at = map->l2p_devoffset, end = at + map->l2p_contigbytes;
         int i = at / PART;
@@ -139,7 +153,12 @@ static int test_fcntl(int fd, int command, ...) {
     }
     return fcntl(fd, command, argument);
 }
+static uint64_t slow_clone; // The next one takes so long.
 static int test_clone(int fd, int folder, const char *name, uint32_t flags) {
+    if (in_round()) {
+        skipped += slow_clone;
+        slow_clone = 0;
+    }
     int rc = no_clone ? fail(ENOSPC) : fclonefileat(fd, folder, name, flags);
     if (!rc) same_places(fd, name);
     return rc;
@@ -166,6 +185,7 @@ static bool copy_map(int fd) {
 }
 static int test_dup2(int from, int to) { return no_descriptor ? fail(EINTR) : dup2(from, to); }
 static int test_fsync(int fd) { return no_flush ? fail(EIO) : fsync(fd); }
+static void *test_malloc(size_t size) { return no_memory && size == BLOCK ? (errno = ENOMEM, NULL) : malloc(size); }
 #define fstatfs test_fstatfs
 #define statfs(file, fs) test_statfs(file, fs)
 #define fcntl test_fcntl
@@ -174,8 +194,12 @@ static int test_fsync(int fd) { return no_flush ? fail(EIO) : fsync(fd); }
 #define dup2 test_dup2
 #define fsync test_fsync
 #define lseek test_lseek
+#define malloc test_malloc
 #include "repair.inc"
+#undef malloc
 #undef lseek
+static bool in_round(void) { return repair.state == BUSY; }
+static void repair_stop(void) { repair.stop = true; }
 static bool guest_idle(void) {
     skipped += pace;
     if (cut_after != INT_MAX && !--cut_after) cut_after = INT_MAX, repair.stop = true;
@@ -188,6 +212,19 @@ static bool guest_idle(void) {
 #undef renamex_np
 #undef dup2
 #undef fsync
+
+// The caller of the exchange in a cut
+static struct { pthread_mutex_t file; } flushes = {PTHREAD_MUTEX_INITIALIZER};
+static atomic_uint disk_state;
+static int disk_hash(int fd, const struct record *r, bool compare) { (void)fd, (void)r, (void)compare; return 0; }
+static int clone_fd(int from, const char *to) { unlink(to); return clone_file(from, to); }
+static int clone_slot(int from, const char *suffix, const char *to, size_t size) {
+    char source[PATH_MAX];
+    path(source, from, suffix);
+    int fd = exact(source, size, O_RDONLY), rc = clone_fd(fd, to);
+    return close(fd) || rc ? -1 : 0;
+}
+#include "clonedisk.inc"
 
 static char data[SIZE], read_back[SIZE]; // the end stays a hole
 static struct record saved;
@@ -207,7 +244,7 @@ static long pieces(const char *file) {
     const bool was = blind;
     int fd = opened(file);
     blind = false;
-    long count = file_pieces(fd, 0, SIZE, NULL);
+    long count = file_pieces(fd, 0, SIZE, NULL, NULL);
     assert(!errno && !close(fd));
     blind = was;
     return count;
@@ -311,13 +348,13 @@ int main(int argc, char **argv) {
     // Holes are no pieces, whether the system describes them or not. The first piece of a
     // range counts, the ones after holes don't.
     fd = opened("disk");
-    assert(file_pieces(fd, 6 * BLOCK, 7 * BLOCK, NULL) == 0 && !errno);
-    assert(file_pieces(fd, 7 * BLOCK, 8 * BLOCK, NULL) <= 3 && !errno); // instead of 8
-    assert(file_pieces(fd, DATA, SIZE, NULL) == 0 && !errno);
+    assert(file_pieces(fd, 6 * BLOCK, 7 * BLOCK, NULL, NULL) == 0 && !errno);
+    assert(file_pieces(fd, 7 * BLOCK, 8 * BLOCK, NULL, NULL) <= 3 && !errno); // instead of 8
+    assert(file_pieces(fd, DATA, SIZE, NULL, NULL) == 0 && !errno);
     no_map_of_holes = true;
-    assert(file_pieces(fd, 6 * BLOCK, 7 * BLOCK, NULL) == 0 && !errno);
-    assert(file_pieces(fd, 7 * BLOCK, 8 * BLOCK, NULL) <= 3 && !errno); // instead of 8
-    assert(file_pieces(fd, DATA, SIZE, NULL) == 0 && !errno);
+    assert(file_pieces(fd, 6 * BLOCK, 7 * BLOCK, NULL, NULL) == 0 && !errno);
+    assert(file_pieces(fd, 7 * BLOCK, 8 * BLOCK, NULL, NULL) <= 3 && !errno); // instead of 8
+    assert(file_pieces(fd, DATA, SIZE, NULL, NULL) == 0 && !errno);
     no_map_of_holes = false;
 
     // Data and holes, asked for piece by piece. One search per stretch of data is enough:
@@ -398,10 +435,87 @@ int main(int argc, char **argv) {
     }
     crumbs = repair.failures = 0;
 
-    // Time is up after two seconds. That counts as a good round.
-    pace = 2 * SECOND / 5;
-    assert(round_after_save() && repair.state == COPIED && said("wrote 4 MiB"));
-    assert(use_copy(true) && repair.state == LEFT_OVER);
+    // Somebody wants something while the round still looks at the image. It ends soon after that.
+    map_calls = 0;
+    stop_in_scan = true;
+    assert(round_after_save() && repair.state == NO_COPY && !exists(COPY) && said("") && !stop_in_scan);
+    assert(map_calls <= 256 && !repair.time && !repair.failures);
+    assert(round_after_save() && repair.state == COPIED && said("instead of ")); // It counts for nothing.
+    assert(map_calls > 1000);
+    assert(!use_copy(false));
+    delete_copy();
+    next_hour();
+    repair.failures = 0;
+    // Looking at it takes longer than a round may. Then nothing is copied, and the next rounds get
+    // more time, until it is enough.
+    for (int n = 0; n < 2; n++) {
+        slow_scan = 5 * SECOND;
+        assert(round_after_save() && repair.state == NO_COPY && !exists(COPY) && said("") && !left_over);
+        assert(repair.time == (4ULL << n) * SECOND && repair.failures == (unsigned)n + 1 && !round_after_save());
+        next_hour();
+    }
+    slow_scan = 5 * SECOND;
+    assert(round_after_save() && repair.state == COPIED && said("instead of ") && repair.time == 8 * SECOND);
+    assert(!use_copy(false));
+    delete_copy();
+    next_hour();
+    for (int n = 0; n < 4; n++) {
+        slow_scan = 60 * SECOND;
+        assert(round_after_save() && repair.state == NO_COPY && repair.time == 16 * SECOND);
+        next_hour();
+    }
+    repair.time = repair.failures = 0;
+    // The clone takes more than all of the time, as on a busy Mac. A second is left for the repair in
+    // any case, so the round is not for nothing.
+    slow_clone = 3 * SECOND;
+    assert(round_after_save() && repair.state == COPIED && said("instead of ") && !repair.time);
+    assert(!use_copy(false));
+    delete_copy();
+    next_hour();
+    // Storage is so slow that a round ends before it has repaired anything. The next ones get more time.
+    repair.failures = 0;
+    pace = SECOND;
+    int tries = 0;
+    while (round_after_save() && repair.state != COPIED) {
+        assert(++tries < 5 && said("") && repair.time == (2ULL << tries) * SECOND);
+        next_hour();
+    }
+    assert(tries && repair.state == COPIED && said("instead of "));
+    assert(!use_copy(false));
+    delete_copy();
+    next_hour();
+    // It repairs a little, but too little to use it. That must not go on for ever either.
+    wear(fd, 0, 5 * BLOCK, 32 * PART); // The first blocks are in four pieces each.
+    assert(!use_copy(false));
+    save();
+    repair.time = repair.failures = tries = 0;
+    pace = SECOND / 1000;
+    slow_write = SECOND;
+    while (round_after_save() && repair.state != COPIED) {
+        assert(++tries < 5 && said(", not used") && repair.time == (2ULL << tries) * SECOND);
+        next_hour();
+    }
+    assert(tries && repair.state == COPIED && said("instead of "));
+    slow_write = 0;
+    assert(!use_copy(false));
+    delete_copy();
+    next_hour();
+    repair.time = repair.failures = 0;
+
+    // A round that finds no memory still deletes what a restore has left. Nobody else would.
+    assert(!clonefile("disk", COPY, 0) && !clonefile("disk", COPY_IMAGE, 0));
+    repair.state = LEFT_OVER;
+    no_memory = true;
+    failing("could not repair the disk image - Cannot allocate memory");
+    no_memory = false;
+    assert(!exists(COPY) && !exists(COPY_IMAGE));
+
+    // Time is up two seconds after the round has begun. That counts as a good round.
+    pace = SECOND / 10;
+    const uint64_t begun = skipped;
+    assert(round_after_save() && repair.state == COPIED && !repair.time);
+    assert(skipped - begun >= 2 * SECOND && skipped - begun < 2 * SECOND + SECOND / 2);
+    assert(said("instead of ") && use_copy(true) && repair.state == LEFT_OVER);
     delete_copy();
     pace = SECOND / 1000;
     save();
@@ -409,15 +523,19 @@ int main(int argc, char **argv) {
     // A round ends when the guest wants something. It doesn't delete its copy at once, because
     // the guest could notice that.
     // plan_round() has asked once before that.
-    // Then it asks after each step that takes long, and once before each block.
-    for (int n = 1; n < 8; n++) {
+    // Then it asks after each step that takes long, now and then while it looks at the image, and
+    // once before each block.
+    all_map_calls = 0;
+    (void)pieces(image());
+    const int first = 3 + all_map_calls / 256;
+    for (int n = 1; n < first + 5; n++) {
         idle_for = n % 2 ? n : INT_MAX;
         cut_after = n % 2 ? INT_MAX : n; // The same if a cut comes, which ends the round as well.
         assert(round_after_save() && repair.state == NO_COPY && !exists(COPY));
-        assert(left_over == (n >= 3));
+        assert(left_over == (n >= first));
         char blocks[40];
-        snprintf(blocks, sizeof blocks, "wrote %d MiB, not used", n - 3);
-        assert(said(n < 4 ? "" : blocks));
+        snprintf(blocks, sizeof blocks, "wrote %d MiB, not used", n - first);
+        assert(said(n <= first ? "" : blocks));
         next_hour();
     }
     idle_for = INT_MAX;
@@ -472,9 +590,12 @@ int main(int argc, char **argv) {
     assert(round_after_save() && repair.state == COPIED && said("disk image in "));
     no_descriptor = true;
     no_return = 2;
-    assert(!use_copy(true) && lost == 1 && !no_return);
+    // The save that has tried it fails, although the image of the one before is still in reach.
+    bool is_live = true;
+    assert(clone_disk("8.ext4", &is_live) == -1 && errno == EIO && lost == 1 && !no_return && !exists("8.ext4"));
+    assert(repair.state == LEFT_OVER);
     no_descriptor = false;
-    lost = 0;
+    lost = store.disk_error = 0;
     assert(!fstat(kotux_disk_fd, &st) && st.st_ino == live && !renamex_np(COPY, "disk", RENAME_SWAP) && inode("disk") == live);
     delete_copy();
     next_hour();
@@ -524,7 +645,7 @@ int main(int argc, char **argv) {
         save();
         int rounds = 0;
         cut_after = INT_MAX;
-        pace = 2 * SECOND / 14;
+        pace = 2 * SECOND / 26; // for about 14 blocks, after looking at the image
         // In the second pass, the first blocks fall into small pieces of free space. That
         // round is of little use and the next one waits, but there is an end to it.
         crumbs = n == 1 ? 8 * 64 : 0;

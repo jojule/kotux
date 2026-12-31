@@ -94,7 +94,8 @@ static struct {
     bool failed;             // the last save did, so don't build on the one before
     uint64_t rewrite;        // when a base may next be written out in full
     int sync_error; // from flushing files before the pause
-    uint64_t last_cut, saved_cut, deadline, activity;
+    uint64_t last_cut, saved_cut, deadline;
+    _Atomic uint64_t activity; // A round reads it while the next cut sets it.
     unsigned idle;
     uint64_t rest, due; // when the rest ends, and when a save was first due after the cut
     size_t written;     // by the last save
@@ -421,6 +422,7 @@ static int inject(const char *stage) {
     const char *where = getenv("KOTUX_FAULT");
     if (where && !strcmp(stage, where)) {
         if (!strcmp(stage, "full")) return fail(ENOSPC);
+        if (!strcmp(stage, "exchange")) return fail(EIO);
         _exit(77);
     }
 #endif
@@ -716,39 +718,7 @@ static void discard_failed(int slot) {
     errno = error;
 }
 
-// If the guest has not written to its disk since the last cut, the image of
-// that cut has the same contents. Clone it and leave the live disk alone,
-// unless a save has failed since. That image could be the reason.
-static int clone_disk(const char *file, bool *live) {
-    bool same = store.last && !store.failed;
-    for (unsigned i = 0; i < BLOCKS && same; ++i) same = !store.frozen[i];
-    store.unwritten = same;
-    // A round of the repair has prepared a new live disk and a new image. Each has a block
-    // map of its own, so nobody waits for a copy of one after this. A flush of the old file
-    // must not run now, or the exchange waits for it.
-    bool repaired = false;
-    if (!pthread_mutex_trylock(&flushes.file)) {
-        repaired = use_copy(same);
-        if (repaired) disk_state = 0;
-        pthread_mutex_unlock(&flushes.file);
-    }
-#ifdef KOTUX_TESTING
-    if (same && getenv("KOTUX_AUDIT")) {
-        if (disk_hash(kotux_disk_fd, store.last, true)) return -1;
-        fprintf(stderr, "audit unchanged disk%s\n", repaired ? " after a repair" : "");
-    }
-#endif
-    *live = !same || (repaired ? use_image(file) : clone_slot(store.slot, "ext4", file, store.disk_bytes));
-#ifdef KOTUX_TESTING
-    if (repaired && getenv("KOTUX_AUDIT")) {
-        int fd = open(file, O_RDONLY);
-        if (*live || disk_hash(fd, store.last, true)) return -1;
-        close(fd);
-        fprintf(stderr, "audit repaired image\n");
-    }
-#endif
-    return *live ? clone_fd(kotux_disk_fd, file) : 0;
-}
+#include "clonedisk.inc"
 
 static int commit(bool background) {
     repair.stop = true; // A round that goes on from here is of no use.
@@ -1473,6 +1443,7 @@ static void *save_worker(void *arg) {
     struct round round;
     const bool idle = job.background && !error && !job.operation && store.idle >= 8 &&
         store.unwritten && plan_round(&round);
+    if (idle) repair.working = true;
     const bool quiet = store.idle > 4;
     if (job.background) {
         if (!released) unfreeze(); // failure before capture finished
@@ -1494,9 +1465,12 @@ static void *save_worker(void *arg) {
     // happens within a minute, or at once if less than 8 GiB are free.
     if (idle) {
         make_round(&round);
-        while (kotux_state == 3) usleep(10000);
-        if (guest_idle()) delete_copy();
-        else delete_soon();
+        while (kotux_state == 3 && !repair.ending) usleep(10000);
+        if (!repair.ending) { // Otherwise end_repair() deletes it, and the counters of the guest go away.
+            if (guest_idle()) delete_copy();
+            else delete_soon();
+        }
+        repair.working = false;
     } else if (!job.background) delete_copy_later();
     else if (quiet || error) delete_copy();
     else delete_soon();

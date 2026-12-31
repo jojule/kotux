@@ -49,13 +49,16 @@ static int copy_range(int in, int out, void *buf, off_t at, off_t limit, struct 
 
 // Into how many pieces is this part of the file broken? Don't count breaks at holes,
 // since a copy would still have them. If there is a list, also count how many begin in
-// each block. errno is 0 unless counting fails.
-static long file_pieces(int fd, off_t at, const off_t end, uint16_t *blocks) {
+// each block. errno is 0 unless counting fails. For a whole image this can take long, so ask
+// go_on() now and then, and end with ECANCELED if it says no.
+static long file_pieces(int fd, off_t at, const off_t end, uint16_t *blocks, bool (*go_on)(void)) {
     long count = 0;
+    unsigned calls = 0;
     int error = 0;
     off_t next = -1;
     bool hole = false;
     while (at < end && !error) {
+        if (go_on && ++calls % 256 == 0 && !go_on()) { error = ECANCELED; break; }
         struct log2phys map = {.l2p_contigbytes = end - at, .l2p_devoffset = at};
         errno = 0;
         if (fcntl(fd, F_LOG2PHYS_EXT, &map) || map.l2p_contigbytes <= 0) {
@@ -111,10 +114,14 @@ static struct {
     atomic_bool stop;
     atomic_bool settled; // Nothing is worn, and the guest has not written since.
     atomic_bool waiting; // A thread will delete what is left over.
+    atomic_bool working; // The thread of a round has not ended yet. It asks whether the guest is idle.
+    atomic_bool ending;  // The guest has stopped for good.
     uint64_t generation; // of the save that the copy was made from
     ino_t copy, image;   // the files that the round has made
     bool begun;          // An earlier round has left worn blocks.
     uint64_t next;       // no round before this
+    uint64_t limit;      // This one has no more time after that.
+    uint64_t time;       // for a round, if ROUND_TIME is not enough
     unsigned failures;   // rounds in a row that were of little or no use
     bool poor;           // The last one was, because free space is in small pieces too.
 } repair;
@@ -128,6 +135,7 @@ static bool guest_idle(void);
 static bool copy_map(int fd);
 // Ask this after each step that takes long.
 static bool may_go_on(void) { return !repair.stop && guest_idle(); }
+static bool in_time(void) { return may_go_on() && RAW_NOW() < repair.limit; }
 
 static void rest_repair(unsigned minutes) { repair.next = RAW_NOW() + minutes * 60 * SECOND; }
 // Wait longer after each round that was of no use, up to an hour.
@@ -220,18 +228,23 @@ static void make_round(struct round *r) {
     pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
     int to = -1, image = -1, rc = -1;
     unsigned done = 0, least = 0;
-    bool good = false;
+    bool good = false, late = false, enough = false;
+    const uint64_t time = repair.time ? repair.time : ROUND_TIME;
+    repair.limit = RAW_NOW() + time;
     repair.poor = false;
     struct span next = {0};
     struct statfs fs;
+    // These can be the files of an earlier round or of a restore, and nobody else deletes them now.
+    // So this comes first, whatever goes wrong after it.
+    unlink_copies();
     uint16_t *pieces = calloc(r->blocks, sizeof *pieces);
     unsigned char *buf = malloc(BLOCK);
     if (!pieces || !buf) goto done;
-    unlink_copies();
-    if (!may_go_on()) goto interrupted;
-    total = file_pieces(r->from, 0, (off_t)r->blocks * BLOCK, pieces);
+    if (!in_time()) goto interrupted;
+    total = file_pieces(r->from, 0, (off_t)r->blocks * BLOCK, pieces, in_time);
+    if (errno == ECANCELED) goto interrupted;
     if (errno) goto done;
-    if (!may_go_on()) goto interrupted;
+    if (!in_time()) goto interrupted;
     // Go on for some time once it has begun, or the next few saves would start it again.
     if (total >= (repair.begun ? worn / 4 : worn)) least = worst_blocks(pieces, r->blocks, total);
     repair.begun = least;
@@ -245,24 +258,28 @@ static void make_round(struct round *r) {
     if ((uint64_t)fs.f_bavail * fs.f_bsize < 4ULL * ROUND_BLOCKS * BLOCK) { errno = ENOSPC; goto done; }
     if ((to = clone_unshared(r->from, COPY, &repair.copy)) < 0) goto done;
     uncached(to);
-    const uint64_t limit = RAW_NOW() + ROUND_TIME;
+    // On slow storage, and with a very large image, most of the time can be gone by now. Then all of
+    // this was for nothing. So whatever it has taken, repair something for half as long.
+    repair.limit = MAX(repair.limit, RAW_NOW() + time / 2);
     for (unsigned i = 0; i < r->blocks && done < ROUND_BLOCKS && !(repair.poor && done >= POOR_BLOCKS); i++) {
         if (pieces[i] < least) continue;
-        if (!may_go_on() || RAW_NOW() >= limit) break;
+        if (!in_time()) break;
         const off_t at = (off_t)i * BLOCK;
         if (mend_block(r, to, i, buf, &next)) goto done;
         was += pieces[i];
-        is += file_pieces(to, at, at + BLOCK, NULL);
+        is += file_pieces(to, at, at + BLOCK, NULL, NULL);
         repair.poor = is > was / 2;
         done++;
     }
     if (inject("repair") || fsync(to)) goto done;
     // An exchange has its price, and an active guest shouldn't notice any of this.
-    good = was - is >= total / 50 && may_go_on();
+    enough = was - is >= total / 50;
+    good = enough && may_go_on();
     if (good && (image = clone_unshared(to, COPY_IMAGE, &repair.image)) < 0) goto done;
     good = good && !repair.stop;
 interrupted:
     rc = 0;
+    late = !enough && !repair.poor && RAW_NOW() >= repair.limit;
 done:
     if (rc) {
         good = false;
@@ -272,7 +289,10 @@ done:
         report("disk image in %ld instead of %ld pieces, wrote %u MiB%s%s", total - was + is, total, done,
                repair.poor ? ", free space is in small pieces too" : "", good ? "" : ", not used");
         if (repair.poor || !good) back_off();
-    }
+    } else if (late) back_off();
+    // The time was too short for this image. So the next round gets more. That one, too, ends as soon
+    // as anybody wants anything.
+    if (late) repair.time = MIN(2 * time, 8 * ROUND_TIME);
     if (image >= 0) close(image);
     if (to >= 0) close(to);
     end_plan(r);
@@ -298,9 +318,9 @@ static bool use_copy(bool unchanged) {
     bool used = fd >= 0 && !fstat(fd, &st) && st.st_ino == repair.copy && !flock(fd, LOCK_EX | LOCK_NB) &&
         !renamex_np(copy, store.disk, RENAME_SWAP);
     // All host threads and Linux go on with the same descriptor.
-    if (used && (lstat(store.disk, &st) || st.st_ino != repair.copy || dup2(fd, kotux_disk_fd) < 0)) {
+    if (used && (lstat(store.disk, &st) || st.st_ino != repair.copy || inject("exchange") || dup2(fd, kotux_disk_fd) < 0)) {
         used = false;
-        if (renamex_np(copy, store.disk, RENAME_SWAP)) machine_disk_failed();
+        if (inject("exchange") || renamex_np(copy, store.disk, RENAME_SWAP)) machine_disk_failed();
     }
     if (fd >= 0) close(fd);
     if (!used) back_off();
@@ -407,9 +427,10 @@ static void set_previous_aside(void) {
 
 // The guest has stopped for good, and no save runs any more.
 static void end_repair(void) {
-    repair.stop = true;
-    while (repair.state == BUSY) usleep(1000);
+    repair.stop = repair.ending = true;
+    while (repair.state == BUSY || repair.working) usleep(1000);
+    repair.ending = false;
     if (repair.state == COPIED) repair.state = LEFT_OVER;
     delete_copy();
-    repair.next = repair.failures = repair.begun = repair.settled = 0;
+    repair.next = repair.time = repair.failures = repair.begun = repair.settled = 0;
 }

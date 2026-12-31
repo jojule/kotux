@@ -354,24 +354,26 @@ phone with 30000 pieces and 0.4 s with 116000. Checking such an image after a
 crash takes up to twice as long.
 
 No start waits for a repair. An image with 20000 pieces or more is repaired
-while the guest is idle, in short rounds. Each writes for up to two seconds. With the
-copies of the block map it took up to three on a phone.
+while the guest is idle, in short rounds. Each has two seconds from its beginning, but at least
+one for writing. That is a target, because a single call to APFS can't be interrupted, and the
+last flush and the clone for the next save come after it.
 
 1. A round follows an automatic save if the guest has done nothing for about ten
    seconds and has not written to its disk since the save before. The thread
    that made the save goes on with it, at low priority. It needs 2 GiB of free
    space, and it doesn't begin during a call, under memory pressure, on a hot
    device or in low power mode.
-2. It clones the image of that save to `repair.tmp` and counts how many pieces
-   begin in each block of 1 MiB. It takes the worst blocks, up to 512 in a round,
+2. It counts how many pieces of the image of that save begin in each block of 1 MiB, and
+   clones the image to `repair.tmp`. It takes the worst blocks, up to 512 in a round,
    and leaves out blocks in fewer than four pieces. For each of them it frees the
    block in the clone, writes it in one go, reads it back and compares it with the
    digest in the saved state. Writing a block again without freeing it doesn't
    help, because APFS keeps the borders of its pieces. At the end it clones
    `repair.tmp` to `repair.new`. Each of the two has a block map of its own.
-3. After each block and each longer step it looks whether the guest runs, writes or
-   gets input, or whether a save, a suspend or a halt has been asked for. Then it
-   ends at once, and what it has done is not used.
+3. After each block and each longer step, and now and then while it counts the pieces, it
+   looks whether the guest runs, writes or gets input, or whether a save, a suspend or a halt
+   has been asked for. Then it ends at once, and what it has done is not used. If the time was
+   too short to gain anything, the next round gets twice as much, up to 16 seconds.
 4. The next cut exchanges `repair.tmp` with the live disk if the guest has not
    written to that since the save. Both hold the same data then. The exchange is one
    rename and one `dup2()`, so host threads and Linux go on with the same
@@ -384,10 +386,12 @@ copies of the block map it took up to three on a phone.
    pieces are in blocks that are worth it.
 
 The published images never change. The live disk only does in a cut, and only for a
-complete file with the same data. Before and after the exchange the service makes sure
+complete file with the same data. If the exchange can neither be finished nor undone, this save
+fails and so does every later one of this process. Before and after the exchange the service makes sure
 that the names stand for the files that the round has made. If the process ends in
 between, the next start uses the published save as always. Breaks at holes don't count as
-pieces, because a copy would keep them. Each round writes a line to the console.
+pieces, because a copy would keep them. Each round that has written something also writes a line
+to the console.
 
 With automatic saves off there are no rounds. Such a guest wears its image out far more
 slowly, because each suspend makes only one clone.
