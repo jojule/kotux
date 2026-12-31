@@ -198,12 +198,31 @@ int main(int argc, char **argv) {
         int fd = open(CLEAN_DIGESTS, O_RDONLY);
         assert(fd >= 0 && read(fd, bytes, sizeof digests) == sizeof digests && !memcmp(bytes, digests, sizeof digests) && !close(fd));
     }
+    // The process that has suspended the machine goes on with it. It has RAM and the disk, so only the
+    // files that the next save builds on count. Without a note there is nothing to compare them with.
+    for (kind = CLONE; kind <= BASE; kind++) {
+        const char *files[] = {"2.ram", "2.2.ram", "2.ext4", "2.state"};
+        for (unsigned i = 0; i < sizeof files / sizeof *files; i++) {
+            suspend();
+            assert(!save_changed(2, 7, SIZE, RAM));
+            change(files[i], i == 3 ? STATE - 1 : 60, 1); // The signature is at the end of the state.
+            assert(save_changed(2, 7, SIZE, RAM));
+        }
+        suspend();
+        create("2.journal", 5000);
+        assert(save_changed(2, 7, SIZE, RAM));
+        suspend();
+        if (kind == CLONE) change("clean.1.ram", 5000, 1);
+        assert(!save_changed(2, 7, SIZE, RAM));
+        change("2.ram", 60, 1);
+        assert(!forget_clean() && !save_changed(2, 7, SIZE, RAM));
+    }
     // The clone is not complete.
     kind = CLONE;
     suspend();
     assert(!unlink("clean.2.ram"));
     note_clean(2, 7, RAM, digests, true, false);
-    assert(trusted(2, 7) == TRUST_DISK);
+    assert(trusted(2, 7) == TRUST_DISK && !save_changed(2, 7, SIZE, RAM));
     // One of an earlier suspend is still there.
     note_clean(2, 7, RAM, digests, false, false);
     assert(is_clean(2, 7, SIZE, RAM, &noted) == ALL && noted.kind == SAVED_RAM);

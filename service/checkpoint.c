@@ -92,7 +92,7 @@ static struct {
     bool unwritten;          // The guest had not written to its disk since the last save.
     bool cloned;             // The last suspend has kept its clone of RAM. See clean.inc.
     bool failed;             // the last save did, so don't build on the one before
-    bool changed;            // Somebody has changed that one while the machine was suspended.
+    _Atomic bool changed;    // Somebody has changed that one while the machine was suspended.
     uint64_t rewrite;        // when a base may next be written out in full
     int sync_error; // from flushing files before the pause
     uint64_t last_cut, saved_cut, deadline;
@@ -983,6 +983,11 @@ static int lock_machine(const char *disk, bool create) {
     return 0;
 }
 
+// The machine is fine, but the files of its last save are not. So the next save must not build on them.
+static void distrust_save(void) {
+    store.failed = store.changed = true;
+    report("the last save has changed since the suspend, so the next one is complete");
+}
 static int prepare_files(const char *disk, const char *key) {
     if (lock_machine(disk, true)) return -1;
     char file[PATH_MAX];
@@ -1014,8 +1019,8 @@ static int prepare_files(const char *disk, const char *key) {
     store.rewrite = 0;
     store.force_full = false;
     // RAM is fine then, but its files in the save are not. The next save must not build on them.
-    store.failed = store.changed;
-    if (store.changed) report("the saved RAM has changed since the suspend, so the next save is a complete one");
+    if (store.changed) distrust_save();
+    else store.failed = false;
     if (!store.last) {
         // Never truncate a file that a paused predecessor may still have mapped.
         if (choose_part()) return -1;
@@ -1568,12 +1573,15 @@ uint64_t kotux_check_guest(void) {
     }
     return (now - poll) / 1000000;
 }
+// After a changed save the machine needs a good one, also if the user makes all others.
+static bool only_requested_saves(void) { return machine_manual_snapshots() && !store.changed; }
+
 static int save_due(uint64_t now, bool active, bool deferred) {
     if (kotux_state == 3) return 0;
     can_recheck = false;
     attempt = committed + 1;
     if (request) goto sync;
-    if (machine_manual_snapshots()) {
+    if (only_requested_saves()) {
         if (pack.held) pack_reset(false);
         return 0;
     }
@@ -1667,7 +1675,7 @@ int kotux_after_sync(void) {
     }
     if (can_recheck && !request && !pressure) {
         unsigned delay = interaction_wait(RAW_NOW());
-        if (!request && !pressure && (delay || machine_manual_snapshots())) {
+        if (!request && !pressure && (delay || only_requested_saves())) {
             skipped_sync = true;
             record_phase(KOTUX_SKIPPED, delay);
             return 0;
@@ -1796,6 +1804,8 @@ int kotux_continue(void) {
 #endif
     pthread_mutex_lock(&sleeping);
     int error = (kotux_state == 4 || kotux_state == 5) ? relock_machine() : EINVAL;
+    if (!error && kotux_state == 4 && store.last &&
+        save_changed(store.slot, store.last->generation, store.disk_bytes, kotux_ram_bytes())) distrust_save();
     if (!error && (forget_clean() || kotux_open_network())) {
         error = errno;
         unlock_machine();

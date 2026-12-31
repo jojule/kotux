@@ -160,3 +160,9 @@ static unsigned is_clean(int slot, uint64_t generation, uint64_t disk_bytes, siz
     errno = error;
     return trust;
 }
+// Have the files of a save changed since the suspend that is over now? Without a note nobody can say.
+static bool save_changed(int slot, uint64_t generation, uint64_t disk_bytes, size_t bytes) {
+    struct clean noted = {.kind = NO_RAM};
+    const unsigned trust = is_clean(slot, generation, disk_bytes, bytes, &noted);
+    return noted.kind != NO_RAM && (~trust & (TRUST_DISK | TRUST_SAVE));
+}

@@ -170,7 +170,9 @@ and nobody writes to them after that. So a suspend leaves a signed note in the f
   the restore clones that as always.
 - If the base or the journal has changed but the clone has not, the guest goes on with the
   clone. The next save doesn't build on those files. It writes all of RAM and the whole disk
-  image anew, and the save before the changed one stays as its fallback.
+  image anew, and the save before the changed one stays as its fallback. The same goes for a
+  machine that continues in the process that has suspended it. This save happens even if the
+  client has turned automatic saves off, because a crash before it can leave nothing to restore.
 - The note is written last, when the guest has stopped and nobody can cancel the suspend
   any more. That also goes for a suspend that takes over a save for memory
   pressure. Other saves, a failed suspend and one whose last directory sync
