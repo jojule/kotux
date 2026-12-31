@@ -226,6 +226,9 @@ static int safe_request(struct dentry *d, u64 handle, struct ios_request req,
 		.version = KOTUX_SAFE_V3, .mount_id = safe_state(d->d_sb)->id, .handle = handle,
 	};
 	const bool object = req.operation != KOTUX_SAFE_HELLO && req.operation != IOS_LIST;
+	// access() looks up a path with other credentials, and that needs the targets of links.
+	const bool lookup = req.operation == IOS_STAT ||
+		(req.operation == IOS_READ && !handle && current_cred() != current_real_cred());
 	u64 forgotten = 0;
 	char *buf, *name;
 	int err;
@@ -244,12 +247,10 @@ static int safe_request(struct dentry *d, u64 handle, struct ios_request req,
 	err = -ENAMETOOLONG;
 	if (name - buf < sizeof(origin))
 		goto out;
-	// access() looks up a path with other credentials. That needs no more than names
-	// and the targets of links. And the children of a program that close its files must
-	// not push others out of the table of processes.
-	err = safe_origin(&origin, req.operation != IOS_STAT &&
-			  (req.operation != IOS_READ || handle) &&
-			  (req.operation != IOS_SYNC || !(req.flags & KOTUX_SAFE_CLOSE)), &forgotten);
+	// The children of a program that close its files must not push others out of the
+	// table of processes.
+	err = safe_origin(&origin, !lookup && (req.operation != IOS_SYNC ||
+					       !(req.flags & KOTUX_SAFE_CLOSE)), &forgotten);
 	safe_exited(forgotten);
 	if (err)
 		goto out;

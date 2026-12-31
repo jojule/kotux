@@ -92,6 +92,11 @@ in Linux, a program can read the memory of others that run as the same user, als
 one that the owner has approved. Names aren't secret either: `inotify` and
 `/proc/PID/fd` show those that other programs of the same user use.
 
+Sizes, dates and permissions come from `IOS_STAT`, which any program can cause. The
+target of a symbolic link is a request of its own with the process that asks, so a host
+can treat it as contents. It then has to answer it for every path through the link. A
+host that gives the target to everybody should say that it isn't protected.
+
 ## Requests
 
 Each request names the process: numbers for display, and `identity`, which stands

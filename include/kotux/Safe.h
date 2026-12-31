@@ -54,7 +54,8 @@ enum {
                               // stay until their RELEASE.
     KOTUX_SAFE_NODE,          // in a tree, flags: type and permissions of a symbolic
                               // link, socket or pipe. The target of a link follows.
-                              // READ without a handle returns it.
+                              // READ without a handle returns it, for readlink() and
+                              // whenever a path leads through the link.
 };
 // CREATE and MKDIR carry permission bits in flags. A reply describes the object
 // after the operation, the source in RENAME and LINK. mode holds the type and the
@@ -66,9 +67,9 @@ enum {
 
 struct kotux_safe_origin {
     unsigned int version, mount_id, tgid, tid;
-    // identity stands for one process with one set of credentials. It is 0 in STAT, in
-    // READ of a link and in SYNC with KOTUX_SAFE_CLOSE for a process that has done
-    // nothing else.
+    // identity stands for one process with one set of credentials. It is 0 in STAT and
+    // in SYNC with KOTUX_SAFE_CLOSE for a process that has done nothing else, and in
+    // READ of a link if such a process calls access() with other credentials.
     // request_id is the same when the kernel asks again after a WAIT, except for STAT,
     // LIST, MODE, TIME, TRUNCATE, READ for mmap() and everything that changes names. They
     // give up their locks and start over, as anything does after a signal. Recognize them by
