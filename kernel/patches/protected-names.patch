@@ -55,7 +55,7 @@ one test of a flag in operations that change a directory or a mount.
  				 MAY_WRITE | MAY_EXEC);
 --- a/fs/namespace.c
 +++ b/fs/namespace.c
-@@ -2044,6 +2044,31 @@
+@@ -2044,6 +2044,34 @@
  		     "=======================================================\n");
  }
  
@@ -76,18 +76,21 @@ one test of a flag in operations that change a directory or a mount.
 +	       kotux_protects(&mnt->mnt, mnt->mnt_mountpoint);
 +}
 +
-+static bool kotux_fixed_place(const struct pinned_mountpoint *mp, const struct mount *mnt)
++/* Beneath a protected directory not even another mount of it may go. The one on
++ * top could then be unmounted, with everything that is mounted inside. */
++static bool kotux_fixed_place(const struct pinned_mountpoint *mp, const struct mount *mnt,
++			      bool beneath)
 +{
 +	const struct dentry *place = mp->mp->m_dentry;
 +
 +	return unlikely(kotux_fixed(place)) && kotux_first_namespace(mp->parent) &&
-+	       !kotux_protects(&mnt->mnt, place);
++	       (beneath || !kotux_protects(&mnt->mnt, place));
 +}
 +
  static int can_umount(const struct path *path, int flags)
  {
  	struct mount *mnt = real_mount(path->mnt);
-@@ -2051,6 +2076,8 @@
+@@ -2051,6 +2079,8 @@
  
  	if (!may_mount())
  		return -EPERM;
@@ -96,25 +99,25 @@ one test of a flag in operations that change a directory or a mount.
  	if (!path_mounted(path))
  		return -EINVAL;
  	if (!check_mnt(mnt))
-@@ -2890,6 +2917,8 @@
+@@ -2890,6 +2920,8 @@
  	if (d_is_dir(mp->mp->m_dentry) !=
  	      d_is_dir(mnt->mnt.mnt_root))
  		return -ENOTDIR;
-+	if (kotux_fixed_place(mp, mnt))
++	if (kotux_fixed_place(mp, mnt, false))
 +		return -EBUSY;
  
  	return attach_recursive_mnt(mnt, mp);
  }
-@@ -3625,6 +3654,8 @@
+@@ -3625,6 +3657,8 @@
  	LOCK_MOUNT_MAYBE_BENEATH(mp, new_path, beneath);
  	if (IS_ERR(mp.parent))
  		return PTR_ERR(mp.parent);
-+	if ((is_mounted(&old->mnt) && kotux_fixed_mount(old)) || kotux_fixed_place(&mp, old))
++	if ((is_mounted(&old->mnt) && kotux_fixed_mount(old)) || kotux_fixed_place(&mp, old, beneath))
 +		return -EBUSY;
  
  	if (check_mnt(old)) {
  		/* if the source is in our namespace... */
-@@ -4728,6 +4759,8 @@
+@@ -4728,6 +4762,8 @@
  		return -ENOENT;
  	if (new_mnt == root_mnt || old_mnt == root_mnt)
  		return -EBUSY; /* loop, on the same file system  */

@@ -117,11 +117,14 @@ earlier. The session, the terminal and the parents are there for display and for
 approvals that cover a command with its children. Each of them has a number that
 changes when it runs another program. Work that the kernel does on its own for a
 process, as with `io_uring` workers, has no identity and is refused.
-`KOTUX_SAFE_EXIT` reports within some seconds that a process has ended.
+`KOTUX_SAFE_EXIT` reports that a process has ended. That takes some seconds, and longer
+while Linux has nothing to do, because it doesn't wake up for this.
 
 `KOTUX_SAFE_OPEN` starts a handle, and `KOTUX_SAFE_RELEASE` ends it with the last
 use. Requests with a handle name the object by its inode, and the path can be out
-of date. A file without a name must live until its last handle.
+of date. A file without a name must live until its last handle. Without one the host can
+forget it. So a bind mount or an `O_PATH` descriptor of a single file fails with `ESTALE`
+once a program has replaced that file. Use the directory instead.
 
 A host that has to ask its owner replies `EAGAIN` with `KOTUX_SAFE_WAIT` before it
 has done anything. The kernel asks again every 100 ms. Operations that change or

@@ -277,7 +277,8 @@ static int safe_request(struct dentry *d, u64 handle, struct ios_request req,
 		// doesn't know the handles of that time any more.
 		err = safe_stale(handle) ? -ESTALE : exchange(&req, name, reply, bytes);
 		if (!err && (reply->reserved != KOTUX_SAFE_V3 ||
-			     (object && !(IS_ROOT(d) ? S_ISDIR(reply->mode) : safe_valid(reply)))))
+			     (object && !(IS_ROOT(d) ? S_ISDIR(reply->mode) && reply->size <= MAX_LFS_FILESIZE :
+					  safe_valid(reply)))))
 			err = -EPROTO;
 		// Before somebody else gets a newer reply.
 		if (!err && object && host_same(d, reply))
@@ -451,7 +452,9 @@ static u64 file_handle(const struct file *file)
 
 static int host_setattr(struct mnt_idmap *idmap, struct dentry *d, struct iattr *attr)
 {
-	const u64 handle = attr->ia_valid & ATTR_FILE ? file_handle(attr->ia_file) : 0;
+	// open() with O_TRUNC needs the permission to write, but not a file that is open for it.
+	const u64 handle = attr->ia_valid & ATTR_FILE && attr->ia_file->f_mode & FMODE_WRITE ?
+		file_handle(attr->ia_file) : 0;
 	const struct inode *inode = d_inode(d);
 	int err = setattr_prepare(idmap, d, attr);
 
@@ -487,10 +490,15 @@ static int host_make(struct inode *dir, struct dentry *d, int op, umode_t mode, 
 	const umode_t type = op == KOTUX_SAFE_NODE ? mode & S_IFMT : op == IOS_MKDIR ? S_IFDIR : S_IFREG;
 	struct ios_reply info;
 	struct inode *inode;
-	int err = safe_request(d, 0, (struct ios_request){
+	int err;
+
+	// Beside files of ext4 Linux leaves this to the file system, see safe_fill(). There are no
+	// access control lists here. Links have no permissions.
+	if (type != S_IFLNK)
+		mode &= ~current_umask();
+	err = safe_request(d, 0, (struct ios_request){
 		op, .flags = (mode & 0777) | (op == KOTUX_SAFE_NODE ? type : 0),
 		.count = target ? strlen(target) : 0}, &info, target);
-
 	if (!err && (info.mode & S_IFMT) != type)
 		err = -EPROTO;
 	if (err)
@@ -507,10 +515,17 @@ static int host_make(struct inode *dir, struct dentry *d, int op, umode_t mode, 
 	return 0;
 }
 
+// Somebody else can be faster, for example another device. Then open() without O_EXCL
+// wants the file that is there, and looks it up again.
+static int safe_exists(int err, bool excl)
+{
+	return err == -EEXIST && !excl ? -ESTALE : err;
+}
+
 static int host_create(struct mnt_idmap *idmap, struct inode *dir, struct dentry *d,
 		       umode_t mode, bool excl)
 {
-	return host_make(dir, d, IOS_CREATE, mode, NULL);
+	return safe_exists(host_make(dir, d, IOS_CREATE, mode, NULL), excl);
 }
 
 static int host_mknod(struct mnt_idmap *idmap, struct inode *dir, struct dentry *d,
@@ -822,10 +837,11 @@ out:
 	return err;
 }
 
-// Whoever gets the open directory from another process has to ask for itself.
+// Whoever gets the open directory from another process has to ask for itself. So does one
+// that the table of processes has no room for any more.
 static bool host_reads(const struct safe_dir *dir, loff_t pos)
 {
-	return !pos || !dir->read || dir->reader != safe_identity(false, NULL);
+	return !pos || !dir->read || !dir->reader || dir->reader != safe_identity(false, NULL);
 }
 
 // Returns whether all of them fit. A position is a byte in the list.
@@ -954,6 +970,8 @@ static int host_mmap(struct file *file, struct vm_area_struct *vma)
 		return -ENOMEM;
 	// The host decides whether this program may still read. That tells the size too.
 	err = safe_request(d, file_handle(file), req, &info, buf);
+	if (!err && !host_same(d, &info))
+		err = -EPROTO;
 	if (err)
 		goto out;
 	size = info.size;
@@ -973,7 +991,7 @@ static int host_mmap(struct file *file, struct vm_area_struct *vma)
 		req.count = min((count - done) << PAGE_SHIFT, (unsigned long)IOS_IO_SIZE);
 		err = safe_request(d, file_handle(file), req, &info, buf);
 		// Only the end of the file may be zeros, and not what the host has left out.
-		if (!err && (info.count > req.count ||
+		if (!err && (!host_same(d, &info) || info.count > req.count ||
 			     (info.count < req.count && req.offset + info.count < info.size)))
 			err = -EPROTO;
 		if (err)
@@ -1165,6 +1183,20 @@ static int plain_release(struct inode *inode, struct file *file)
 	return 0;
 }
 
+// A program can turn direct I/O on and off while a file is open.
+static struct file *plain_file(const struct file *file)
+{
+	struct file *lower = file->private_data;
+
+	if (unlikely((file->f_flags ^ lower->f_flags) & O_DIRECT)) {
+		spin_lock(&lower->f_lock);
+		lower->f_flags = (lower->f_flags & ~O_DIRECT) | (file->f_flags & O_DIRECT);
+		lower->f_iocb_flags = iocb_flags(lower);
+		spin_unlock(&lower->f_lock);
+	}
+	return lower;
+}
+
 static void plain_written(struct kiocb *io, ssize_t result)
 {
 	copy_attributes(file_inode(io->ki_filp), file_inode(io->ki_filp->private_data));
@@ -1174,7 +1206,7 @@ static ssize_t plain_read(struct kiocb *io, struct iov_iter *iter)
 {
 	struct backing_file_ctx ctx = { .cred = current_cred() };
 
-	return backing_file_read_iter(io->ki_filp->private_data, iter, io, io->ki_flags, &ctx);
+	return backing_file_read_iter(plain_file(io->ki_filp), iter, io, io->ki_flags, &ctx);
 }
 
 static ssize_t plain_write(struct kiocb *io, struct iov_iter *iter)
@@ -1185,7 +1217,7 @@ static ssize_t plain_write(struct kiocb *io, struct iov_iter *iter)
 
 	inode_lock(inode);
 	copy_attributes(inode, inode->i_private);
-	result = backing_file_write_iter(io->ki_filp->private_data, iter, io, io->ki_flags, &ctx);
+	result = backing_file_write_iter(plain_file(io->ki_filp), iter, io, io->ki_flags, &ctx);
 	inode_unlock(inode);
 	return result;
 }
@@ -1199,7 +1231,7 @@ static ssize_t plain_splice_read(struct file *in, loff_t *pos, struct pipe_inode
 
 	init_sync_kiocb(&io, in);
 	io.ki_pos = *pos;
-	result = backing_file_splice_read(in->private_data, &io, pipe, len, flags, &ctx);
+	result = backing_file_splice_read(plain_file(in), &io, pipe, len, flags, &ctx);
 	*pos = io.ki_pos;
 	return result;
 }
@@ -1207,7 +1239,7 @@ static ssize_t plain_splice_read(struct file *in, loff_t *pos, struct pipe_inode
 static ssize_t plain_splice_write(struct pipe_inode_info *pipe, struct file *out, loff_t *pos,
 				  size_t len, unsigned int flags)
 {
-	struct file *lower = out->private_data;
+	struct file *lower = plain_file(out);
 	ssize_t result;
 
 	if (lower->f_flags & O_APPEND)
@@ -1394,9 +1426,10 @@ static int plain_touch(struct inode *dir, struct dentry *d, int err)
 static int safe_create(struct mnt_idmap *idmap, struct inode *dir, struct dentry *d,
 		       umode_t mode, bool excl)
 {
-	if (!plain(d))
-		return plain_touch(dir, d, host_make(dir, d, IOS_CREATE, mode, NULL));
-	return plain_make(dir, d, &(struct plain_new){.mode = (mode & 07777) | S_IFREG, .excl = excl});
+	const struct plain_new new = {.mode = (mode & 07777) | S_IFREG, .excl = excl};
+
+	return safe_exists(plain(d) ? plain_make(dir, d, &new) :
+			   plain_touch(dir, d, host_make(dir, d, IOS_CREATE, mode, NULL)), excl);
 }
 
 // Only files have protected names. A directory would need rules for what is in it.
@@ -2017,6 +2050,11 @@ static int safe_fill(struct super_block *sb, struct fs_context *fc)
 	} else {
 		struct inode *lower = d_inode(state->lower.dentry);
 
+		// Before the first inode, which remembers whether there are any.
+		sb->s_xattr = safe_xattrs;
+		// A directory can have a default access control list, and then the umask doesn't
+		// count. Only ext4 knows that.
+		sb->s_iflags |= SB_I_NOUMASK;
 		root = plain_inode(sb, lower);
 		if (IS_ERR(root))
 			return PTR_ERR(root);
@@ -2030,7 +2068,6 @@ static int safe_fill(struct super_block *sb, struct fs_context *fc)
 		sb->s_time_gran = lower->i_sb->s_time_gran;
 		sb->s_time_min = lower->i_sb->s_time_min;
 		sb->s_time_max = lower->i_sb->s_time_max;
-		sb->s_xattr = safe_xattrs;
 	}
 	if (state->lower.dentry) {
 		sb->s_iflags |= SB_I_KOTUX_FIXED;

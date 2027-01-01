@@ -49,9 +49,9 @@ enum {
     KOTUX_SAFE_MODE,          // flags: permission bits
     KOTUX_SAFE_TIME,          // offset: the modification time in ns
     KOTUX_SAFE_LINK,          // a second name, which follows as in RENAME
-    KOTUX_SAFE_EXIT,          // the process with this identity has ended. With hundreds
-                              // of them the oldest also gets a new identity. Handles
-                              // stay until their RELEASE.
+    KOTUX_SAFE_EXIT,          // the process with this identity has ended, perhaps some
+                              // time ago. With hundreds of them the oldest also gets a
+                              // new identity. Handles stay until their RELEASE.
     KOTUX_SAFE_NODE,          // in a tree, flags: type and permissions of a symbolic
                               // link, socket or pipe. The target of a link follows.
                               // READ without a handle returns it, for readlink() and
