@@ -167,8 +167,10 @@ There is no save before the setup script is done. A request to save or suspend w
 for that. A host that can't wait should end the machine and start again from the disk.
 
 A save also waits up to a second for the request that the host is working on. If the
-reply is lost anyway, the kernel asks the new host again. Only a change of a name fails
-with `EIO`, because it may have happened.
+reply is lost anyway, the kernel asks the new host again, unless that could repeat a
+change. A change of a name, or of the size, mode or time of a file by its path, fails
+with `EIO`, because it may have happened, and another disk can have changed the file
+since. An open file is stale in any case.
 
 Guest RAM can hold what a program has read. Kotux doesn't encrypt it, see
 [checkpoints](checkpoints.md). A host should ask its owner before it resumes such

@@ -155,6 +155,15 @@ static bool changes_names(unsigned int op)
 		op == IOS_RENAME || op == KOTUX_SAFE_LINK || op == KOTUX_SAFE_NODE;
 }
 
+// Nobody can tell whether the host has done it if the reply got lost in a suspend. A second
+// time could undo what another disk has changed since. An open file needs no such care,
+// because its handle is stale by then.
+static bool happens_once(unsigned int op, u64 handle)
+{
+	return changes_names(op) || (!handle && (op == IOS_TRUNCATE ||
+		op == KOTUX_SAFE_MODE || op == KOTUX_SAFE_TIME));
+}
+
 // Linux has locked a directory, or the file that somebody else may want to replace.
 static bool holds_lock(unsigned int op)
 {
@@ -275,8 +284,8 @@ static int safe_request(struct dentry *d, u64 handle, struct ios_request req,
 			host_refresh(d_inode(d), reply);
 		mutex_unlock(&channel);
 		// The machine was saved before the reply came. Ask the new host, unless the
-		// old one can have done something that can't be done twice.
-		if (err == FILES_LOST && !changes_names(req.operation))
+		// old one can have done something that must not be done twice.
+		if (err == FILES_LOST && !happens_once(req.operation, handle))
 			continue;
 		// The numbers above are for the kernel itself.
 		if (err > 0 || err < -EHWPOISON)

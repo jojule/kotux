@@ -74,7 +74,7 @@ struct kotux_safe_origin {
     // LIST, MODE, TIME, TRUNCATE, READ for mmap() and everything that changes names. They
     // give up their locks and start over, as anything does after a signal. Recognize them by
     // identity, tid, operation and names. After a resume the kernel repeats a request
-    // whose reply was lost, if that does no harm.
+    // whose reply was lost, but never one that changes something.
     // identity, request_id and handle are never reused while the channel is
     // attached. A saved machine that is resumed twice repeats them, so forget
     // everything about them at the start.
