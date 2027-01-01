@@ -26,6 +26,8 @@ codesign -f -s - -o runtime --entitlements tests/image.entitlements "$work/image
 "$work/image" protected
 "${cc[@]}" tests/clean.c -o "$work/clean"
 "$work/clean" "$work"
+"${cc[@]}" tests/base-ahead.c -o "$work/base-ahead"
+"$work/base-ahead"
 "${cc[@]}" tests/repair.c -o "$work/repair"
 "$work/repair" "$work"
 "${cc[@]}" -O2 tests/diskhash.c -o "$work/diskhash"

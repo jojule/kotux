@@ -260,6 +260,8 @@ static int materialize(int slot, const struct record *r, struct part_file to) {
     return replay(slot, r, &to, false) || sync_parts(&to) ? -1 : 0;
 }
 
+#include "base-ahead.inc"
+
 // Too many changes for the journal: build a new base from the previous
 // generation and the packed pages. If that one still shares extents with
 // live RAM, as after a clone, write the new base out in full. The guest
@@ -281,6 +283,10 @@ static int write_base(int slot, struct record *r, struct cut *cut, bool *shared)
     int rc = buf ? 0 : -1;
     const unsigned pages = ram_bytes(r) / PAGE;
     unsigned packed = 0;
+#ifdef KOTUX_BASE_ADVICE
+    unsigned advised_until = 0;
+    base.cached = scattered_base(r->dirty, pages, getpagesize());
+#endif
     for (unsigned i = 0; !rc && i < pages;) {
         if (!TEST(r->dirty, i)) {
             if (TEST(tracker.candidates, i)) packed++;
@@ -290,6 +296,13 @@ static int write_base(int slot, struct record *r, struct cut *cut, bool *shared)
         // Changed pages are always candidates, so a run is contiguous in both.
         unsigned start = i;
         do { i++; } while (i < pages && i - start < BLOCK/PAGE && TEST(r->dirty, i));
+#ifdef KOTUX_BASE_ADVICE
+        if (base.cached && start >= advised_until) {
+            const unsigned first = start - start % (BLOCK / PAGE);
+            advised_until = first + BLOCK / PAGE;
+            if (advise_base(&base, r->dirty, first)) { rc = -1; break; }
+        }
+#endif
         size_t n = (size_t)(i - start) * PAGE;
         if (cut_read(cut, buf, n, (off_t)packed * PAGE, (off_t)start * PAGE) ||
             part_io(&base, buf, n, (off_t)start * PAGE, true)) rc = -1;
@@ -297,6 +310,7 @@ static int write_base(int slot, struct record *r, struct cut *cut, bool *shared)
     }
     free(buf);
     part_close(&base);
+    base.cached = false;
     if (rc || inject("base") || sync_parts(&base)) return -1;
     char file[PATH_MAX];
     path(file, slot, "journal");

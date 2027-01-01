@@ -65,11 +65,22 @@ A base that shares extents with the live files is written out again in full once
 the guest is quiet and no other clone has followed for 20 seconds. The guest
 then overwrites its files in place again. This happens at most once a minute and
 only if at least 1 GiB stays free. It reads and writes all of guest RAM, so it
-never runs while the guest is busy. All files of a save bypass the page cache.
-In a busy guest they took up more of it than guest RAM. A restore clones the
-base, in however many extents it is. Writing out new live files first took 3 to
-7 seconds per GiB on a phone. It happened again at each restore until a save
-wrote a new base, because only the live files were new.
+never runs while the guest is busy. Large sequential writes bypass the page
+cache to keep guest RAM resident.
+
+On a Mac with 16 KiB pages, a small write may first have to read the rest of
+the page. When building a new base, the service uses cached writes for at
+least 1,024 runs of changed pages averaging at most four 4 KiB pages per
+run. For each MiB with at least four partially changed host pages it asks
+macOS to read just those pages ahead. Older SDKs omit this path. If the
+filesystem declines the hint, the service resumes uncached writes. This
+changes no saved bytes, sync requirements, client or provider interfaces,
+or restore and kernel compatibility rules for halted and suspended disks.
+
+A restore clones the base, in however many extents it is. Writing out new
+live files first took 3 to 7 seconds per GiB on a phone. It happened again
+at each restore until a save wrote a new base, because only the live files
+were new.
 
 Nothing in the pause should wait for storage or for memory. Neither should a
 vCPU before it, because every program with a timer or other work on that vCPU
