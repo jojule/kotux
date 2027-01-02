@@ -1,0 +1,176 @@
+Kotux changes on 2026-12-30
+Keep the names of protected files off the disk.
+
+kernel/safe.inc mounts a directory whose protected files live on the host. The
+ext4 directory underneath can still be reached: by an open descriptor, by a bind
+mount without the mounts in it, in another namespace, or after an unmount. A
+program that saves a login there would write it to the disk. So the directory
+itself refuses these names, for every way to create, link or rename a file. The
+directories that lead to it can't be renamed, removed or covered, and the mount
+stays in place in the first mount namespace. An overlay can't use them either,
+because it would copy a directory without its mark.
+
+What a program has read could also reach the disk through swap. So Linux refuses
+to use any, unless the host allows it.
+
+Without protected files no inode and no mount has one of the marks. The cost is
+one test of a flag in operations that change a directory or a mount.
+
+--- a/fs/namei.c
++++ b/fs/namei.c
+@@ -3292,6 +3292,8 @@
+ 		return -ENOENT;
+ 	if (victim->d_flags & DCACHE_NFSFS_RENAMED)
+ 		return -EBUSY;
++	if (unlikely(inode->i_flags & S_KOTUX_FIXED))
++		return -EBUSY;
+ 	return 0;
+ }
+ 
+@@ -3314,7 +3316,13 @@
+ 		return -ENOENT;
+ 	if (!fsuidgid_has_mapping(dir->i_sb, idmap))
+ 		return -EOVERFLOW;
++	if (unlikely(dir->i_flags & S_KOTUX_NAMES)) {
++		int error = kotux_protected_name(dir, child);
+ 
++		if (error)
++			return error;
++	}
++
+ 	return inode_permission(idmap, dir, MAY_WRITE | MAY_EXEC);
+ }
+ 
+@@ -3618,6 +3626,11 @@
+ 
+ 	if (!fsuidgid_has_mapping(dir->dentry->d_sb, idmap))
+ 		return -EOVERFLOW;
++	if (unlikely(dir->dentry->d_inode->i_flags & S_KOTUX_NAMES)) {
++		error = kotux_protected_name(dir->dentry->d_inode, dentry);
++		if (error)
++			return error;
++	}
+ 
+ 	error = inode_permission(idmap, dir->dentry->d_inode,
+ 				 MAY_WRITE | MAY_EXEC);
+--- a/fs/namespace.c
++++ b/fs/namespace.c
+@@ -2044,6 +2044,34 @@
+ 		     "=======================================================\n");
+ }
+ 
++/*
++ * Protected files stay mounted where all programs look for them. A sandbox can
++ * change its own namespace, unless that reaches the first one. There the disk
++ * refuses the protected names.
++ */
++static bool kotux_first_namespace(const struct mount *parent)
++{
++	return current->nsproxy->mnt_ns == &init_mnt_ns || IS_MNT_SHARED(parent);
++}
++
++static bool kotux_fixed_mount(const struct mount *mnt)
++{
++	return unlikely(mnt->mnt.mnt_sb->s_iflags & SB_I_KOTUX_FIXED) && mnt_has_parent(mnt) &&
++	       kotux_first_namespace(mnt->mnt_parent) &&
++	       kotux_protects(&mnt->mnt, mnt->mnt_mountpoint);
++}
++
++/* Beneath a protected directory not even another mount of it may go. The one on
++ * top could then be unmounted, with everything that is mounted inside. */
++static bool kotux_fixed_place(const struct pinned_mountpoint *mp, const struct mount *mnt,
++			      bool beneath)
++{
++	const struct dentry *place = mp->mp->m_dentry;
++
++	return unlikely(kotux_fixed(place)) && kotux_first_namespace(mp->parent) &&
++	       (beneath || !kotux_protects(&mnt->mnt, place));
++}
++
+ static int can_umount(const struct path *path, int flags)
+ {
+ 	struct mount *mnt = real_mount(path->mnt);
+@@ -2051,6 +2079,8 @@
+ 
+ 	if (!may_mount())
+ 		return -EPERM;
++	if (kotux_fixed_mount(mnt))
++		return -EBUSY;
+ 	if (!path_mounted(path))
+ 		return -EINVAL;
+ 	if (!check_mnt(mnt))
+@@ -2890,6 +2920,8 @@
+ 	if (d_is_dir(mp->mp->m_dentry) !=
+ 	      d_is_dir(mnt->mnt.mnt_root))
+ 		return -ENOTDIR;
++	if (kotux_fixed_place(mp, mnt, false))
++		return -EBUSY;
+ 
+ 	return attach_recursive_mnt(mnt, mp);
+ }
+@@ -3625,6 +3657,8 @@
+ 	LOCK_MOUNT_MAYBE_BENEATH(mp, new_path, beneath);
+ 	if (IS_ERR(mp.parent))
+ 		return PTR_ERR(mp.parent);
++	if ((is_mounted(&old->mnt) && kotux_fixed_mount(old)) || kotux_fixed_place(&mp, old, beneath))
++		return -EBUSY;
+ 
+ 	if (check_mnt(old)) {
+ 		/* if the source is in our namespace... */
+@@ -4728,6 +4762,8 @@
+ 		return -ENOENT;
+ 	if (new_mnt == root_mnt || old_mnt == root_mnt)
+ 		return -EBUSY; /* loop, on the same file system  */
++	if (unlikely(kotux_fixed(root.dentry)) && current->nsproxy->mnt_ns == &init_mnt_ns)
++		return -EBUSY; /* protected files are mounted below this root */
+ 	if (!path_mounted(&root))
+ 		return -EINVAL; /* not a mountpoint */
+ 	if (!mnt_has_parent(root_mnt))
+--- a/fs/overlayfs/params.c
++++ b/fs/overlayfs/params.c
+@@ -320,6 +320,9 @@
+ 
+ 	if (!d_is_dir(path->dentry))
+ 		return invalfc(fc, "%s is not a directory", name);
++	/* It would copy a directory without its mark, and then save files there. */
++	if (kotux_fixed(path->dentry) || d_inode(path->dentry)->i_flags & S_KOTUX_NAMES)
++		return invalfc(fc, "%s leads to protected files", name);
+ 
+ 	/*
+ 	 * Allow filesystems that are case-folding capable but deny composing
+--- a/include/linux/fs.h
++++ b/include/linux/fs.h
+@@ -1498,6 +1498,7 @@
+ #define SB_I_ALLOW_HSM	0x00004000	/* Allow HSM events on this superblock */
+ #define SB_I_NO_DATA_INTEGRITY	0x00008000 /* fs cannot guarantee data persistence on sync */
+ #define SB_I_MULTIROOT	0x00010000	/* Multiple roots to the dentry tree */
++#define SB_I_KOTUX_FIXED 0x00800000	/* Has protected files */
+ 
+ /* Possible states of 'frozen' field */
+ enum {
+@@ -2612,6 +2613,14 @@
+ #define S_VERITY	(1 << 16) /* Verity file (using fs/verity/) */
+ #define S_KERNEL_FILE	(1 << 17) /* File is in use by the kernel (eg. fs/cachefiles) */
+ #define S_ANON_INODE	(1 << 19) /* Inode is an anonymous inode */
++#define S_KOTUX_NAMES	(1 << 20) /* Some names here belong to protected files */
++#define S_KOTUX_FIXED	(1 << 21) /* Leads to protected files, must stay in place */
++
++/* These keep protected files off the disk. See kernel/safe.inc in Kotux. */
++int kotux_protected_name(const struct inode *dir, const struct dentry *child);
++bool kotux_protects(const struct vfsmount *mnt, const struct dentry *place);
++bool kotux_fixed(const struct dentry *place);
++bool kotux_refuses_swap(void);
+ 
+ /*
+  * Note that nosuid etc flags are inode-specific: setting some file-system
+--- a/mm/swapfile.c
++++ b/mm/swapfile.c
+@@ -3491,6 +3491,8 @@
+ 
+ 	if (!capable(CAP_SYS_ADMIN))
+ 		return -EPERM;
++	if (kotux_refuses_swap())
++		return -EPERM;
+ 
+ 	if (!swap_avail_heads)
+ 		return -ENOMEM;

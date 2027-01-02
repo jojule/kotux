@@ -4,7 +4,10 @@
 #include <stdint.h>
 #include "Device.h"
 
-int kotux_files_attach(int fd);
+// All values but fd are zero for ordinary files, see kotux/Safe.h.
+int kotux_files_attach(int fd, uint64_t protocol, uint64_t roots, const uint64_t policy[2]);
+unsigned kotux_safe_roots(void);
+void kotux_safe_policy(uint64_t policy[2]);
 int kotux_terminal_command(int slot, const void *arguments, int length);
 
 // The native Linux instance owns its descriptors for the process lifetime.

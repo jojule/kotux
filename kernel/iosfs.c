@@ -10,10 +10,12 @@
 #include <linux/uio.h>
 #include <linux/wait.h>
 #include "Files.h"
+#include "Safe.h"
 
 extern int kotux_files_submit(struct ios_request *, const char *, const void *);
 extern int kotux_files_ready(void);
 extern int kotux_files_collect(struct ios_reply *, void *);
+extern unsigned int kotux_safe_roots(void);
 
 static DEFINE_MUTEX(channel);
 static DECLARE_WAIT_QUEUE_HEAD(responses);
@@ -23,6 +25,42 @@ static const struct file_operations ios_dirs, ios_files;
 void ios_files_wake(void)
 {
 	wake_up(&responses);
+}
+
+// One request at a time. The errors above zero are for the kernel itself.
+#define FILES_NONE 1 // there is no host to ask
+#define FILES_LOST 2 // the machine was saved before the reply, and the host has ended
+static int exchange(const struct ios_request *req, const char *name,
+		    struct ios_reply *reply, void *bytes)
+{
+	struct ios_request sent = *req;
+
+	if (!kotux_files_submit(&sent, name, bytes))
+		return FILES_NONE;
+	// The interrupt may have been suppressed during a checkpoint.
+	while (!kotux_files_ready())
+		wait_event_timeout(responses, kotux_files_ready(), HZ / 2);
+	if (kotux_files_collect(reply, bytes))
+		return reply->error <= MAX_ERRNO ? -(int)reply->error : -EIO;
+	return FILES_LOST;
+}
+
+// Before a save with protected files, wait for a request that the host is working on.
+// A program could otherwise hear that its login was not saved although it was. Give up
+// after a second, because a host that is stuck must not prevent the save.
+bool kotux_files_pause(void)
+{
+	for (int i = 0; kotux_safe_roots() && i < HZ; i++) {
+		if (mutex_trylock(&channel))
+			return true;
+		schedule_timeout_interruptible(1);
+	}
+	return false;
+}
+
+void kotux_files_continue(void)
+{
+	mutex_unlock(&channel);
 }
 
 static int request(struct dentry *entry, struct ios_request req,
@@ -42,21 +80,29 @@ static int request(struct dentry *entry, struct ios_request req,
 	req.path_bytes = strlen(name);
 	if (d_inode(entry) && !IS_ROOT(entry))
 		req.inode = d_inode(entry)->i_ino;
+retry:
 	err = mutex_lock_interruptible(&channel);
 	if (err)
 		goto out;
-	err = -EIO;
-	if (kotux_files_submit(&req, name, bytes)) {
-		// The interrupt may have been suppressed during a checkpoint.
-		while (!kotux_files_ready())
-			wait_event_timeout(responses, kotux_files_ready(), HZ / 2);
-		if (kotux_files_collect(reply, bytes))
-			err = reply->error <= MAX_ERRNO ? -(int)reply->error : -EIO;
-	} else if (IS_ROOT(entry) && req.operation == IOS_LIST) {
-		reply->count = 0;
-		err = 0;
+	err = exchange(&req, name, reply, bytes);
+	if (err > 0) {
+		const bool none = err == FILES_NONE;
+
+		err = -EIO;
+		if (none && IS_ROOT(entry) && req.operation == IOS_LIST) {
+			reply->count = 0;
+			err = 0;
+		}
 	}
 	mutex_unlock(&channel);
+	// Protected files share the channel. A host that has them can say that it needs
+	// time instead of blocking it.
+	if (err == -EAGAIN && reply->reserved == KOTUX_SAFE_WAIT && kotux_safe_roots()) {
+		schedule_timeout_interruptible(HZ / 10);
+		if (!signal_pending(current))
+			goto retry;
+		err = -ERESTARTSYS;
+	}
 out:
 	kfree(buf);
 	return err;
@@ -327,8 +373,16 @@ static struct file_system_type ios_type = {
 	.name = "iosfiles", .init_fs_context = ios_init_context, .kill_sb = kill_litter_super,
 };
 
+#include "safe.inc"
+
 static int __init iosfs_init(void)
 {
+	if (kotux_safe_roots()) {
+		int err = register_filesystem(&safe_type);
+
+		if (err)
+			return err;
+	}
 	return register_filesystem(&ios_type);
 }
 late_initcall(iosfs_init);

@@ -1,5 +1,13 @@
 # Changes
 
+## Unreleased
+
+- Let a host keep selected files off the Linux disk, for example logins. Programs find them
+  under their usual paths, and the host stores them and decides who may use them. The disk
+  refuses files with their names, whichever way a program tries to create them. This is off
+  unless a host asks for it. Linux then has no trace of it, and saved machines are the same
+  as before. See [Protected files](docs/protected-files.md).
+
 ## [1.1.1](https://github.com/jojule/kotux/releases/tag/v1.1.1) · 2026-12-31
 
 - Restore a suspended machine without reading its RAM and its disk image. After a suspend

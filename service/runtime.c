@@ -43,6 +43,8 @@ int kotux_start_device(const char *disk, const char *key, uint16_t port, int inp
     if (*key && (strlen(key) != 68 || strncmp(key, "AAAAC3NzaC1lZDI1NTE5AAAAI", 25) ||
         strspn(key, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/") != 68))
         return EINVAL;
+    // That boot runs an init from the disk before it could mount protected files.
+    if (kotux_safe_roots() && (port || *key)) return EPROTONOSUPPORT;
     int stopped = 0;
     if (!atomic_compare_exchange_strong(&kotux_state, &stopped, 1)) return EALREADY;
     machine_profile = machine_select(device);
@@ -61,10 +63,12 @@ int kotux_start_device(const char *disk, const char *key, uint16_t port, int inp
         if (kotux_resume_kernel(delta)) { errno = EAGAIN; goto failure; }
         return 0;
     }
+    // Init learns from us that files are protected, not from the disk. Linux passes on
+    // what it doesn't know as a variable.
     if (!port && !*key)
         snprintf(boot_command_line, 512,
-                 "maxcpus=%u root=/dev/ivd0 rw ivd.file0=Debian init=/bin/bash -- /dev/kotux-init %s",
-                 machine_profile.max_cpus, hostname);
+                 "maxcpus=%u root=/dev/ivd0 rw ivd.file0=Debian init=/bin/bash%s -- /dev/kotux-init %s",
+                 machine_profile.max_cpus, kotux_safe_roots() ? " kotuxsafe=1" : "", hostname);
     else snprintf(boot_command_line, 512,
              "maxcpus=%u root=/dev/ivd0 rw init=/sbin/kotux-init ivd.file0=Debian kotuxkey=%s",
              machine_profile.max_cpus, key);
