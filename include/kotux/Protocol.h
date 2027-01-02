@@ -25,6 +25,10 @@ struct message {
 _Static_assert(sizeof(struct message) == 56 && sizeof(struct kotux_port) == 32, "wire format");
 #define IO_LIMIT 65536
 #define PORT_LIMIT 65536
+// Darwin installs every passed descriptor before copying ancillary data to
+// the receiver. Cover XNU's 512-descriptor internal mbuf ceiling so a rejected
+// message can close all of them, including ones beyond the protocol's limit.
+#define KOTUX_RECEIVE_FDS_MAX 512
 static inline void configure_socket(int fd) {
     int one = 1;
     setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
@@ -39,10 +43,17 @@ static inline bool transfer_bytes(int fd, void *p, size_t left, bool send) {
     }
     return true;
 }
+// A truncated SCM_RIGHTS message can retain the sender's cmsg_len on Darwin.
+// Only descriptors that fit in the returned control bytes may be inspected or closed.
+static inline size_t received_rights(const struct msghdr *h, const struct cmsghdr *c, size_t capacity) {
+    size_t bytes = h->msg_controllen < capacity ? h->msg_controllen : capacity;
+    if (c->cmsg_len < bytes) bytes = c->cmsg_len;
+    return bytes < CMSG_LEN(0) ? 0 : (bytes - CMSG_LEN(0)) / sizeof(int);
+}
 // START and ATTACH transfer two descriptors, FILE_CHANNEL transfers one. On a
 // malformed frame the session ends. Never attempt to resynchronize a stream.
 static inline bool machine_header(unsigned abi, int fd, struct message *m, bool send, int rights[2]) {
-    union { struct cmsghdr align; char data[CMSG_SPACE(2*sizeof(int))]; } buf = {0};
+    union { struct cmsghdr align; char data[CMSG_SPACE(KOTUX_RECEIVE_FDS_MAX*sizeof(int))]; } buf = {0};
     struct iovec iov = {m, sizeof *m};
     struct msghdr h = {.msg_iov=&iov, .msg_iovlen=1};
     if (!send || rights) {
@@ -71,8 +82,10 @@ static inline bool machine_header(unsigned abi, int fd, struct message *m, bool 
     bool want = rights && (m->op == START || m->op == ATTACH || m->op == FILE_CHANNEL);
     if (!c) return ok && !want && !(h.msg_flags & MSG_CTRUNC);
     if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS) return false;
-    if (!ok || !want || (h.msg_flags & MSG_CTRUNC) || c->cmsg_len != CMSG_LEN(length)) {
-        for (size_t i = 0; CMSG_LEN((i+1)*sizeof(int)) <= c->cmsg_len; i++)
+    size_t count = received_rights(&h, c, sizeof buf.data);
+    if (!ok || !want || (h.msg_flags & MSG_CTRUNC) || c->cmsg_len != CMSG_LEN(length) ||
+        count != length / sizeof(int)) {
+        for (size_t i = 0; i < count; i++)
             close(((int *)CMSG_DATA(c))[i]);
         return false;
     }

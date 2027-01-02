@@ -11,6 +11,8 @@ cc=(clang -std=gnu11 -Wall -Wextra -Werror -Iinclude -Iinclude/kotux -Iservice)
 "${cc[@]}" -fsyntax-only tests/abi.c
 # Client.h normally includes the service macros after the machine layout.
 "${cc[@]}" -include kotux/Services.h -fsyntax-only tests/abi.c
+"${cc[@]}" tests/protocol.c -o "$work/protocol"
+"$work/protocol"
 "${cc[@]}" tests/invalidation.c -o "$work/invalidation"
 "$work/invalidation"
 "${cc[@]}" tests/crc32c.c -o "$work/crc32c"
