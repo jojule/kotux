@@ -6,6 +6,10 @@ The host application supplies a root filesystem and a virtual CPU (vCPU)
 that executes ARM64 guest programs. Those programs use the Linux ARM64
 system call ABI.
 
+**Development · 1.2.0-dev** uses LZ4 for [local checkpoint state](docs/checkpoints.md).
+Keep the previous executable for existing suspended machines. Backups still
+use raw format 8 records and require the matching kernel to resume.
+
 **Stable release · [Kotux 1.1.1](https://github.com/jojule/kotux/releases/tag/v1.1.1)** · Linux 6.18.68 · checkpoint format 8.
 The [complete source archive](https://github.com/jojule/kotux/releases/download/v1.1.1/kotux-1.1.1-source.tar.gz)
 includes Linux and iSH. See [Mac builds and unsigned packages](docs/building.md#macos-service)

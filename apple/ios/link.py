@@ -23,7 +23,7 @@ target = 'arm64-apple-ios26.0' + ('-simulator' if platform == 'iphonesimulator' 
 sdk = subprocess.check_output(['xcrun', '--sdk', platform, '--show-sdk-path'], text=True).strip()
 guard = '_kotux_ram_verify' if verify_dirty else '_kotux_ram_map'
 flags = ['-e', '_NSExtensionMain', '-no_adhoc_codesign', '-u', guard,
-         '-force_load', build / 'kernel.a', '-force_load', build / 'libKotuxService.a',
+         '-force_load', build / 'kernel.a', '-force_load', build / 'libKotuxService.a', '-lcompression',
          '-sectalign', '__DATA', '__percpu_first', '1000', '-sectalign', '__DATA', '__tracepoints', '20']
 if args.test_output:
     flags.append('-random_uuid')

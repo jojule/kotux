@@ -46,7 +46,7 @@ done
 /usr/bin/libtool -static -o "$dest/libKotuxService.a" "${objs[@]}"
 if [[ $platform == native ]]; then
     "${cc[@]}" -Iinclude examples/boot.c "$dest/libKotuxClient.a" -o "$dest/boot"
-    link=("-Wl,-force_load,$dest/kernel.a" "$dest/libKotuxService.a"
+    link=("-Wl,-force_load,$dest/kernel.a" "$dest/libKotuxService.a" -lcompression
           -Wl,-sectalign,__DATA,__percpu_first,1000 -Wl,-sectalign,__DATA,__tracepoints,20)
     "${cc[@]}" service/main.c "${link[@]}" -o "$dest/kotux"
     if [[ ${FAULT_TESTS:-0} == 1 && $variant == native ]]; then

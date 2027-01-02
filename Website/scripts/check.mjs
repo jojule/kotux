@@ -21,7 +21,10 @@ assert(policy.includes('connect-src https://api.stand.chat wss://api.stand.chat 
 const repository = 'https://github.com/jojule/kotux'
 const sourceRoot = repository + '/blob/main/'
 assert(home.includes('<pre><code><span>$</span> git clone ' + repository + '.git\n<span>$</span> cd kotux\n'))
-const tag = 'v' + read('../VERSION').trim()
+const sourceVersion = read('../VERSION').trim()
+const published = JSON.parse(read('package.json')).version
+assert(sourceVersion.endsWith('-dev') || sourceVersion === published)
+const tag = 'v' + published
 const releases = read(filename('/docs/releases/'))
 assert(home.includes('<span>$</span> git switch --detach ' + tag + '\n'))
 for (const html of [home, releases]) {
@@ -67,7 +70,7 @@ const security = read(filename('/docs/security/'))
 assert(security.includes(`href="${repository}/security/advisories/new"`))
 assert(security.includes('href="https://jole.fi/">jole.fi</a>'))
 assert(home.includes('<em>siemenkota</em>') && home.includes('<em>kota</em>'))
-for (const value of ['../VERSION','../kernel/release']) assert(home.includes(read(value).trim()))
+assert(home.includes(read('../kernel/release').trim()))
 for (const path of paths) {
   const html = read(filename(path))
   assert.equal(html.includes('id="tuxigami"'), path === '/', path)

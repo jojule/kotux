@@ -21,11 +21,15 @@ function define(file, name) {
   return match[1]
 }
 const machine = 'include/kotux/Machine.h'
-const version = project('VERSION')
+// Never point the release links at an unpublished development build.
+const development = project('VERSION').endsWith('-dev')
+const version = development ? JSON.parse(read('package.json')).version : project('VERSION')
 const release = {
   version, linux: project('kernel/release'),
   abi: [define(machine,'KOTUX_ABI_MAJOR'), define(machine,'KOTUX_ABI_MINOR')].join('.'),
-  checkpoint: define('service/checkpoint.c','RECORD_FORMAT')
+  checkpoint: development
+    ? project('README.md').match(/^\*\*Stable release .*checkpoint format (\d+)/m)[1]
+    : define('service/checkpoint.c','COMPRESSED_FORMAT')
 }
 const icon = d => `<svg aria-hidden="true" width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round"><path d="${d}"/></svg>`
 const arrow = icon('M3 10h14m-6-6 6 6-6 6')

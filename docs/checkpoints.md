@@ -230,6 +230,21 @@ PAUSE_MS and DURATION both start at the barrier. Add CAPTURE_WAIT_MS to
 DURATION for request-to-finish latency. Check LAST_ERROR before treating
 the generation as durable.
 
+A local `N.state` slot can hold a raw format 8 record or a format 9
+envelope. Its three little-endian 64-bit words give the format, generation
+and uncompressed byte count. The payload is the format 8 record without
+its tag, encoded with Apple's `COMPRESSION_LZ4`. A single HMAC-SHA256 tag
+covers the header and payload. The reader authenticates before decoding,
+bounds the output to 64 MiB including the tag and checks the exact length
+and generation. All kernel identity and layout checks still apply.
+
+The writer keeps the raw format when compression would not shrink the file
+or cannot allocate its buffers. Either slot can be raw or compressed.
+Only the local state record changes. The mapped RAM files, journals and
+disk clones retain their layouts. Exports still write a signed, flattened
+format 8 `execution.state` so existing backup readers can use it with the
+matching kernel and original key.
+
 The record contains native kernel state. It is not portable across arbitrary
 builds or safe to deserialize from untrusted sources. Local authentication
 protects integrity only while the key and storage are trusted. Neither the

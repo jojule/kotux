@@ -82,7 +82,7 @@ metadata = {
     "ish": Path("kernel/ish-revision").read_text().strip(),
     "abi": f"{number(machine, 'KOTUX_ABI_MAJOR')}.{number(machine, 'KOTUX_ABI_MINOR')}",
     "wire": re.search(r"^#define MACHINE_ABI (0x[0-9a-fA-F]+)", machine, re.M)[1],
-    "checkpoint": number(checkpoint, "RECORD_FORMAT"),
+    "checkpoint": number(checkpoint, "COMPRESSED_FORMAT"),
     "inputs": {p.name: digest for p, digest in inputs.items()},
     "source": archive.name, "sha256": sha256(archive),
 }

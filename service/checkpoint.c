@@ -35,6 +35,7 @@ _Static_assert((uint64_t)MAX_PAGES * PAGE == (uint64_t)KOTUX_MAX_MIB * BLOCK, "R
 #define RAM_HINT ((void *)0x1800000000ULL)
 #define MARKER_FORMAT 3  // Preserve halted disks and offline raw disk recovery.
 #define RECORD_FORMAT 8  // Guest RAM in several files.
+#define COMPRESSED_FORMAT 9  // Local LZ4 envelope around a format 8 record.
 #define MAX_FRAMES 60
 #define MAX_BATCH (16 * BLOCK / PAGE)
 #define MAX_ENTRIES (32 * BLOCK / PAGE)
@@ -85,6 +86,7 @@ static struct {
     struct { void *ptr; size_t length; } regions[REGION_MAX];
     unsigned count;
     size_t fixed_size;
+    void *encoder;          // Used only by the checkpoint writer.
     struct record *last;
     atomic_uchar blocks[BLOCKS];
     unsigned char frozen[BLOCKS];
@@ -99,7 +101,7 @@ static struct {
     _Atomic uint64_t activity; // A round reads it while the next cut sets it.
     unsigned idle;
     uint64_t rest, due; // when the rest ends, and when a save was first due after the cut
-    size_t written;     // by the last save
+    size_t written;     // Logical bytes before compression, for save pacing.
 } store = { .lock = -1 };
 static pthread_mutex_t irq = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t transaction = PTHREAD_MUTEX_INITIALIZER;
@@ -347,6 +349,7 @@ static int read_file(const char *path, void *p, size_t n, bool sign) {
     close(fd);
     return rc;
 }
+#include "state.inc"
 static int sync_dir(const char *dir) {
     int fd = open(dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
     if (fd < 0) return -1;
@@ -813,7 +816,7 @@ static int commit(bool background) {
     if (audit_ram(slot, r, &batch)) goto retry;
 #endif
     path(file, slot, "state");
-    if (write_file(file, r, r->bytes, true) || sync_dir(store.directory) ||
+    if (write_state(file, r) || sync_dir(store.directory) ||
         inject("state")) goto retry;
     m.current = slot;
     // The save before stays as the fallback, unless it is one that nobody can restore any more. Then
@@ -851,7 +854,7 @@ done:
 
 // Bound allocation independently of the unauthenticated header. read_file
 // rechecks the exact length and HMAC before we use any saved dimensions.
-static int read_record(const char *file, struct record **out) {
+static int read_record(const char *file, struct record **out, bool local) {
     struct stat st;
     if (lstat(file, &st)) return -1;
     // Older builds used smaller bitmaps or stored the page table here.
@@ -862,6 +865,10 @@ static int read_record(const char *file, struct record **out) {
     struct record *r = malloc(size);
     if (!r) return -1;
     if (read_file(file, r, size, true)) goto bad;
+    if (r->format == COMPRESSED_FORMAT) {
+        if (!local) { errno = EBADMSG; goto bad; }
+        if (expand_state(&r, &size)) goto bad;
+    }
     if (r->format != RECORD_FORMAT || r->extent != store.extent ||
         memcmp(r->uuid, store.uuid, 16)) { errno = ENOEXEC; goto bad; }
     if (size != store.fixed_size || r->bytes != size || !machine_valid(r->profile) ||
@@ -886,7 +893,7 @@ static int load(int slot, struct record **out, int how) {
     char file[PATH_MAX];
     struct record *r;
     path(file, slot, "state");
-    if (read_record(file, &r)) return -1;
+    if (read_record(file, &r, true)) return -1;
     if (check_key && memcmp(r->identity, store.identity, sizeof(Digest))) { errno = EACCES; goto bad; }
     store.part = (size_t)r->part_mib * BLOCK;
     // An archive operation needs no client. Don't touch any file otherwise.
@@ -1362,6 +1369,8 @@ void machine_release(void) {
     kotux_disk_fd = store.lock = -1;
     free(store.last);
     store.last = NULL;
+    free(store.encoder);
+    store.encoder = NULL;
     close_table(&previous_hashes);
     close_table(&pending_hashes);
     close_table(&audit_hashes);
@@ -1942,7 +1951,7 @@ static int fork_session(int slot, const char *disk, struct record *r) {
     r->entries = r->frames = 0;
     memset(r->journal, 0, sizeof r->journal);
     path(file, 1, "state");
-    if (write_file(file, r, r->bytes, true)) return -1;
+    if (write_state(file, r)) return -1;
     struct marker m = { .current = 1 };
     return marker(&m, true);
 }
@@ -2003,7 +2012,7 @@ static int offline(const char *disk, const char *dir, int operation) {
         char file[PATH_MAX];
         if (snprintf(file, sizeof file, "%s/execution.state", dir) >= (int)sizeof file) return fail(ENAMETOOLONG);
         struct record *incoming;
-        if (read_record(file, &incoming)) return -1;
+        if (read_record(file, &incoming, false)) return -1;
         int rc = incoming->frames || incoming->entries ? fail(EBADMSG) :
                  transfer(slot, dir, true, incoming);
         free(incoming);
